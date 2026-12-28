@@ -2,12 +2,157 @@
 //! A reader compares canonical manifest bytes before decoding any records. No
 //! untrusted tensor count, name or rank is ever used for allocation.
 use super::*;
+use crate::models::{
+    pipeline::{Pipeline, StageDescriptor},
+    spec::{Digest, ModelSpec, StageId},
+    stage::StageContext,
+};
 use serde::Serialize;
 use std::{
     fs::File,
     io::{Read, Seek, Write},
+    sync::Arc,
 };
 const MAX_MANIFEST: usize = 1 << 20;
+
+/// Trusted metadata identifying an expected stage boundary stream without
+/// needing a live `VarStore` or `Sparta` instance on the receiving side.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundaryIdentity {
+    /// Common run descriptor digest.
+    pub run_id: Digest,
+    /// Full initial checkpoint lineage SHA-256.
+    pub model_digest: Digest,
+    /// Stage's applied round watermark.
+    pub stage_round: u64,
+    /// Stage's frozen parameter version.
+    pub param_version: u64,
+    /// Common run SPARTA partition seed.
+    pub partition_seed: u64,
+}
+
+/// Ordered collection of stage boundary manifests captured at one owner safe point.
+#[derive(Serialize)]
+pub struct FullBoundaryManifest {
+    /// Common run descriptor digest.
+    pub run_id: Digest,
+    /// Canonical pipeline digest `P`.
+    pub pipeline_digest: Digest,
+    /// Complete model owner version at capture time.
+    pub owner_version: u64,
+    /// One [`BoundaryManifestV2`] per stage in ascending stage order.
+    pub stages: Vec<BoundaryManifestV2>,
+}
+
+impl FullBoundaryManifest {
+    /// Constructs canonical receiving expectations for every stage `0..S` of `pipeline`
+    /// purely from metadata without allocating destination stores first.
+    pub fn expected(
+        pipeline: &Pipeline,
+        identity: &BoundaryIdentity,
+        owner_version: u64,
+        codec: WireCodec,
+        chunk_elems: usize,
+    ) -> Result<Self> {
+        let mut stages = Vec::with_capacity(usize::from(pipeline.stage_count()));
+        for desc in pipeline.stages() {
+            stages.push(BoundaryManifestV2::expected(
+                desc,
+                identity,
+                codec,
+                chunk_elems,
+            )?);
+        }
+        Ok(Self {
+            run_id: identity.run_id,
+            pipeline_digest: pipeline.digest(),
+            owner_version,
+            stages,
+        })
+    }
+}
+
+/// Complete, validated multi-stage set of private staging spools ready for
+/// all-or-nothing installation. Dropping removes every private spool.
+pub struct ValidatedBoundarySet {
+    pipeline_digest: Digest,
+    owner_version: u64,
+    stages: Vec<(StageId, ValidatedBoundary)>,
+}
+
+/// One privately installed replacement stage ready for atomic bundle swap.
+pub struct InstalledStage<T, O> {
+    /// Stage identifier (`0..S`).
+    pub stage_id: StageId,
+    /// Fresh FP32 `VarStore` populated from the validated boundary stream.
+    pub store: nn::VarStore,
+    /// Freshly constructed stage module bound to `store`.
+    pub module: T,
+    /// Fresh `Sparta` state matching `store` and the validated layout fingerprint.
+    pub sparta: Sparta,
+    /// Fresh optimizer (or `()` for Observers) bound to `store`.
+    pub optimizer: O,
+}
+
+impl ValidatedBoundarySet {
+    /// Owner version carried by the validated multi-stage boundary set.
+    pub fn owner_version(&self) -> u64 {
+        self.owner_version
+    }
+
+    /// Privately builds, populates, and validates every stage `0..S` (including fresh
+    /// optimizers via `build_optimizer`) before returning the complete replacement set.
+    ///
+    /// If any stage fails during construction, weight copy, layout check, or optimizer
+    /// initialization, all previously built private stages are dropped and the caller's
+    /// live stages are never touched.
+    pub fn try_install_all<M: ModelSpec, O>(
+        self,
+        model: &M,
+        pipeline: &Pipeline,
+        device: Device,
+        mut build_optimizer: impl FnMut(StageId, &nn::VarStore) -> Result<O>,
+    ) -> Result<Vec<InstalledStage<M::Stage, O>>> {
+        ensure!(
+            pipeline.digest() == self.pipeline_digest,
+            "boundary set pipeline digest mismatch"
+        );
+        ensure!(
+            self.stages.len() == usize::from(pipeline.stage_count()),
+            "boundary set stage count {} != pipeline {}",
+            self.stages.len(),
+            pipeline.stage_count()
+        );
+        let meta = model.metadata()?;
+        let mut installed = Vec::with_capacity(self.stages.len());
+        for (expected_idx, (stage_id, vb)) in self.stages.into_iter().enumerate() {
+            ensure!(
+                usize::from(stage_id) == expected_idx,
+                "out-of-order boundary stage {stage_id} at index {expected_idx}"
+            );
+            let descriptor = pipeline.stage(stage_id)?.clone();
+            let ctx = Arc::new(StageContext {
+                descriptor: descriptor.clone(),
+                stage_count: pipeline.stage_count(),
+                device,
+                tokens: meta.tokens.clone(),
+                pipeline_digest: pipeline.digest(),
+            });
+            let (store, module, sparta) =
+                vb.try_install(device, |root| model.build_stage(root, ctx))?;
+            descriptor.validate_store(&store, device)?;
+            let optimizer = build_optimizer(stage_id, &store)?;
+            installed.push(InstalledStage {
+                stage_id,
+                store,
+                module,
+                sparta,
+                optimizer,
+            });
+        }
+        Ok(installed)
+    }
+}
 
 #[derive(Serialize)]
 struct Descriptor {
@@ -98,6 +243,50 @@ impl<'a> Boundary<'a> {
     }
 }
 impl BoundaryManifestV2 {
+    /// Constructs canonical receiving expectations purely from [`StageDescriptor`]
+    /// metadata without allocating a destination store first.
+    pub fn expected(
+        descriptor: &StageDescriptor,
+        identity: &BoundaryIdentity,
+        codec: WireCodec,
+        chunk_elems: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=DEFAULT_CHUNK_ELEMS).contains(&chunk_elems),
+            "invalid boundary chunk size"
+        );
+        let layout_digest = descriptor.layout_fingerprint(identity.partition_seed)?;
+        let mut offset = 0u64;
+        let mut tensors = Vec::with_capacity(descriptor.parameters.len());
+        for p in &descriptor.parameters {
+            let len = u64::try_from(p.numel()?)?;
+            tensors.push(Descriptor {
+                name: p.name.clone(),
+                shape: p.shape.clone(),
+                offset,
+                len,
+            });
+            offset = offset.checked_add(len).context("boundary size overflow")?;
+        }
+        Ok(Self {
+            magic: *b"AGORAB02",
+            version: 2,
+            run_id: identity.run_id,
+            stage_id: descriptor.id,
+            model_digest: identity.model_digest,
+            layout_digest,
+            stage_round: identity.stage_round,
+            param_version: identity.param_version,
+            partition_version: PARTITION_VERSION,
+            partition_seed: identity.partition_seed,
+            codec,
+            total_elems: offset,
+            chunk_elems: chunk_elems as u32,
+            frame_count: u32::try_from(offset.div_ceil(chunk_elems as u64))?,
+            tensors,
+        })
+    }
+
     /// Number of ordered records required before the trailer.
     pub fn frame_count(&self) -> u32 {
         self.frame_count
@@ -172,6 +361,37 @@ impl BoundaryWriter {
 /// Streaming validator using a private auto-deleted FP32 spool.
 pub struct BoundaryReader;
 impl BoundaryReader {
+    /// Reads and validates every stage stream in `manifest` into private spools before
+    /// returning a transactional [`ValidatedBoundarySet`].
+    pub fn read_all<R: Read>(
+        manifest: &FullBoundaryManifest,
+        readers: impl IntoIterator<Item = R>,
+    ) -> Result<ValidatedBoundarySet> {
+        let mut iter = readers.into_iter();
+        let mut stages = Vec::with_capacity(manifest.stages.len());
+        for (idx, stage_manifest) in manifest.stages.iter().enumerate() {
+            ensure!(
+                usize::from(stage_manifest.stage_id) == idx,
+                "full boundary manifest stage_id {} != index {idx}",
+                stage_manifest.stage_id
+            );
+            let reader = iter
+                .next()
+                .with_context(|| format!("missing boundary stream for stage {idx}"))?;
+            let validated = Self::read_from(stage_manifest, reader)?;
+            stages.push((stage_manifest.stage_id, validated));
+        }
+        ensure!(
+            iter.next().is_none(),
+            "extra boundary streams beyond manifest stage count"
+        );
+        Ok(ValidatedBoundarySet {
+            pipeline_digest: manifest.pipeline_digest,
+            owner_version: manifest.owner_version,
+            stages,
+        })
+    }
+
     /// Requires exact version and coverage, including the trailer and EOF.
     pub fn read_from(m: &BoundaryManifestV2, mut input: impl Read) -> Result<ValidatedBoundary> {
         let mut prefix = [0; 4];
@@ -231,15 +451,16 @@ pub struct ValidatedBoundary {
     chunk: usize,
 }
 impl ValidatedBoundary {
-    /// Builds a fresh store and views. Swap the returned bundle at a safe point
-    /// and construct a fresh optimizer for training. No live destination is modified.
-    pub fn install<T>(
+    /// Builds a fresh store and views via a fallible constructor. Swap the returned
+    /// bundle at a safe point and construct a fresh optimizer for training. No live
+    /// destination is modified on error.
+    pub fn try_install<T>(
         mut self,
         device: Device,
-        build: impl FnOnce(&nn::Path<'_>) -> T,
+        build: impl FnOnce(&nn::Path<'_>) -> Result<T>,
     ) -> Result<(nn::VarStore, T, Sparta)> {
         let store = nn::VarStore::new(device);
-        let model = build(&store.root());
+        let model = build(&store.root())?;
         let sparta = Sparta::new(&store, self.seed)?;
         ensure!(sparta.layout == self.layout, "wrong replacement layout");
         let _ng = tch::no_grad_guard();
@@ -254,6 +475,16 @@ impl ValidatedBoundary {
             }
         }
         Ok((store, model, sparta))
+    }
+
+    /// Builds a fresh store and views. Swap the returned bundle at a safe point
+    /// and construct a fresh optimizer for training. No live destination is modified.
+    pub fn install<T>(
+        self,
+        device: Device,
+        build: impl FnOnce(&nn::Path<'_>) -> T,
+    ) -> Result<(nn::VarStore, T, Sparta)> {
+        self.try_install(device, |p| Ok(build(p)))
     }
 }
 #[cfg(test)]
@@ -342,32 +573,66 @@ mod tests {
     #[test]
     #[ignore = "published model and several GiB of scratch disk"]
     fn olmicro_526_frame_restore() -> Result<()> {
-        use crate::models::olmicro::Olmicro;
+        use crate::models::{
+            checkpoint::CheckpointSource,
+            olmicro::Olmicro,
+            pipeline::PipelineSpec,
+            spec::{LoadScope, ModelSpec, Split},
+            stage::StageContext,
+        };
         tch::set_num_threads(3);
-        let base = Olmicro::load(
-            std::path::Path::new("models/olmicro-275m-base"),
+        let dir = std::path::Path::new("models/olmicro-275m-base");
+        let assets = Olmicro.verify_assets(dir)?;
+        let p1 = Olmicro.pipeline(&Split::Balanced { stages: 1 })?;
+        let base = Olmicro.load(
+            &assets,
+            &p1,
+            LoadScope::Full,
+            CheckpointSource::Base,
             Device::Cpu,
-            None,
         )?;
-        let mut source = Sparta::new(&base.store, 1337)?;
+        let digest = base.source.artifact_sha256;
+        let mut source = Sparta::new(&base.stages[0].store, 1337)?;
+        let meta = assets.metadata().clone();
         for precision in [WirePrecision::Fp32, WirePrecision::Fp24] {
             let boundary = Boundary::new(
                 &mut source,
                 [1; 32],
                 0,
-                base.source_digest,
+                digest,
                 1,
                 2,
                 WireCodec::ExpSplitZstd(precision),
                 DEFAULT_CHUNK_ELEMS,
             )?;
+            let expected = BoundaryManifestV2::expected(
+                p1.stage(0)?,
+                &BoundaryIdentity {
+                    run_id: [1; 32],
+                    model_digest: digest,
+                    stage_round: 1,
+                    param_version: 2,
+                    partition_seed: 1337,
+                },
+                WireCodec::ExpSplitZstd(precision),
+                DEFAULT_CHUNK_ELEMS,
+            )?;
+            assert_eq!(boundary.manifest().bytes()?, expected.bytes()?);
             assert_eq!(boundary.manifest().frame_count(), 526);
             assert_eq!(boundary.manifest().record(525, 0).1, 242560);
             let mut wire = tempfile::tempfile()?;
             BoundaryWriter::write_to(&boundary, &mut wire)?;
             wire.rewind()?;
-            let staged = BoundaryReader::read_from(boundary.manifest(), &mut wire)?;
-            let (_, _, restored) = staged.install(Device::Cpu, Olmicro::new)?;
+            let staged = BoundaryReader::read_from(&expected, &mut wire)?;
+            let ctx = Arc::new(StageContext {
+                descriptor: p1.stage(0)?.clone(),
+                stage_count: 1,
+                device: Device::Cpu,
+                tokens: meta.tokens.clone(),
+                pipeline_digest: p1.digest(),
+            });
+            let (_, _, restored) =
+                staged.try_install(Device::Cpu, |root| Olmicro.build_stage(root, ctx))?;
             assert_eq!(restored.params.len(), 192);
             for (a, b) in source.params.iter().zip(&restored.params) {
                 for i in (0..a.spec.n).step_by(DEFAULT_CHUNK_ELEMS) {

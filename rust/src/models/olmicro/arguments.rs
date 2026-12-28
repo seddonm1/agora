@@ -2,14 +2,23 @@
 //!
 //! Check the exact published configuration. A new revision with different
 //! semantics can have the same tensor sizes.
+use crate::models::spec::{ModelMetadata, TokenSpec};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
+/// Model family identifier for OLMicro.
+pub const FAMILY: &str = "olmicro";
+/// Mathematical ABI version for OLMicro.
+pub const MATH_ABI: u32 = 1;
+/// Phase 1 legacy `RunDescriptorV2` training tag preserved for single-stage OLMicro runs.
+pub const LEGACY_V2_TAG: &[u8] = b"OLMicro-v1/fp32/AdamW-default/clip1";
 /// Vocabulary size including padding to a multiple of 128.
 pub const VOCAB: i64 = 100_352;
 /// End-of-document token in the published tokenizer.
 pub const EOS: u32 = 100_257;
+/// Canonical string for [`EOS`] in the published tokenizer.
+pub const EOS_TOKEN: &str = "<|endoftext|>";
 /// Maximum positions specified by the Stage 1 pretraining checkpoint (`stage1-step0081000`).
 pub const CONTEXT: usize = 8_192;
 pub(super) const PAD: i64 = 100_277;
@@ -74,6 +83,24 @@ pub fn verify_config(dir: &Path) -> Result<()> {
 /// Returns an error when the token mapping differs from the base model.
 pub fn verify_tokenizer(bytes: &[u8]) -> Result<()> {
     verify("tokenizer.json", bytes)
+}
+
+/// Returns the complete [`ModelMetadata`] for the pinned Stage 1 OLMicro checkpoint.
+pub fn metadata() -> Result<ModelMetadata> {
+    Ok(ModelMetadata {
+        family: FAMILY,
+        revision: REVISION,
+        math_abi: MATH_ABI,
+        tokens: TokenSpec {
+            eos_id: EOS,
+            eos_token: EOS_TOKEN,
+            vocab_size: VOCAB as u32,
+            max_context: CONTEXT as u32,
+        },
+        config_sha256: pinned_digest("config.json")?,
+        tokenizer_sha256: pinned_digest("tokenizer.json")?,
+        base_weights_sha256: pinned_digest("model.safetensors")?,
+    })
 }
 
 /// SHA-256 of a pinned asset, as included in the run descriptor.

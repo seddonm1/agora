@@ -1,5 +1,5 @@
 //! Private bounded worker protocol and all-child supervisor.
-use super::output;
+use super::{catalog::ModelId, output};
 use agora_server::{
     core::{
         Participation, Progress, TrainingConfig,
@@ -30,6 +30,7 @@ const LIMIT: usize = 1 << 20;
 #[derive(Serialize, Deserialize)]
 enum ParentMsg {
     Init {
+        model: ModelId,
         cfg: Box<TrainingConfig>,
         key: [u8; 32],
         index: usize,
@@ -73,6 +74,7 @@ fn send(msg: WorkerMsg) -> Result<()> {
 pub(super) async fn worker() -> Result<()> {
     let mut input = tokio::io::stdin();
     let ParentMsg::Init {
+        model,
         cfg,
         key,
         index,
@@ -88,7 +90,7 @@ pub(super) async fn worker() -> Result<()> {
             && matches!(cfg.participation,Participation::Create(n) if n==count),
         "invalid worker initialization"
     );
-    cfg.validate()?;
+    model.validate(&cfg)?;
     #[cfg(feature = "test-hooks")]
     if index == 0 {
         match env::var("AGORA_LOCAL_FAULT").as_deref() {
@@ -146,7 +148,7 @@ pub(super) async fn worker() -> Result<()> {
     if index == 0 && env::var("AGORA_LOCAL_FAULT").as_deref() == Ok("skew") {
         tokio::time::sleep(std::time::Duration::from_secs(31)).await;
     }
-    let training = cfg.run_local(worker, |event| {
+    let training = model.run_local(*cfg, worker, |event| {
         #[cfg(feature = "test-hooks")]
         let event = if env::var("AGORA_LOCAL_FAULT").as_deref() == Ok("no-evidence") {
             match event {
@@ -219,7 +221,7 @@ impl Worker {
         Ok(())
     }
 }
-pub(super) async fn launch(count: usize, cfg: TrainingConfig) -> Result<()> {
+pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) -> Result<()> {
     let deadline = Instant::now() + cfg.startup_timeout;
     let mut workers = Vec::with_capacity(count);
     let mut readers = JoinSet::new();
@@ -266,6 +268,7 @@ pub(super) async fn launch(count: usize, cfg: TrainingConfig) -> Result<()> {
             timeout_at(
                 deadline,
                 workers[i].write(&ParentMsg::Init {
+                    model,
                     cfg: Box::new(cfg.clone()),
                     key,
                     index: i,

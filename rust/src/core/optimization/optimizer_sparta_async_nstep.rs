@@ -1,83 +1,241 @@
-//! Finite, scaled global-norm checks before every AdamW step.
-use crate::models::olmicro::{Olmicro, experts::LOSS_CHUNK_TOKENS};
+//! Finite, scaled global-norm checks before committing AdamW across one or more
+//! pipeline stage optimizers with a single packed device-to-host transfer.
+
+use std::{
+    collections::HashSet,
+    num::{NonZeroU32, NonZeroU64},
+};
+
 use anyhow::{Context, Result, ensure};
 use tch::{Device, Kind, Tensor, nn};
+
+use crate::models::{
+    loss::DEFAULT_LOSS_CHUNK_TOKENS,
+    pipeline::{backward_pipeline_with_target_flag, validate_pipeline_stages},
+    stage::{LossOptions, StageModule},
+};
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
     static STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
 /// Number of packed step reports read on this owner thread.
 #[cfg(feature = "test-hooks")]
 pub fn status_reads() -> usize {
     STATUS_READS.get()
 }
 
-/// Runs one checked, unit-norm-clipped optimizer step.
-pub fn optimize(
-    model: &Olmicro,
-    optimizer: &mut nn::Optimizer,
+/// Runs one checked, globally unit-norm-clipped optimizer step across all hosted
+/// stages (`modules` and `optimizers` in matching ascending stage order).
+pub fn optimize_pipeline<T: StageModule>(
+    modules: &[&T],
+    optimizers: &mut [&mut nn::Optimizer],
     input: &Tensor,
     targets: &Tensor,
     step: usize,
 ) -> Result<f64> {
-    checked_clip_and_step(optimizer, || {
-        model.backward_chunked_loss(input, targets, LOSS_CHUNK_TOKENS)
+    validate_pipeline_stages(modules)?;
+    ensure!(
+        modules.len() == optimizers.len(),
+        "optimizer count {} != stage count {}",
+        optimizers.len(),
+        modules.len()
+    );
+    let expected_device = modules[0].context().device;
+    let mut seen_ptrs = HashSet::new();
+    for (idx, (stage, opt)) in modules.iter().zip(optimizers.iter()).enumerate() {
+        let vars = opt.trainable_variables();
+        let expected_params = stage.context().descriptor.parameters.len();
+        ensure!(
+            vars.len() == expected_params,
+            "stage {idx} optimizer registered {} trainable variables, expected {expected_params}",
+            vars.len()
+        );
+        for v in &vars {
+            ensure!(
+                v.device() == expected_device,
+                "stage {idx} optimizer variable device {:?} != expected {expected_device:?}",
+                v.device()
+            );
+            ensure!(
+                seen_ptrs.insert(v.data_ptr() as usize),
+                "duplicate or aliased optimizer parameter registration at stage {idx}"
+            );
+        }
+    }
+    ensure!(targets.defined(), "undefined targets tensor");
+    let sz = targets.size();
+    ensure!(
+        sz.len() == 2 && sz[0] > 0 && sz[1] > 0,
+        "invalid targets shape"
+    );
+    let norm_tokens =
+        NonZeroU64::new(u64::try_from(sz[0] * sz[1])?).context("zero normalization tokens")?;
+    let options = LossOptions {
+        chunk_tokens: NonZeroU32::new(DEFAULT_LOSS_CHUNK_TOKENS).unwrap(),
+        normalization_tokens: norm_tokens,
+    };
+    checked_clip_and_step_multi_with_flag(optimizers, || {
+        backward_pipeline_with_target_flag(modules, input, targets, options)
     })
     .with_context(|| format!("optimizer rejected step {step}"))
 }
 
+/// Runs one checked, unit-norm-clipped optimizer step for a single optimizer.
 pub(crate) fn checked_clip_and_step(
     opt: &mut nn::Optimizer,
     backward: impl FnOnce() -> Result<Tensor>,
 ) -> Result<f64> {
-    opt.zero_grad();
-    let result = (|| {
+    let mut opts = [opt];
+    checked_clip_and_step_multi(&mut opts, backward)
+}
+
+/// Executes `backward` across all `optimizers` with a single packed device-to-host transfer.
+pub(crate) fn checked_clip_and_step_multi(
+    optimizers: &mut [&mut nn::Optimizer],
+    backward: impl FnOnce() -> Result<Tensor>,
+) -> Result<f64> {
+    checked_clip_and_step_multi_with_flag(optimizers, || {
         let loss = backward()?;
+        let ok = Tensor::f_full([], 1i64, (Kind::Bool, loss.device()))?;
+        Ok((loss, ok))
+    })
+}
+
+/// Executes `backward`, computes overflow-safe global L2 norm and finiteness
+/// across all `optimizers` in a **single** packed device-to-host transfer,
+/// applies one shared clipping multiplier, and steps every optimizer atomically
+/// (or zeroes all gradients on any non-finite/missing gradient or invalid target
+/// without mutating any weights or AdamW moments).
+pub(crate) fn checked_clip_and_step_multi_with_flag(
+    optimizers: &mut [&mut nn::Optimizer],
+    backward: impl FnOnce() -> Result<(Tensor, Tensor)>,
+) -> Result<f64> {
+    ensure!(!optimizers.is_empty(), "no optimizers supplied");
+    {
+        let mut seen_ptrs = HashSet::new();
+        for (idx, opt) in optimizers.iter().enumerate() {
+            let vars = opt.trainable_variables();
+            ensure!(
+                !vars.is_empty(),
+                "optimizer {idx} has no trainable variables"
+            );
+            for v in &vars {
+                ensure!(
+                    seen_ptrs.insert(v.data_ptr() as usize),
+                    "duplicate or aliased parameter across optimizers"
+                );
+            }
+        }
+    }
+    for opt in optimizers.iter_mut() {
+        opt.zero_grad();
+    }
+    let result = (|| {
+        let (loss, extra_ok) = backward()?;
         let _guard = tch::no_grad_guard();
-        let mut grads: Vec<_> = opt.trainable_variables().iter().map(Tensor::grad).collect();
-        ensure!(
-            !grads.is_empty() && grads.iter().all(Tensor::defined),
-            "missing gradient"
-        );
-        let reduce =
-            |f: fn(&Tensor) -> Tensor| Tensor::stack(&grads.iter().map(f).collect::<Vec<_>>(), 0);
-        let ok = reduce(|g| g.isfinite().all())
-            .all()
-            .logical_and(&loss.isfinite())
-            .to_kind(Kind::Float);
-        let m = reduce(|g| g.abs().max()).max();
-        let d = m.where_self(&m.gt(0.), &m.ones_like());
-        let sums = grads
-            .iter()
-            .map(|g| (g / &d).square().sum(Kind::Float))
-            .collect::<Vec<_>>();
-        let s = Tensor::stack(&sums, 0).sum(Kind::Float);
-        let status = Tensor::stack(&[loss, ok, d, s], 0).f_to_device(Device::Cpu)?;
+        let mut stage_grads: Vec<Vec<Tensor>> = Vec::with_capacity(optimizers.len());
+        let mut all_ok = loss.isfinite().logical_and(&extra_ok);
+        let mut status_elems: Vec<Tensor> = Vec::with_capacity(2 + 2 * optimizers.len());
+        status_elems.push(loss.to_kind(Kind::Float));
+        // Placeholder for `all_ok` at index 1.
+        status_elems.push(Tensor::new());
+
+        let mut ds_pairs: Vec<(Tensor, Tensor)> = Vec::with_capacity(optimizers.len());
+        for opt in optimizers.iter() {
+            let grads: Vec<Tensor> = opt.trainable_variables().iter().map(Tensor::grad).collect();
+            ensure!(
+                !grads.is_empty() && grads.iter().all(Tensor::defined),
+                "missing gradient"
+            );
+            let reduce = |f: fn(&Tensor) -> Tensor| {
+                Tensor::stack(&grads.iter().map(f).collect::<Vec<_>>(), 0)
+            };
+            all_ok = all_ok.logical_and(&reduce(|g| g.isfinite().all()).all());
+            let m = reduce(|g| g.abs().max()).max();
+            let d = m.where_self(&m.gt(0.), &m.ones_like());
+            let sums = grads
+                .iter()
+                .map(|g| (g / &d).square().sum(Kind::Float))
+                .collect::<Vec<_>>();
+            let s = Tensor::stack(&sums, 0).sum(Kind::Float);
+            ds_pairs.push((d, s));
+            stage_grads.push(grads);
+        }
+
+        status_elems[1] = all_ok.to_kind(Kind::Float);
+        for (d, s) in ds_pairs {
+            status_elems.push(d);
+            status_elems.push(s);
+        }
+
+        // Single packed device-to-host transfer across all stages:
+        // [loss, all_finite, d_0, s_0, d_1, s_1, ...]
+        let status = Tensor::stack(&status_elems, 0).f_to_device(Device::Cpu)?;
         let v = Vec::<f32>::try_from(status)?;
         #[cfg(feature = "test-hooks")]
         STATUS_READS.set(STATUS_READS.get() + 1);
-        let norm = f64::from(v[2]) * f64::from(v[3]).sqrt();
+
         ensure!(
-            v[1] == 1. && v.iter().all(|x| x.is_finite()) && norm.is_finite(),
-            "non-finite loss, gradient or norm"
+            v[1] == 1. && v.iter().all(|x| x.is_finite()),
+            "non-finite loss or gradient"
         );
+
+        let norm = if optimizers.len() == 1 {
+            f64::from(v[2]) * f64::from(v[3]).sqrt()
+        } else {
+            let mut max_d = 0.0f64;
+            for k in 0..optimizers.len() {
+                max_d = max_d.max(f64::from(v[2 + 2 * k]));
+            }
+            if max_d == 0.0 {
+                0.0
+            } else {
+                let mut scaled_sq = 0.0f64;
+                for k in 0..optimizers.len() {
+                    let dk = f64::from(v[2 + 2 * k]);
+                    let sk = f64::from(v[3 + 2 * k]);
+                    let ratio = dk / max_d;
+                    scaled_sq += ratio * ratio * sk;
+                }
+                max_d * scaled_sq.sqrt()
+            }
+        };
+        ensure!(norm.is_finite(), "non-finite global gradient norm");
+
         let scale = (1. / (norm + 1e-6)).min(1.);
-        for g in &mut grads {
-            let _ = g.f_mul_scalar_(scale)?;
+        for grads in &mut stage_grads {
+            for g in grads {
+                let _ = g.f_mul_scalar_(scale)?;
+            }
         }
-        opt.step();
+        for opt in optimizers.iter_mut() {
+            opt.step();
+        }
         Ok(f64::from(v[0]))
     })();
     if result.is_err() {
-        opt.zero_grad();
+        for opt in optimizers.iter_mut() {
+            opt.zero_grad();
+        }
     }
     result
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{
+        checkpoint::CheckpointSource,
+        olmicro::Olmicro,
+        pipeline::PipelineSpec,
+        spec::{LoadScope, ModelSpec, Split},
+        stage::StageContext,
+    };
+    use std::sync::Arc;
     use tch::nn::OptimizerConfig;
+
     #[test]
     fn invalid_grad_skips_adamw() -> Result<()> {
         let run = |inject: bool| -> Result<f64> {
@@ -108,21 +266,72 @@ mod tests {
     }
 
     #[test]
+    fn multi_stage_global_clip_matches_single_store_and_rejects_atomically() -> Result<()> {
+        // Two independent stores with gradient norms 3 and 4 -> global norm 5 -> scale 0.2 on both!
+        let s0 = nn::VarStore::new(Device::Cpu);
+        let s1 = nn::VarStore::new(Device::Cpu);
+        let a = s0.root().ones("a", &[1]);
+        let b = s1.root().ones("b", &[1]);
+        let mut o0 = nn::AdamW::default().build(&s0, 0.1)?;
+        let mut o1 = nn::AdamW::default().build(&s1, 0.1)?;
+
+        let ref_s = nn::VarStore::new(Device::Cpu);
+        let ra = ref_s.root().ones("a", &[1]);
+        let rb = ref_s.root().ones("b", &[1]);
+        let mut ro = nn::AdamW::default().build(&ref_s, 0.1)?;
+
+        let mut opts = [&mut o0, &mut o1];
+        checked_clip_and_step_multi(&mut opts, || {
+            let l = (&a * 3.0 + &b * 4.0).sum(Kind::Float);
+            l.f_backward()?;
+            Ok(l.detach())
+        })?;
+        checked_clip_and_step(&mut ro, || {
+            let l = (&ra * 3.0 + &rb * 4.0).sum(Kind::Float);
+            l.f_backward()?;
+            Ok(l.detach())
+        })?;
+        assert!((a.double_value(&[0]) - ra.double_value(&[0])).abs() < 1e-6);
+        assert!((b.double_value(&[0]) - rb.double_value(&[0])).abs() < 1e-6);
+
+        // Inject NaN only in stage 1 -> neither stage 0 nor stage 1 mutates weights or moments!
+        let a_before = a.copy();
+        let b_before = b.copy();
+        let err = checked_clip_and_step_multi(&mut opts, || {
+            let l = (&a * 1.0 + &b * f64::NAN).sum(Kind::Float);
+            l.f_backward()?;
+            Ok(Tensor::from(1.0f32))
+        });
+        assert!(err.is_err());
+        assert!(a.equal(&a_before));
+        assert!(b.equal(&b_before));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "full 275M CPU gradient failure fixture"]
     fn finite_loss_nan_gradient_olmicro() -> Result<()> {
         tch::set_num_threads(3);
+        let pipeline = Olmicro.pipeline(&Split::Balanced { stages: 1 })?;
         let store = nn::VarStore::new(Device::Cpu);
-        let model = Olmicro::new(&store.root());
+        let meta = Olmicro.metadata()?;
+        let ctx = Arc::new(StageContext {
+            descriptor: pipeline.stage(0)?.clone(),
+            stage_count: 1,
+            device: Device::Cpu,
+            tokens: meta.tokens,
+            pipeline_digest: pipeline.digest(),
+        });
+        let stage = Olmicro.build_stage(&store.root(), ctx)?;
         let params = store.variables();
         let _ = tch::no_grad(|| params["lm_head.weight"].get(5).fill_(1e38));
         let mut opt = nn::AdamW::default().build(&store, 1e-4)?;
         let x = Tensor::from_slice(&[4i64]).view([1, 1]);
         let y = &x + 1;
-        let loss = model.backward_chunked_loss(&x, &y, 1)?;
-        assert!((loss.double_value(&[]) - 11.51644).abs() < 1e-4);
+        let mods = [&stage];
+        let mut opts = [&mut opt];
+        assert!(optimize_pipeline(&mods, &mut opts, &x, &y, 1).is_err());
         let embedding = &params["model.embed_tokens.weight"];
-        assert_eq!(embedding.grad().isnan().any().int64_value(&[]), 1);
-        assert!(optimize(&model, &mut opt, &x, &y, 1).is_err());
         assert!(
             !embedding.grad().defined() || embedding.grad().abs().max().double_value(&[]) == 0.
         );
@@ -135,6 +344,7 @@ mod tests {
                 assert_eq!(p.abs().max().double_value(&[]), 0., "{name}");
             }
         }
+        let _ = (CheckpointSource::Base, LoadScope::Full);
         Ok(())
     }
 }

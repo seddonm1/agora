@@ -1,20 +1,29 @@
 //! Controller-owned matching, remote evidence and commit accounting.
 use crate::{
-    core::{Progress, RoundOutcome, server::runtime::ModelOwner},
+    core::{Progress, RoundOutcome, server::owner::ModelOwner},
+    models::spec::{Digest, StageId},
     net::{StageSession, TransferStats, protocol::matchmaking::RoundLimits},
     tch::WireCodec,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 
+/// Immutable stage identity verified on every matched SPARTA round.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StageBinding {
+    pub run: Digest,
+    pub stage: StageId,
+    pub layout: Digest,
+}
+
 pub(crate) struct Synchronizer {
     session: Option<Arc<StageSession>>,
     owner: ModelOwner,
-    layout: [u8; 32],
+    binding: StageBinding,
     codec: WireCodec,
     limits: RoundLimits,
     pub pending: JoinSet<Result<Progress>>,
@@ -28,14 +37,14 @@ impl Synchronizer {
     pub fn new(
         session: Option<Arc<StageSession>>,
         owner: ModelOwner,
-        layout: [u8; 32],
+        binding: StageBinding,
         codec: WireCodec,
         timeout: Duration,
     ) -> Result<Self> {
         Ok(Self {
             session,
             owner,
-            layout,
+            binding,
             codec,
             limits: RoundLimits::new(timeout)?,
             pending: JoinSet::new(),
@@ -58,24 +67,20 @@ impl Synchronizer {
             return Ok(());
         };
         let owner = self.owner.clone();
-        let layout = self.layout;
+        let binding = self.binding;
         let codec = self.codec;
         let limits = self.limits;
         self.attempts += 1;
         self.pending.spawn(async move {
             let start = Instant::now();
             let peer = session.peer_id();
-            let total_elems = owner
-                .call(move |o| {
-                    o.sparta.prepare_indices(round)?;
-                    Ok(o.sparta.partition_len(round))
-                })
-                .await?;
+            let total_elems = owner.prepare(binding.stage, round).await?;
             let Some(offer) = session
-                .matchmake(round, layout, codec, total_elems, limits)
+                .matchmake(round, binding.layout, codec, total_elems, limits)
                 .await?
             else {
                 return Ok(Progress::RoundCompleted {
+                    stage: binding.stage,
                     round,
                     peer,
                     group: None,
@@ -92,7 +97,16 @@ impl Synchronizer {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 });
             };
-            let (accepted, snapshot) = owner.call(move |o| offer.accept(&mut o.sparta)).await?;
+            let offer_group = offer.group();
+            ensure!(
+                offer_group.run_id == binding.run
+                    && offer_group.stage_id == binding.stage
+                    && offer_group.layout_fingerprint == binding.layout
+                    && offer_group.codec == codec,
+                "offered group identity mismatch for stage {}",
+                binding.stage
+            );
+            let (accepted, snapshot) = owner.accept(binding.stage, offer).await?;
             #[cfg(feature = "test-hooks")]
             let trace = std::env::var_os("AGORA_TEST_TRACE_DIR").map(|dir| {
                 std::path::PathBuf::from(dir)
@@ -111,6 +125,14 @@ impl Synchronizer {
             }
             let output = accepted.execute(snapshot).await?;
             let g = output.group();
+            ensure!(
+                g.run_id == binding.run
+                    && g.stage_id == binding.stage
+                    && g.layout_fingerprint == binding.layout
+                    && g.codec == codec,
+                "matched group identity mismatch for stage {}",
+                binding.stage
+            );
             let group = Some(g.group_id);
             let roster = g.ordered_peers.iter().map(|p| p.0).collect::<Vec<_>>();
             let weight = output.weight();
@@ -132,21 +154,12 @@ impl Synchronizer {
                 }
             }
             let updated_elems = owner
-                .call(move |o| {
+                .apply(
+                    binding.stage,
+                    output,
                     #[cfg(feature = "test-hooks")]
-                    let key = output.group().snapshot_key();
-                    let applied = output.apply(&mut o.sparta)?;
-                    #[cfg(feature = "test-hooks")]
-                    if let Some(path) = trace {
-                        let selected = o.sparta.snapshot(key)?;
-                        let digest = blake3::hash(bytemuck::cast_slice(selected.values()));
-                        std::fs::write(path.with_extension("post"), digest.as_bytes())?;
-                    }
-                    if applied > 0 {
-                        o.version += 1;
-                    }
-                    Ok(applied)
-                })
+                    trace,
+                )
                 .await?;
             let (outcome, reason) = if remote_elems == total_elems
                 && stats.retired_reducers + stats.retired_senders == 0
@@ -170,6 +183,7 @@ impl Synchronizer {
                 (RoundOutcome::Aborted, "no_usable_means")
             };
             Ok(Progress::RoundCompleted {
+                stage: binding.stage,
                 round,
                 peer,
                 group,

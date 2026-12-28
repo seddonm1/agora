@@ -32,7 +32,6 @@
   - Add versioned organization policy / voter epoch metadata (P1.7).
   - Add multi-stage shared `ByteBudget` contention tests in `tests/simulation.rs` (P1.15).
   - Schedule `ProgressTable::next_expiry` / `Event::Timer` expiry ticks inside `SimNetwork` (P1.12).
-- **Phase 2 (Model-Agnostic Stages & Full Observer):**
-  - Introduce generic `ModelSpec` / `PipelineSpec` / `StageModule` traits so the training loop, `ModelOwner`, SPARTA, checkpoints, and pipeline routing are **completely model-agnostic** — `Olmicro` (`src/models/olmicro/`) becomes just one pluggable implementation alongside future architectures (e.g., Llama / Qwen / custom transformers).
-  - Multi-topic `stage-k` subscriptions and CPU-only **Full Observer** nodes serving live streaming checkpoints + `iroh-docs` ledger snapshots.
+- **Phase 2B (Done):** Model-agnostic `ModelSpec` / `PipelineSpec` / `StageModule` split, independent per-stage `StageHost`, global multi-stage gradient clipping, header-driven selective safetensors loading, `RunDescriptorV3`, and `ToyCausalLm` proof of zero OLMicro coupling (see `arch/006-model-agnostic-stages.md`).
+- **Phase 2C (Next):** Multi-topic `stage-k` subscriptions and CPU-only **Full Observer** nodes serving live streaming checkpoints + `iroh-docs` ledger snapshots.
 - **Phase 3:** **Partial Trainers** hosting individual pipeline stages with stateless forward/backward QUIC RPCs, bounded VRAM activation leases, and SENTINEL gating on inter-stage activations and gradients.

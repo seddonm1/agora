@@ -13,8 +13,9 @@
 //!   worker threads with zero disk cache.
 //! - Choose [`core::Participation`] and run [`core::TrainingConfig::run`]
 //!   to train one peer.
-//! - Use [`models::olmicro::Olmicro::load`] to inspect or load a checkpoint
-//!   into an FP32 `VarStore`.
+//! - Use [`models::spec::ModelSpec`] (for example [`models::olmicro::Olmicro`])
+//!   to verify assets, partition a model into stages, and load checkpoints into
+//!   independent FP32 `VarStore`s.
 #![deny(missing_docs, rustdoc::broken_intra_doc_links)]
 
 pub mod core;

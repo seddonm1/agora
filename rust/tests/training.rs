@@ -14,11 +14,18 @@ mod support;
 mod watchdog;
 use agora_server::{
     data::Corpus,
-    models::olmicro::Olmicro,
+    models::{
+        checkpoint::CheckpointSource,
+        loss::DEFAULT_LOSS_CHUNK_TOKENS,
+        olmicro::Olmicro,
+        pipeline::{PipelineSpec, evaluate_pipeline},
+        spec::{LoadScope, ModelSpec, Split},
+    },
     tch::{SnapshotKey, Sparta, WireCodec, WirePrecision},
 };
 use std::{
     collections::{BTreeSet, HashMap},
+    num::NonZeroU32,
     time::Duration,
 };
 use tch::{Device, Kind, Tensor};
@@ -175,7 +182,9 @@ fn stream_parquet_and_train_local_pair() -> Result<()> {
         assert_eq!(info["device"], "Cpu");
     }
     let model_dir = Path::new("models/olmicro-275m-base");
-    let corpus = Corpus::open(&parquet, model_dir)?;
+    let assets = Olmicro.verify_assets(model_dir)?;
+    let pipeline = Olmicro.pipeline(&Split::Balanced { stages: 1 })?;
+    let corpus = Corpus::open(&parquet, assets.tokenizer())?;
     let windows = corpus.validation_batches(1, 2, 4)?;
     tch::set_num_threads(3);
     let saved = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -190,19 +199,28 @@ fn stream_parquet_and_train_local_pair() -> Result<()> {
             .context("unknown peer")?
             .clone();
         names.remove(&peer);
-        let bundle = Olmicro::load(model_dir, Device::Cpu, Some(&path))?;
-        assert_eq!(bundle.store.len(), 192);
+        let loaded = Olmicro.load(
+            &assets,
+            &pipeline,
+            LoadScope::Full,
+            CheckpointSource::Full(&path),
+            Device::Cpu,
+        )?;
+        let stage0 = &loaded.stages[0];
+        assert_eq!(stage0.store.len(), 192);
         let _guard = tch::no_grad_guard();
+        let modules = [&stage0.module];
+        let chunk = NonZeroU32::new(DEFAULT_LOSS_CHUNK_TOKENS).unwrap();
         let mut losses = vec![];
         for window in &windows {
             let (x, y) = window.to_device(Device::Cpu)?;
-            losses.push(bundle.model.loss(&x, &y));
+            losses.push(evaluate_pipeline(&modules, &x, &y, chunk)?);
         }
         let val = Tensor::stack(&losses, 0)
             .mean(Kind::Float)
             .double_value(&[]);
         assert!((val - reports[&peer]).abs() <= 1e-5 * (1. + val.abs()));
-        let mut sparta = Sparta::new(&bundle.store, 1337)?;
+        let mut sparta = Sparta::new(&stage0.store, 1337)?;
         assert_eq!(sparta.partition_len(1), 13_774_708);
         let key = SnapshotKey {
             run: [0; 32],
@@ -252,6 +270,62 @@ fn stream_parquet_and_train_local_pair() -> Result<()> {
         println!("reloaded={peer} validation={val:.8} tensors=192");
     }
     assert!(names.is_empty());
+    Ok(())
+}
+
+/// Checks solo multi-stage OLMicro training (`pipeline_stages: 2`) saves a
+/// canonical merged full checkpoint that reloads cleanly as `S=1`.
+#[test]
+#[ignore = "requires the pinned OLMicro model"]
+fn solo_two_stage_training() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let parquet = dir.path().join("corpus.parquet");
+    let config = dir.path().join("solo_s2.json");
+    let out = dir.path().join("weights");
+    documents(&parquet, 101)?;
+    fs::write(
+        &config,
+        r#"{
+            "model": "olmicro",
+            "pipeline_stages": 2,
+            "steps": 1,
+            "sync_every": 1,
+            "context": 2,
+            "threads": 3,
+            "device": "cpu",
+            "batch": 1
+        }"#,
+    )?;
+    let result = watchdog::run(
+        Command::new(BINARY)
+            .args(["train", "--solo"])
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--config")
+            .arg(&config)
+            .arg("--out")
+            .arg(&out),
+        Duration::from_secs(300),
+    )?;
+    let log = String::from_utf8(result.stdout)?;
+    let errors = String::from_utf8(result.stderr)?;
+    ensure!(result.status.success(), "solo S=2 failed: {errors}");
+    assert!(log.contains("stages=2"), "{log}");
+
+    let saved = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(saved.len(), 1);
+    let path = saved[0].path();
+    let model_dir = Path::new("models/olmicro-275m-base");
+    let assets = Olmicro.verify_assets(model_dir)?;
+    let p1 = Olmicro.pipeline(&Split::Balanced { stages: 1 })?;
+    let loaded = Olmicro.load(
+        &assets,
+        &p1,
+        LoadScope::Full,
+        CheckpointSource::Full(&path),
+        Device::Cpu,
+    )?;
+    assert_eq!(loaded.stages[0].store.len(), 192);
     Ok(())
 }
 

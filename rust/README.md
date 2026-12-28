@@ -73,6 +73,9 @@ The defaults are
 
 ```json
 {
+  "model": "olmicro",
+  "pipeline_stages": null,
+  "pipeline_cuts": null,
   "model_dir": "models/olmicro-275m-base",
   "data": "data",
   "out": "runs/olmicro",

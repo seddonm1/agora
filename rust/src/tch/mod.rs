@@ -152,6 +152,39 @@ impl Snapshot {
         &self.values
     }
 }
+/// Computes the canonical Partition v2 layout fingerprint from metadata alone
+/// without allocating tensors or a `VarStore`.
+///
+/// Uses the exact same sorted `PartitionSpec` and `agora-layout-v2` hash as
+/// [`Sparta::new`].
+pub fn layout_fingerprint_for<'a>(
+    parameters: impl IntoIterator<Item = (&'a str, &'a [i64])>,
+    seed: u64,
+) -> Result<[u8; 32]> {
+    let mut items: Vec<(&str, &[i64])> = parameters.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    ensure!(!items.is_empty(), "empty layout");
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"agora-layout-v2")
+        .update(&PARTITION_VERSION.to_le_bytes())
+        .update(&seed.to_le_bytes())
+        .update(&(PARTITIONS as u32).to_le_bytes());
+    let mut total = 0usize;
+    let mut prev: Option<&str> = None;
+    for (name, shape) in items {
+        ensure!(
+            prev.is_none_or(|p| p != name),
+            "duplicate parameter {name} in layout"
+        );
+        prev = Some(name);
+        let spec = PartitionSpec::new(name.to_owned(), shape.to_vec(), seed)?;
+        total = total.checked_add(spec.n).context("layout size overflow")?;
+        hash.update(&spec.mask_seed);
+    }
+    i64::try_from(total)?;
+    Ok(*hash.finalize().as_bytes())
+}
+
 /// Device views and compact deterministic phases for one model owner.
 pub struct Sparta {
     params: Vec<Parameter>,
@@ -397,6 +430,37 @@ impl Sparta {
         self.active = None;
         Ok(deltas.len())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn stage_round_mask_digest(
+    params: &[(String, Vec<i64>)],
+    seed: u64,
+    round: u64,
+) -> Result<[u8; 32]> {
+    let mut specs = Vec::with_capacity(params.len());
+    for (name, shape) in params {
+        specs.push(PartitionSpec::new(name.clone(), shape.clone(), seed)?);
+    }
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut h = blake3::Hasher::new();
+    for s in &specs {
+        let mut bytes = vec![0u8; s.blocks + usize::from(s.tail > 0)];
+        blake3::Hasher::new_keyed(&s.mask_seed)
+            .finalize_xof()
+            .fill(&mut bytes);
+        let r = round % s.g as u64;
+        for (b, &p) in bytes[..s.blocks].iter().enumerate() {
+            let idx = (b as u64) * (s.g as u64) + ((u64::from(p) + r) % s.g as u64);
+            h.update(&idx.to_le_bytes());
+        }
+        if r < s.tail as u64 {
+            let p = bytes[s.blocks];
+            let idx = (s.blocks as u64) * (s.g as u64) + ((u64::from(p) + r) % s.tail as u64);
+            h.update(&idx.to_le_bytes());
+        }
+    }
+    Ok(*h.finalize().as_bytes())
 }
 
 #[cfg(test)]

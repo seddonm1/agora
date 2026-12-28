@@ -1,7 +1,7 @@
 //! Immutable Parquet shards, physical holdout rows and bounded CPU tokenization.
 //! Inspection hashes every byte. Nulls and empty strings keep their physical
 //! positions but emit no tokens. Each nonempty document ends in one EOS.
-use crate::models::olmicro::arguments::{EOS, VOCAB, verify_config, verify_tokenizer};
+use crate::models::spec::{TokenSpec, VerifiedTokenizer};
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, LogicalType, Repetition, Type as Physical},
@@ -19,7 +19,7 @@ use std::{
     time::SystemTime,
 };
 use tch::{Device, Tensor};
-use tokenizers::{EncodeOptions, Token, Tokenizer};
+use tokenizers::{EncodeOptions, Token};
 
 struct StreamLimits;
 impl StreamLimits {
@@ -275,8 +275,8 @@ fn document_chunks(mut text: &str) -> impl Iterator<Item = (&str, bool)> {
         Some((chunk, rest.is_empty()))
     })
 }
-enum Encoder {
-    Pinned(Tokenizer),
+enum EncoderBackend {
+    Pinned(Arc<VerifiedTokenizer>),
     #[cfg(test)]
     Test(fn(&str) -> Result<u32>),
     #[cfg(test)]
@@ -284,7 +284,21 @@ enum Encoder {
         panic: bool,
     },
 }
+
+struct Encoder {
+    backend: EncoderBackend,
+    tokens: TokenSpec,
+}
+
 impl Encoder {
+    fn pinned(tokenizer: Arc<VerifiedTokenizer>) -> Self {
+        let tokens = tokenizer.tokens().clone();
+        Self {
+            backend: EncoderBackend::Pinned(tokenizer),
+            tokens,
+        }
+    }
+
     fn encode(
         &self,
         text: &str,
@@ -293,10 +307,11 @@ impl Encoder {
         ids: &mut Vec<u32>,
     ) -> Result<()> {
         let before = ids.len();
-        match self {
-            Self::Pinned(tok) => {
+        match &self.backend {
+            EncoderBackend::Pinned(tok) => {
                 scratch.clear();
-                tok.encode_into(text, &EncodeOptions::no_specials(), scratch)
+                tok.tokenizer()
+                    .encode_into(text, &EncodeOptions::no_specials(), scratch)
                     .map_err(anyhow::Error::from_boxed)?;
                 ensure!(
                     scratch.len() <= text.len(),
@@ -305,16 +320,16 @@ impl Encoder {
                 ids.extend(scratch.iter().copied().map(Token::id));
             }
             #[cfg(test)]
-            Self::Test(f) => ids.push(f(text)?),
+            EncoderBackend::Test(f) => ids.push(f(text)?),
             #[cfg(test)]
-            Self::FailFirst { .. } => ids.push(7),
+            EncoderBackend::FailFirst { .. } => ids.push(7),
         }
         ensure!(
-            ids[before..].iter().all(|&id| i64::from(id) < VOCAB),
+            ids[before..].iter().all(|&id| id < self.tokens.vocab_size),
             "token outside vocabulary"
         );
         if last {
-            ids.push(EOS);
+            ids.push(self.tokens.eos_id);
         }
         ensure!(ids.len() <= StreamLimits::IDS, "job exceeds token limit");
         Ok(())
@@ -328,17 +343,12 @@ pub struct Corpus {
     pub id: blake3::Hash,
 }
 impl Corpus {
-    /// Inspects shards, then loads the tokenizer verified against the pinned manifest.
-    pub fn open(path: &Path, model_dir: &Path) -> Result<Self> {
-        Self::with_index(CorpusIndex::inspect(path)?, model_dir)
+    /// Inspects shards and pairs them with a model-verified tokenizer.
+    pub fn open(path: &Path, tokenizer: Arc<VerifiedTokenizer>) -> Result<Self> {
+        Ok(Self::with_index(CorpusIndex::inspect(path)?, tokenizer))
     }
-    pub(crate) fn with_index(index: CorpusIndex, model_dir: &Path) -> Result<Self> {
-        verify_config(model_dir)?;
-        let bytes = fs::read(model_dir.join("tokenizer.json"))?;
-        verify_tokenizer(&bytes)?;
-        let tok = tokenizers::from_bytes(&bytes).map_err(anyhow::Error::from_boxed)?;
-        ensure!(tok.token_to_id("<|endoftext|>") == Some(EOS), "missing EOS");
-        Ok(Self::from_parts(index, Encoder::Pinned(tok)))
+    pub(crate) fn with_index(index: CorpusIndex, tokenizer: Arc<VerifiedTokenizer>) -> Self {
+        Self::from_parts(index, Encoder::pinned(tokenizer))
     }
     fn from_parts(index: CorpusIndex, encoder: Encoder) -> Self {
         Self {
@@ -642,7 +652,7 @@ fn tokenizer_worker(encoder: &Encoder, shared: &Arc<Shared>) -> Result<()> {
             .pop_front()
             .unwrap();
         #[cfg(test)]
-        if let Encoder::FailFirst { panic } = encoder
+        if let EncoderBackend::FailFirst { panic } = encoder.backend
             && seq == 0
         {
             // Hold the head until later jobs fill the reorder window.
@@ -799,13 +809,25 @@ mod tests {
     use super::*;
     use fixtures::parquet;
     use parquet::basic::Compression;
+    const TEST_EOS: u32 = 100_257;
+    fn test_tokens() -> TokenSpec {
+        TokenSpec {
+            eos_id: TEST_EOS,
+            eos_token: "<|endoftext|>",
+            vocab_size: 100_352,
+            max_context: 8_192,
+        }
+    }
     fn documents(n: usize) -> Vec<Option<String>> {
         (0..n).map(|i| Some(i.to_string())).collect()
     }
     fn corpus(path: &Path) -> Result<Corpus> {
         Ok(Corpus::from_parts(
             CorpusIndex::inspect(path)?,
-            Encoder::Test(|s| Ok(70000 + s.parse::<u32>()?)),
+            Encoder {
+                backend: EncoderBackend::Test(|s| Ok(70000 + s.parse::<u32>()?)),
+                tokens: test_tokens(),
+            },
         ))
     }
     #[test]
@@ -836,7 +858,7 @@ mod tests {
         assert_eq!(Vec::<i64>::try_from(y.view([-1]))?, [100257, 70099, 100257]);
         let mut stream = c.stream(2, 1, 4, 4)?;
         let first = stream.next_host_batch()?;
-        assert_eq!(first.ids[1], i64::from(EOS));
+        assert_eq!(first.ids[1], i64::from(TEST_EOS));
         assert_eq!(first.ids[4], stream.next_host_batch()?.ids[0]);
         Ok(())
     }
@@ -923,7 +945,10 @@ mod tests {
         parquet(&f, "corpus", true, &docs, 5, Compression::UNCOMPRESSED)?;
         let c = Corpus::from_parts(
             CorpusIndex::inspect(&f)?,
-            Encoder::Test(|s| Ok(u32::try_from(s.len())?)),
+            Encoder {
+                backend: EncoderBackend::Test(|s| Ok(u32::try_from(s.len())?)),
+                tokens: test_tokens(),
+            },
         );
         assert_eq!(c.validation_batches(1, 2, 1)?[0].ids, [65536, 1, 100257]);
         let mut expected = vec![65536; StreamLimits::SHUFFLE_BYTES / StreamLimits::DOC];
@@ -957,10 +982,17 @@ mod tests {
             r#"{"version":"2.0","added_tokens":[],"normalizer":null,"piece_normalizer":null,
                 "pre_tokenizer":null,"post_processor":null,"decoder":null,"padding":null,
                 "model":{"type":"BPE","byte_level":false,"merges":[["a","b"]],
-                "vocab":{"x":0,"y":1,"z":2,"🌱":3," ":4,"a":5,"b":6,"ab":7}}}"#,
+                "vocab":{"x":0,"y":1,"z":2,"🌱":3," ":4,"a":5,"b":6,"ab":7,"<|endoftext|>":100257}}}"#,
         )
         .map_err(anyhow::Error::from_boxed)?;
-        let c = Corpus::from_parts(CorpusIndex::inspect(&f)?, Encoder::Pinned(tokenizer));
+        let verified = Arc::new(VerifiedTokenizer::new(tokenizer, test_tokens())?);
+        let c = Corpus::from_parts(
+            CorpusIndex::inspect(&f)?,
+            Encoder {
+                backend: EncoderBackend::Pinned(verified),
+                tokens: test_tokens(),
+            },
+        );
         let mut expected = vec![0; x];
         expected.push(3);
         expected.extend(std::iter::repeat_n(1, y));
@@ -1048,7 +1080,13 @@ mod tests {
             Compression::SNAPPY,
         )?;
         for panic in [false, true] {
-            let c = Corpus::from_parts(CorpusIndex::inspect(&f)?, Encoder::FailFirst { panic });
+            let c = Corpus::from_parts(
+                CorpusIndex::inspect(&f)?,
+                Encoder {
+                    backend: EncoderBackend::FailFirst { panic },
+                    tokens: test_tokens(),
+                },
+            );
             let mut s = c.stream(0, 1, 4, 4)?;
             let err = s.next_host_batch().err().unwrap().to_string();
             assert_eq!(s.next_host_batch().err().unwrap().to_string(), err);
@@ -1098,6 +1136,49 @@ mod tests {
         drop(shared.wait(|s| s.ready.len() == 3)?);
         drop(stream);
         assert_eq!(shared.lock().leased, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn toy_tokenizer_policy() -> Result<()> {
+        use crate::models::{
+            spec::ModelSpec,
+            toy::{TOY_EOS, TOY_VOCAB, ToyCausalLm},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let model_dir = dir.path().join("toy-model");
+        let (model, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+        let meta = model.metadata()?;
+        assert_eq!(meta.tokens.eos_id, TOY_EOS);
+        assert_eq!(meta.tokens.vocab_size, TOY_VOCAB);
+
+        let f = dir.path().join("toy.parquet");
+        let docs: Vec<Option<String>> = (0..100)
+            .map(|i| Some(if i % 2 == 0 { "ab".into() } else { "cd".into() }))
+            .collect();
+        parquet(&f, "corpus", false, &docs, 100, Compression::UNCOMPRESSED)?;
+
+        let corpus = Corpus::open(&f, assets.tokenizer())?;
+        let val = corpus.validation_batches(1, 3, 1)?;
+        // Row 99 ("cd") -> [2, 4, TOY_EOS(3)] -> wrapped with 2 again for shifted target
+        assert_eq!(val[0].ids, vec![2, 4, i64::from(TOY_EOS), 2]);
+        assert!(
+            val[0]
+                .ids
+                .iter()
+                .all(|&id| (0..i64::from(TOY_VOCAB)).contains(&id))
+        );
+
+        let mut stream = corpus.stream(7, 1, 5, 2)?;
+        let batch = stream.next_host_batch()?;
+        assert!(batch.ids.contains(&i64::from(TOY_EOS)));
+        assert!(
+            batch
+                .ids
+                .iter()
+                .all(|&id| (0..i64::from(TOY_VOCAB)).contains(&id))
+        );
         Ok(())
     }
 }

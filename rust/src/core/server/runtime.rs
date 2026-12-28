@@ -1,39 +1,31 @@
-//! Drive local FP32 `AdamW` steps and asynchronous, consensus-free SPARTA rounds.
+//! Drive local FP32 `AdamW` steps and asynchronous, consensus-free SPARTA rounds
+//! for any [`ModelSpec`] implementation.
 //!
-//! Each trainer loads `OLMicro` into FP32 master parameters, samples an
-//! independent seeded token stream over the corpus (no rank/size dependency),
-//! runs chunked FP32 cross-entropy backward steps, and periodically exchanges
-//! 5% SPARTA partitions with live stage peers via ephemeral 1-round matchmaking
+//! Each trainer loads its model stages into independent FP32 `VarStore`s,
+//! samples an independent seeded token stream over the corpus (no rank/size
+//! dependency), runs chunked FP32 cross-entropy backward steps with global
+//! gradient clipping across all hosted stages, and periodically exchanges 5%
+//! SPARTA partitions with live stage peers via ephemeral 1-round matchmaking
 //! and fault-tolerant partitioned AllReduce.
 
 use crate::{
     core::{
-        Progress, averaging::state_averager_sparta::Synchronizer,
-        optimization::optimizer_sparta_async_nstep::optimize,
+        Progress,
+        averaging::state_averager_sparta::{StageBinding, Synchronizer},
+        server::owner::ModelOwner,
     },
-    data::{Corpus, HostBatch},
-    models::olmicro::{
-        LoadedOlmicro, Olmicro,
-        arguments::{self, CONTEXT},
-        save_atomic,
-    },
+    models::spec::{LoadScope, ModelSpec, Split},
     net::{
         Transport,
-        protocol::{
-            check_size, progress::LocalProgress, scheduling::StageControl, sentinel::SentinelConfig,
-        },
+        protocol::{check_size, progress::LocalProgress, sentinel::SentinelConfig},
     },
-    tch::{PARTITION_VERSION, PARTITIONS, Sparta, WireCodec, WirePrecision},
+    tch::{WireCodec, WirePrecision},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
-};
-use tch::{
-    Device, Kind, Tensor,
-    nn::{self, OptimizerConfig},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -51,7 +43,7 @@ pub enum Participation {
     Join(crate::net::Invite),
 }
 
-/// Paths, optimizer settings, and networking options for one trainer.
+/// Paths, optimizer settings, pipeline split, and networking options for one trainer.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct TrainingConfig {
     /// Requested compute backend.
@@ -64,6 +56,9 @@ pub struct TrainingConfig {
     pub model_dir: PathBuf,
     /// Optional checkpoint to use instead of the base weights.
     pub weights: Option<PathBuf>,
+    /// Logical pipeline partition (`Split::Balanced { stages: 1 }` by default).
+    #[serde(default)]
+    pub split: Split,
     /// How this trainer joins or creates a gossip cluster.
     pub participation: Participation,
     /// Enable public Iroh address discovery and relays.
@@ -101,23 +96,41 @@ pub struct TrainingConfig {
 }
 
 impl TrainingConfig {
-    /// Checks settings before allocating the model or opening an endpoint.
+    /// Checks settings against `model` before allocating tensors or opening a socket.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid dimensions, timing, membership, or optimizer settings.
-    pub fn validate(&self) -> Result<()> {
+    /// Returns an error for invalid dimensions, pipeline splits, timing, membership,
+    /// or optimizer settings.
+    pub fn validate<M: ModelSpec>(&self, model: &M) -> Result<()> {
+        let meta = model.metadata()?;
+        meta.tokens.validate()?;
+        let pipeline = model.pipeline(&self.split)?;
         match &self.participation {
             Participation::Solo => ensure!(
                 !self.internet && self.leave_at.is_none(),
                 "solo training cannot use group settings"
             ),
-            Participation::Create(size) => check_size(*size)?,
-            Participation::Join(invite) => invite.validate_scope(self.internet)?,
+            Participation::Create(size) => {
+                check_size(*size)?;
+                ensure!(
+                    pipeline.stage_count() == 1,
+                    "multi-stage networked training requires multi-stage transport (Slice 2C)"
+                );
+            }
+            Participation::Join(invite) => {
+                invite.validate_scope(self.internet)?;
+                ensure!(
+                    pipeline.stage_count() == 1,
+                    "multi-stage networked training requires multi-stage transport (Slice 2C)"
+                );
+            }
         }
+        let max_context = usize::try_from(meta.tokens.max_context)
+            .context("model max_context overflows usize")?;
         ensure!(
-            (1..=CONTEXT).contains(&self.context),
-            "context must be 1..={CONTEXT}"
+            (1..=max_context).contains(&self.context),
+            "context must be 1..={max_context}"
         );
         ensure!((1..=128).contains(&self.batch), "batch must be 1..=128");
         ensure!((1..=256).contains(&self.threads), "threads must be 1..=256");
@@ -161,284 +174,77 @@ impl TrainingConfig {
             .context("sync threshold overflow")?;
         Ok(())
     }
-}
 
-/// Local startup signals, carried only on the private worker pipe.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Gate {
-    /// The parent has checked every worker's initial validation and roster.
-    Prime,
-    /// Every child has finished exactly one step.
-    Go,
-}
-/// Callbacks and private discovery channels for one local worker.
-pub struct LocalWorker {
-    /// Local device ordinal.
-    pub index: usize,
-    /// Already bound transport.
-    pub transport: Transport,
-    /// Complete addresses supplied by the parent.
-    pub roster: oneshot::Receiver<Vec<iroh::EndpointAddr>>,
-    /// Prime and Go commands.
-    pub gate: mpsc::Receiver<Gate>,
-    /// Returns verified live IDs and the first successful step to the parent.
-    pub ready: mpsc::Sender<Startup>,
-}
-/// Training-side startup responses.
-pub enum Startup {
-    /// Exact live cohort including the local endpoint.
-    Ready(Vec<[u8; 32]>),
-    /// Successful first step and token count.
-    Primed(u64),
-}
-struct RunDescriptorV2<'a> {
-    config: &'a TrainingConfig,
-    corpus: [u8; 32],
-    layout: [u8; 32],
-    weights: [u8; 32],
-}
-impl RunDescriptorV2<'_> {
-    fn digest(&self) -> Result<[u8; 32]> {
-        let c = self.config;
-        let mut h = blake3::Hasher::new();
-        for bytes in [
-            b"agora-run-v2".as_slice(),
-            crate::net::SPARTA_ALPN,
-            arguments::REVISION.as_bytes(),
-            b"OLMicro-v1/fp32/AdamW-default/clip1",
-            b"physical100:99/skip-null-empty/shuffle-v2/256/2097152",
-        ] {
-            h.update(&u32::try_from(bytes.len())?.to_le_bytes())
-                .update(bytes);
-        }
-        for digest in [
-            arguments::pinned_digest("config.json")?,
-            arguments::pinned_digest("tokenizer.json")?,
-            self.corpus,
-            self.weights,
-            self.layout,
-        ] {
-            h.update(&digest);
-        }
-        h.update(&arguments::EOS.to_le_bytes())
-            .update(&PARTITION_VERSION.to_le_bytes());
-        for n in [
-            PARTITIONS as u64,
-            c.partition_seed,
-            c.batch as u64,
-            c.context as u64,
-            c.lr.to_bits(),
-            c.sync_every as u64,
-        ] {
-            h.update(&n.to_le_bytes());
-        }
-        h.update(&[
-            1,
-            match c.wire_precision {
-                WirePrecision::Fp24 => 0,
-                WirePrecision::Fp32 => 1,
-            },
-        ]);
-        Ok(*h.finalize().as_bytes())
+    /// Runs a direct trainer for `model`, cleaning up the owner, feeder and router on all exits.
+    pub async fn run<M: ModelSpec>(self, model: M, report: impl Fn(Progress)) -> Result<()> {
+        self.run_inner(model, None, report).await
     }
-}
-struct Prepared {
-    corpus: Corpus,
-    run: [u8; 32],
-    layout: [u8; 32],
-    device: Device,
-    parameters: usize,
-    timings: String,
-}
-pub(crate) struct OwnerState {
-    bundle: LoadedOlmicro,
-    optimizer: nn::Optimizer,
-    pub sparta: Sparta,
-    validation: Vec<(Tensor, Tensor)>,
-    pub version: u64,
-}
-impl OwnerState {
-    fn load(c: &TrainingConfig, index: usize) -> Result<(Self, Prepared)> {
-        tch::set_num_threads(c.threads);
-        let start = Instant::now();
-        let index_data = crate::data::CorpusIndex::inspect(&c.data)?;
-        let inspect_ms = start.elapsed().as_millis();
-        let start = Instant::now();
-        let corpus = Corpus::with_index(index_data, &c.model_dir)?;
-        let tokenizer_ms = start.elapsed().as_millis();
-        let windows = corpus.validation_batches(c.batch, c.context, 4)?;
-        let device = c.device.resolve(index)?;
-        let validation = windows
-            .iter()
-            .map(|batch| batch.to_device(device))
-            .collect::<Result<_>>()?;
-        let start = Instant::now();
-        let bundle = Olmicro::load(&c.model_dir, device, c.weights.as_deref())?;
-        let optimizer = nn::AdamW::default().build(&bundle.store, c.lr)?;
-        let model_ms = start.elapsed().as_millis();
-        let parameters = bundle
-            .store
-            .trainable_variables()
-            .iter()
-            .map(Tensor::numel)
-            .sum();
-        let start = Instant::now();
-        let mut sparta = Sparta::new(&bundle.store, c.partition_seed)?;
-        let sparta_ms = start.elapsed().as_millis();
-        let start = Instant::now();
-        if !matches!(c.participation, Participation::Solo) {
-            sparta.prepare_indices(1)?;
-        }
-        let warmup_ms = start.elapsed().as_millis();
-        let layout = sparta.layout_fingerprint();
-        let run = RunDescriptorV2 {
-            config: c,
-            corpus: *corpus.id.as_bytes(),
-            layout,
-            weights: bundle.source_digest,
-        }
-        .digest()?;
-        let timings = format!(
-            "requested={:?} inspect_ms={inspect_ms} tokenizer_ms={tokenizer_ms} model_ms={model_ms} sparta_ms={sparta_ms} warmup_ms={warmup_ms}",
-            c.device
-        );
-        Ok((
-            Self {
-                bundle,
-                optimizer,
-                sparta,
-                validation,
-                version: 1,
-            },
-            Prepared {
-                corpus,
-                run,
-                layout,
-                device,
-                parameters,
-                timings,
-            },
-        ))
-    }
-    fn step(
-        &mut self,
-        batch: HostBatch,
-        step: usize,
-        control: Option<StageControl>,
-        n: u64,
-    ) -> Result<f64> {
-        let (x, y) = batch.to_device(self.bundle.store.device())?;
-        let value = optimize(&self.bundle.model, &mut self.optimizer, &x, &y, step)?;
-        self.version += 1;
-        if let Some(c) = control {
-            c.record_step(n)?;
-        }
-        Ok(value)
-    }
-    fn evaluate(&mut self) -> Result<(u64, f64)> {
-        let _ng = tch::no_grad_guard();
-        let losses = self
-            .validation
-            .iter()
-            .map(|(x, y)| self.bundle.model.loss(x, y))
-            .collect::<Vec<_>>();
-        let loss = Tensor::stack(&losses, 0)
-            .mean(Kind::Float)
-            .f_double_value(&[])?;
-        ensure!(loss.is_finite(), "non-finite validation loss");
-        Ok((self.version, loss))
-    }
-}
-// Each command captures a typed oneshot response. The single outstanding step
-// cannot overtake a queued snapshot or commit.
-type Command = Box<dyn FnOnce(&mut OwnerState) + Send>;
-#[derive(Clone)]
-pub(crate) struct ModelOwner(mpsc::Sender<Command>);
-impl ModelOwner {
-    async fn start(
-        config: TrainingConfig,
-        index: usize,
-    ) -> Result<(Self, Prepared, std::thread::JoinHandle<()>)> {
-        let (tx, mut rx) = mpsc::channel::<Command>(4);
-        let (ready, wait) = oneshot::channel();
-        let handle = std::thread::Builder::new()
-            .name("model-owner".into())
-            .spawn(move || {
-                let (mut owner, prepared) = match OwnerState::load(&config, index) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = ready.send(Err(e));
-                        return;
-                    }
-                };
-                if ready.send(Ok(prepared)).is_err() {
-                    return;
-                }
-                while let Some(cmd) = rx.blocking_recv() {
-                    cmd(&mut owner);
-                }
-            })?;
-        match wait
-            .await
-            .context("model owner failed during preparation")
-            .and_then(|r| r)
-        {
-            Ok(prepared) => Ok((Self(tx), prepared, handle)),
-            Err(err) => {
-                let _ = handle.join();
-                Err(err)
-            }
-        }
-    }
-    pub async fn call<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut OwnerState) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .send(Box::new(move |owner| {
-                if !tx.is_closed() {
-                    let _ = tx.send(f(owner));
-                }
-            }))
-            .await
-            .map_err(|_| anyhow::anyhow!("owner stopped"))?;
-        rx.await.context("model owner failed")?
-    }
-}
-impl TrainingConfig {
-    /// Runs a direct trainer, cleaning up the owner, feeder and router on all exits.
-    pub async fn run(self, report: impl Fn(Progress)) -> Result<()> {
-        self.run_inner(None, report).await
-    }
-    /// Runs a prebound worker under the one-time local startup gate.
-    pub async fn run_local(self, worker: LocalWorker, report: impl Fn(Progress)) -> Result<()> {
-        self.run_inner(Some(worker), report).await
-    }
-    async fn run_inner(
+
+    /// Runs a prebound worker for `model` under the one-time local startup gate.
+    pub async fn run_local<M: ModelSpec>(
         self,
+        model: M,
+        worker: LocalWorker,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        self.run_inner(model, Some(worker), report).await
+    }
+
+    async fn run_inner<M: ModelSpec>(
+        self,
+        model: M,
         mut local: Option<LocalWorker>,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        self.validate()?;
+        self.validate(&model)?;
+        let expected_local_peers = if let Some(worker) = local.as_ref() {
+            let pipeline = model.pipeline(&self.split)?;
+            ensure!(
+                pipeline.stage_count() == 1,
+                "multi-stage local networking requires multi-stage transport (Slice 2C)"
+            );
+            ensure!(!self.internet, "local worker cannot enable internet mode");
+            let Participation::Create(n) = self.participation else {
+                anyhow::bail!("run_local requires Participation::Create(n)");
+            };
+            ensure!(
+                (2..=256).contains(&n),
+                "local training requires 2..=256 peers"
+            );
+            ensure!(
+                worker.index < n,
+                "local worker index {} out of range for {n} peers",
+                worker.index
+            );
+            Some(n)
+        } else {
+            None
+        };
         let index = local.as_ref().map_or(0, |w| w.index);
         let mut network = local.as_ref().map(|w| w.transport.clone());
         let mut owner_thread = None;
         let mut session = None;
         let mut saved = None;
         let result = async {
-            let (owner, prepared, handle) = ModelOwner::start(self.clone(), index).await?;
+            let (owner, prepared, handle) = ModelOwner::start(model, self.clone(), index).await?;
             owner_thread = Some(handle);
             let mut cohort = None;
             if let Some(worker) = local.as_mut() {
+                let expected = expected_local_peers.unwrap();
                 let roster = (&mut worker.roster).await?;
-                worker.transport.install_local_seeds(&roster)?;
-                cohort = Some(
-                    roster
-                        .iter()
-                        .map(|a| *a.id.as_bytes())
-                        .collect::<std::collections::BTreeSet<_>>(),
+                ensure!(
+                    roster.len() == expected,
+                    "local roster size {} != expected {expected}",
+                    roster.len()
                 );
+                let ids: std::collections::BTreeSet<_> =
+                    roster.iter().map(|a| *a.id.as_bytes()).collect();
+                ensure!(
+                    ids.len() == expected && ids.contains(&worker.transport.peer_id()),
+                    "local roster contains duplicate or missing peer IDs"
+                );
+                worker.transport.install_local_seeds(&roster)?;
+                cohort = Some(ids);
             } else {
                 let relay = self
                     .relay
@@ -497,11 +303,16 @@ impl TrainingConfig {
                 .unwrap_or(2)
                 .clamp(1, 4);
 
-            let validation_loss = owner.call(OwnerState::evaluate).await?.1;
+            let stage0_layout = *prepared
+                .stage_layouts
+                .first()
+                .context("pipeline must contain at least one stage")?;
+            let validation_loss = owner.evaluate().await?.1;
             report(Progress::Started {
                 name: name.clone(),
                 run: prepared.run,
-                layout: prepared.layout,
+                layout: stage0_layout,
+                stages: prepared.pipeline.stage_count(),
                 device: format!("{:?}", prepared.device),
                 peers: session.as_ref().map_or(1, |s| s.live_remote_trainers() + 1),
                 parameters: prepared.parameters,
@@ -512,7 +323,11 @@ impl TrainingConfig {
             let mut sync = Synchronizer::new(
                 session.clone(),
                 owner.clone(),
-                prepared.layout,
+                StageBinding {
+                    run: prepared.run,
+                    stage: 0,
+                    layout: stage0_layout,
+                },
                 WireCodec::ExpSplitZstd(self.wire_precision),
                 self.timeout,
             )?;
@@ -522,7 +337,7 @@ impl TrainingConfig {
                 .feed()?;
             let n = (self.batch * self.context) as u64;
             let threshold = n * self.sync_every as u64;
-            let control = session.as_ref().map(|s| s.control());
+            let controls: Vec<_> = session.iter().map(|s| s.control()).collect();
             let mut loss = 0.;
             let mut count = 0usize;
             let mut step = 0usize;
@@ -541,8 +356,7 @@ impl TrainingConfig {
                         .await?;
                     ensure!(w.gate.recv().await == Some(Gate::Prime), "expected Prime");
                     let batch = feeder.next().await?;
-                    let publisher = control.clone();
-                    loss = owner.call(move |o| o.step(batch, 1, publisher, n)).await?;
+                    loss = owner.step(batch, 1, controls.clone(), n).await?;
                     step = 1;
                     count = 1;
                     w.ready.send(Startup::Primed(n)).await?;
@@ -568,7 +382,7 @@ impl TrainingConfig {
                             count += 1;
                             step += 1;
                             if step < end && step.is_multiple_of(self.sync_every) {
-                                let (version, val) = owner.call(OwnerState::evaluate).await?;
+                                let (version, val) = owner.evaluate().await?;
                                 let rate = step as f64 * n as f64 / start.elapsed().as_secs_f64();
                                 report(sync.report(&name, step, version, loss / count as f64, val, rate, false));
                                 count = 0;
@@ -578,10 +392,10 @@ impl TrainingConfig {
                         batch = feeder.next(), if steps.is_empty() => {
                             let batch = batch?;
                             let owner = owner.clone();
-                            let publisher = control.clone();
+                            let publishers = controls.clone();
                             let next = step + 1;
                             steps.spawn(async move {
-                                owner.call(move |o| o.step(batch, next, publisher, n)).await
+                                owner.step(batch, next, publishers, n).await
                             });
                         }
                         _ = async {
@@ -608,7 +422,7 @@ impl TrainingConfig {
                         "local discovery degraded"
                     );
                 }
-                let (version, val) = owner.call(OwnerState::evaluate).await?;
+                let (version, val) = owner.evaluate().await?;
                 let run = blake3::Hash::from_bytes(prepared.run);
                 let retired = if self.leave_at.is_some() {
                     format!("retired-{step}-")
@@ -616,13 +430,9 @@ impl TrainingConfig {
                     String::new()
                 };
                 let prefix = format!("{retired}{run}-{name}");
-                let dir = self.out.clone();
                 let saving = Instant::now();
                 let path = owner
-                    .call(move |o| {
-                        ensure!(o.version == version, "model changed after validation");
-                        save_atomic(&o.bundle.store, &dir, &prefix)
-                    })
+                    .save(LoadScope::Full, version, self.out.clone(), prefix)
                     .await?;
                 saved = Some(path.clone());
                 report(sync.report(
@@ -666,70 +476,31 @@ impl TrainingConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::server::device::DevicePolicy;
-    #[test]
-    fn compatibility_descriptor_is_canonical() -> Result<()> {
-        let mut cfg = TrainingConfig {
-            model_dir: "model".into(),
-            weights: None,
-            participation: Participation::Solo,
-            internet: false,
-            relay: None,
-            serve_relay: None,
-            leave_at: None,
-            data: "data".into(),
-            out: "out".into(),
-            steps: 1,
-            sync_every: 20,
-            batch: 1,
-            context: 64,
-            threads: 2,
-            lr: 0.0001,
-            timeout: Duration::from_secs(600),
-            wire_precision: WirePrecision::Fp24,
-            partition_seed: 1337,
-            device: DevicePolicy::Cpu,
-            bandwidth_mbps: 0.,
-            startup_timeout: Duration::from_secs(180),
-            sentinel: SentinelConfig::default(),
-        };
-        let digest = |c: &TrainingConfig, w| {
-            RunDescriptorV2 {
-                config: c,
-                corpus: [1; 32],
-                layout: [2; 32],
-                weights: [w; 32],
-            }
-            .digest()
-        };
-        // Golden descriptor includes the Stage 1 step 81000 revision and manifest.
-        let baseline = digest(&cfg, 3)?;
-        assert_eq!(
-            blake3::Hash::from_bytes(baseline).to_string(),
-            "1761144ab3d813d76a57febd2405077856eae37c31d45855396459439af5f16b"
-        );
-        cfg.participation = Participation::Create(3);
-        cfg.steps = 777;
-        cfg.data = "elsewhere".into();
-        cfg.device = DevicePolicy::Mps;
-        cfg.bandwidth_mbps = 123.;
-        assert_eq!(baseline, digest(&cfg, 3)?);
-        assert_ne!(baseline, digest(&cfg, 4)?);
-        for i in 0..6 {
-            let mut other = cfg.clone();
-            match i {
-                0 => other.lr *= 2.,
-                1 => other.context += 1,
-                2 => other.batch += 1,
-                3 => other.partition_seed += 1,
-                4 => other.sync_every += 1,
-                _ => other.wire_precision = WirePrecision::Fp32,
-            }
-            assert_ne!(baseline, digest(&other, 3)?);
-        }
-        Ok(())
-    }
+/// Local startup signals, carried only on the private worker pipe.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Gate {
+    /// The parent has checked every worker's initial validation and roster.
+    Prime,
+    /// Every child has finished exactly one step.
+    Go,
+}
+/// Callbacks and private discovery channels for one local worker.
+pub struct LocalWorker {
+    /// Local device ordinal.
+    pub index: usize,
+    /// Already bound transport.
+    pub transport: Transport,
+    /// Complete addresses supplied by the parent.
+    pub roster: oneshot::Receiver<Vec<iroh::EndpointAddr>>,
+    /// Prime and Go commands.
+    pub gate: mpsc::Receiver<Gate>,
+    /// Returns verified live IDs and the first successful step to the parent.
+    pub ready: mpsc::Sender<Startup>,
+}
+/// Training-side startup responses.
+pub enum Startup {
+    /// Exact live cohort including the local endpoint.
+    Ready(Vec<[u8; 32]>),
+    /// Successful first step and token count.
+    Primed(u64),
 }

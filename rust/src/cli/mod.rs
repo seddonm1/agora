@@ -1,4 +1,5 @@
 //! Commands, defaults, JSON config loading, and conversion from user input to library settings.
+mod catalog;
 mod fetch;
 mod local;
 mod output;
@@ -7,19 +8,19 @@ use std::{fs, io::Read, net::SocketAddr, path::Path, path::PathBuf, time::Durati
 
 use agora_server::{
     core::{Participation, TrainingConfig},
+    models::spec::Split,
     net::{
         Invite,
         protocol::sentinel::{SentinelConfig, SentinelMode},
     },
     tch::{DEFAULT_PARTITION_SEED, WirePrecision},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use catalog::ModelId;
 use clap::{ArgGroup, Args, Parser};
 use serde::Deserialize;
 
-const MODEL_DIR: &str = "models/olmicro-275m-base";
 const DEFAULT_DATA: &str = "data";
-const DEFAULT_OUT: &str = "runs/olmicro";
 
 /// The server's top-level commands.
 #[derive(Parser)]
@@ -30,9 +31,12 @@ const DEFAULT_OUT: &str = "runs/olmicro";
 enum Cli {
     /// Download and verify the pinned checkpoint and tokenizer.
     Fetch {
-        /// Directory for the published model files.
-        #[arg(long, default_value = MODEL_DIR)]
-        model_dir: PathBuf,
+        /// Model family to fetch.
+        #[arg(long, value_enum, default_value_t = ModelId::Olmicro)]
+        model: ModelId,
+        /// Directory for the published model files (defaults to the model's standard path).
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
     },
     /// Train a model locally or in a consensus-free Iroh cluster.
     ///
@@ -69,6 +73,12 @@ impl From<PrecisionConfig> for WirePrecision {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
+    /// Model family identifier (`"olmicro"` default).
+    model: Option<ModelId>,
+    /// Number of balanced pipeline stages (`>= 1`). Mutually exclusive with `pipeline_cuts`.
+    pipeline_stages: Option<u16>,
+    /// Explicit interior block cut indices. Mutually exclusive with `pipeline_stages`.
+    pipeline_cuts: Option<Vec<u32>>,
     device: Option<String>,
     bandwidth_mbps: Option<f32>,
     partition_seed: Option<u64>,
@@ -142,6 +152,7 @@ struct TrainArgs {
 }
 
 struct ResolvedTrain {
+    model: ModelId,
     config: TrainingConfig,
     local: Option<usize>,
 }
@@ -173,18 +184,32 @@ impl TrainArgs {
     fn resolve(self) -> Result<ResolvedTrain> {
         let participation = self.resolve_participation()?;
         let file = self.load_file_config()?;
+        let model = file.model.unwrap_or_default();
+        ensure!(
+            file.pipeline_stages.is_none() || file.pipeline_cuts.is_none(),
+            "specify at most one of pipeline_stages or pipeline_cuts"
+        );
+        let split = match (file.pipeline_stages, file.pipeline_cuts) {
+            (Some(stages), None) => Split::Balanced { stages },
+            (None, Some(cuts)) => Split::Cuts(cuts),
+            (None, None) => Split::default(),
+            (Some(_), Some(_)) => unreachable!(),
+        };
         let config = TrainingConfig {
             participation,
-            model_dir: file.model_dir.unwrap_or_else(|| PathBuf::from(MODEL_DIR)),
+            model_dir: file
+                .model_dir
+                .unwrap_or_else(|| PathBuf::from(model.default_model_dir())),
             data: self
                 .data
                 .or(file.data)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA)),
             weights: file.weights,
+            split,
             out: self
                 .out
                 .or(file.out)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
+                .unwrap_or_else(|| PathBuf::from(model.default_out_dir())),
             internet: self.internet,
             relay: file.relay,
             serve_relay: file.serve_relay,
@@ -209,8 +234,9 @@ impl TrainArgs {
                 ..SentinelConfig::default()
             },
         };
-        config.validate()?;
+        model.validate(&config)?;
         Ok(ResolvedTrain {
+            model,
             config,
             local: self.local,
         })
@@ -239,16 +265,23 @@ impl TrainArgs {
 /// Dispatches a single command. Only the binary reads arguments and writes to the terminal.
 pub(super) async fn run() -> Result<()> {
     match Cli::parse() {
-        Cli::Fetch { model_dir } => fetch::model(&model_dir).await,
+        Cli::Fetch { model, model_dir } => {
+            let dir = model_dir.unwrap_or_else(|| PathBuf::from(model.default_model_dir()));
+            model.fetch(&dir).await
+        }
         Cli::Train(args) => {
             if args.worker {
                 return local::worker().await;
             }
-            let ResolvedTrain { config, local } = args.resolve()?;
+            let ResolvedTrain {
+                model,
+                config,
+                local,
+            } = args.resolve()?;
             if let Some(peers) = local {
-                local::launch(peers, config).await
+                local::launch(model, peers, config).await
             } else {
-                config.run(output::report).await
+                model.run(config, output::report).await
             }
         }
     }
@@ -283,8 +316,14 @@ mod tests {
     fn olmicro_defaults_and_config_overrides() -> Result<()> {
         let default = train(&["--solo"])?;
         assert_eq!(default.data, PathBuf::from(DEFAULT_DATA));
-        assert_eq!(default.model_dir, PathBuf::from(MODEL_DIR));
-        assert_eq!(default.out, PathBuf::from(DEFAULT_OUT));
+        assert_eq!(
+            default.model_dir,
+            PathBuf::from(ModelId::Olmicro.default_model_dir())
+        );
+        assert_eq!(
+            default.out,
+            PathBuf::from(ModelId::Olmicro.default_out_dir())
+        );
         assert_eq!(default.wire_precision, WirePrecision::Fp24);
         assert_eq!(
             (
@@ -335,6 +374,23 @@ mod tests {
 
         // Separate `prepare` subcommand no longer exists.
         assert!(Cli::try_parse_from(["agora-server", "prepare"]).is_err());
+
+        // Pipeline split config validation: solo multi-stage works; simultaneous fields
+        // and networked multi-stage (until Slice 2C) are rejected.
+        let s2 = dir.path().join("s2.json");
+        fs::write(&s2, r#"{"model":"olmicro","pipeline_stages":2}"#)?;
+        let cfg_s2 = train(&["--solo", "--config", s2.to_str().unwrap()])?;
+        assert_eq!(cfg_s2.split, Split::Balanced { stages: 2 });
+        assert!(train(&["--config", s2.to_str().unwrap()]).is_err());
+
+        let cuts = dir.path().join("cuts.json");
+        fs::write(&cuts, r#"{"pipeline_cuts":[5]}"#)?;
+        let cfg_cuts = train(&["--solo", "--config", cuts.to_str().unwrap()])?;
+        assert_eq!(cfg_cuts.split, Split::Cuts(vec![5]));
+
+        let both = dir.path().join("both.json");
+        fs::write(&both, r#"{"pipeline_stages":2,"pipeline_cuts":[5]}"#)?;
+        assert!(train(&["--solo", "--config", both.to_str().unwrap()]).is_err());
         Ok(())
     }
 

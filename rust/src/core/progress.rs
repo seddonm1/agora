@@ -35,8 +35,10 @@ pub enum Progress {
         name: String,
         /// Compatible training descriptor.
         run: RunId,
-        /// Layout identity.
+        /// Primary stage-0 layout identity.
         layout: [u8; 32],
+        /// Number of logical pipeline stages.
+        stages: u16,
         /// Effective backend.
         device: String,
         /// Visible peers including self.
@@ -81,6 +83,8 @@ pub enum Progress {
     RoundCompleted {
         /// Public peer identifier.
         peer: PeerId,
+        /// Pipeline stage identifier (`0..stages`).
+        stage: u16,
         /// Actual selector.
         round: u64,
         /// Accepted group if any.

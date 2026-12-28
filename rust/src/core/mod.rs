@@ -21,6 +21,8 @@ pub mod optimization {
 }
 pub mod server {
     //! Each participant runs the same peer runtime.
+    pub mod descriptor;
     pub mod device;
+    pub(crate) mod owner;
     pub mod runtime;
 }
