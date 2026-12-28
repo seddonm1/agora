@@ -26,7 +26,7 @@ use io::{
     CpuExecutor, IrohRecv, IrohSend, Membership, Organization, PeerNet, SpartaNet, StreamTransport,
 };
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, QuicTransportConfig, VarInt, presets},
     protocol::Router,
@@ -37,6 +37,7 @@ use iroh_gossip::Gossip;
 use org_doc::OrgFact;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    net::SocketAddr,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -56,6 +57,21 @@ const ERR_BANNED: VarInt = VarInt::from_u32(2);
 const MAX_ORG_ENVELOPES: usize = 512;
 
 pub(crate) type StageKey = (RunId, u16);
+
+/// Endpoint networking and SENTINEL options for [`Transport`].
+#[derive(Clone, Debug, Default)]
+pub struct TransportOptions {
+    /// Enable public Iroh DNS discovery and default `n0` relays.
+    pub internet: bool,
+    /// Optional custom Iroh relay URL (connect to a remote relay, or advertise
+    /// this URL when `serve_relay` is set behind a TLS proxy/domain).
+    pub relay: Option<RelayUrl>,
+    /// Optional local socket address on which to run an embedded in-process
+    /// `iroh-relay` server inside this node (e.g. `0.0.0.0:3340` on a hosted VM).
+    pub serve_relay: Option<SocketAddr>,
+    /// Immutable SENTINEL gating and organization ban-voting configuration.
+    pub sentinel: SentinelConfig,
+}
 
 /// Shared network service for one endpoint.
 #[derive(Clone)]
@@ -105,6 +121,7 @@ struct TransportInner {
     org_writes_tx: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
     org_sync_tx: watch::Sender<u64>,
     org_task: Mutex<Option<JoinHandle<()>>>,
+    relay_server: Mutex<Option<crate::net::RelayServer>>,
     root: CancellationToken,
 }
 
@@ -274,7 +291,18 @@ impl Transport {
 
     /// Creates a private group with an immutable [`SentinelConfig`].
     pub async fn create_with_sentinel(internet: bool, sentinel: SentinelConfig) -> Result<Self> {
-        Self::bind(internet, Invite::create(), sentinel).await
+        Self::create_with_options(TransportOptions {
+            internet,
+            relay: None,
+            serve_relay: None,
+            sentinel,
+        })
+        .await
+    }
+
+    /// Creates a private group with full [`TransportOptions`] (including optional custom/embedded relay).
+    pub async fn create_with_options(opts: TransportOptions) -> Result<Self> {
+        Self::bind(opts, Invite::create()).await
     }
 
     /// Binds an endpoint using an already parsed invite and default SENTINEL configuration.
@@ -288,8 +316,23 @@ impl Transport {
         invite: Invite,
         sentinel: SentinelConfig,
     ) -> Result<Self> {
-        invite.validate_scope(internet)?;
-        Self::bind(internet, invite, sentinel).await
+        Self::join_with_options(
+            invite,
+            TransportOptions {
+                internet,
+                relay: None,
+                serve_relay: None,
+                sentinel,
+            },
+        )
+        .await
+    }
+
+    /// Binds an endpoint using an already parsed invite and full [`TransportOptions`].
+    pub async fn join_with_options(invite: Invite, opts: TransportOptions) -> Result<Self> {
+        invite
+            .validate_scope(opts.internet || opts.relay.is_some() || opts.serve_relay.is_some())?;
+        Self::bind(opts, invite).await
     }
 
     /// Binds immediately for local workers with default SENTINEL configuration.
@@ -299,7 +342,26 @@ impl Transport {
 
     /// Binds immediately for local workers with an immutable [`SentinelConfig`].
     pub async fn bind_local_with_sentinel(key: [u8; 32], sentinel: SentinelConfig) -> Result<Self> {
-        Self::bind(false, Invite { key, seeds: vec![] }, sentinel).await
+        Self::bind(
+            TransportOptions {
+                internet: false,
+                relay: None,
+                serve_relay: None,
+                sentinel,
+            },
+            Invite { key, seeds: vec![] },
+        )
+        .await
+    }
+
+    /// Returns the URL of the in-process embedded relay server, if `serve_relay` was enabled.
+    pub fn served_relay_url(&self) -> Option<RelayUrl> {
+        self.inner
+            .relay_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.url().clone())
     }
 
     /// Current endpoint address for the private bootstrap pipe.
@@ -342,18 +404,39 @@ impl Transport {
         Ok(())
     }
 
-    async fn bind(internet: bool, invite: Invite, sentinel_cfg: SentinelConfig) -> Result<Self> {
+    async fn bind(opts: TransportOptions, invite: Invite) -> Result<Self> {
+        let TransportOptions {
+            internet,
+            relay,
+            serve_relay,
+            sentinel: sentinel_cfg,
+        } = opts;
         sentinel_cfg.validate()?;
+        let (bans_tx, bans_rx) = watch::channel(BTreeSet::new());
+        let relay_server = match serve_relay {
+            Some(bind_addr) => Some(
+                crate::net::RelayServer::spawn_with_ban_watch(bind_addr, relay.clone(), bans_rx)
+                    .await?,
+            ),
+            None => None,
+        };
+        let effective_relay = relay_server.as_ref().map(|s| s.url().clone()).or(relay);
+        let allow_relay = internet || effective_relay.is_some();
         if !invite.seeds.is_empty() {
-            invite.validate_scope(internet)?;
+            invite.validate_scope(allow_relay)?;
         }
-        let builder = if internet {
+        let mut builder = if internet {
             Endpoint::builder(presets::N0)
+        } else if effective_relay.is_some() {
+            Endpoint::builder(presets::Minimal)
         } else {
             Endpoint::builder(presets::Minimal)
                 .clear_ip_transports()
                 .bind_addr("127.0.0.1:0")?
         };
+        if let Some(url) = effective_relay {
+            builder = builder.relay_mode(RelayMode::custom([url]));
+        }
         let lookup = MemoryLookup::from_endpoint_info(invite.seeds.clone());
         let config = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(256 * 1024))
@@ -365,7 +448,7 @@ impl Transport {
             .address_lookup(lookup.clone())
             .bind()
             .await?;
-        if internet {
+        if allow_relay {
             timeout(Duration::from_secs(30), endpoint.online())
                 .await
                 .context("Iroh relay unavailable")?;
@@ -402,7 +485,6 @@ impl Transport {
         let seeds = Mutex::new(invite.seeds.iter().map(|a| (a.id, a.clone())).collect());
         let local_id = *router.endpoint().id().as_bytes();
         let org = Mutex::new(OrgState::new(local_id, sentinel_cfg.ban_quorum));
-        let (bans_tx, _) = watch::channel(BTreeSet::new());
         let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
         let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
         let inner = Arc::new(TransportInner {
@@ -415,7 +497,7 @@ impl Transport {
             outbound_conns: Mutex::default(),
             inbound_conns,
             invite,
-            internet,
+            internet: allow_relay,
             origin: Instant::now(),
             incarnation,
             seeds,
@@ -429,6 +511,7 @@ impl Transport {
             org_writes_tx,
             org_sync_tx,
             org_task: Mutex::default(),
+            relay_server: Mutex::new(relay_server),
             root: CancellationToken::new(),
         });
         // Weak reference so dropping the last Transport does not leak TransportInner (P1.13).
@@ -656,6 +739,7 @@ impl Transport {
                     }
                 }
                 let org = inner.org_task.lock().unwrap().take();
+                let relay_server = inner.relay_server.lock().unwrap().take();
                 let (tx, rx) = watch::channel(None);
                 tokio::spawn(async move {
                     let (router, _, _, worker) = tokio::join!(
@@ -669,9 +753,14 @@ impl Transport {
                             Ok::<_, tokio::task::JoinError>(())
                         }
                     );
+                    let relay_res = match relay_server {
+                        Some(srv) => srv.shutdown().await.map_err(|err| err.to_string()),
+                        None => Ok(()),
+                    };
                     let outcome = router
                         .map_err(|err| err.to_string())
-                        .and_then(|_| worker.map_err(|err| err.to_string()));
+                        .and_then(|_| worker.map_err(|err| err.to_string()))
+                        .and(relay_res);
                     tx.send_replace(Some(outcome));
                 });
                 rx

@@ -250,7 +250,8 @@ where
     let mut ingested: HashSet<(AuthorId, Vec<u8>, Hash)> = HashSet::new();
     let mut pending_hashes: HashMap<Hash, Vec<Entry>> = HashMap::new();
     let mut known_peers: HashSet<EndpointId> = HashSet::new();
-    let mut next_sync = Instant::now() + Duration::from_millis(250);
+    let mut next_sync = Instant::now() + Duration::from_millis(500);
+    let mut sync_cursor: usize = 0;
 
     let work = async {
         loop {
@@ -276,15 +277,22 @@ where
                     let Some(inner) = weak.upgrade() else { break; };
                     let candidates = inner.org_candidate_addrs();
                     known_peers.retain(|id| candidates.iter().any(|a| a.id == *id));
-                    let fresh: Vec<_> = candidates
-                        .into_iter()
+                    let mut to_sync: Vec<_> = candidates
+                        .iter()
                         .filter(|addr| known_peers.insert(addr.id))
+                        .cloned()
                         .collect();
-                    if !fresh.is_empty() {
-                        let _ = doc.start_sync(fresh).await;
+                    if to_sync.is_empty() && !candidates.is_empty() {
+                        // Round-robin anti-entropy range reconciliation with one peer per tick.
+                        let idx = sync_cursor % candidates.len();
+                        sync_cursor = sync_cursor.wrapping_add(1);
+                        to_sync.push(candidates[idx].clone());
+                    }
+                    if !to_sync.is_empty() {
+                        let _ = doc.start_sync(to_sync).await;
                     }
                     scan_doc(&inner, &doc, &blobs, &mut ingested).await;
-                    next_sync = Instant::now() + Duration::from_secs(2);
+                    next_sync = Instant::now() + Duration::from_secs(1);
                 }
                 maybe = events.next() => {
                     let Some(Ok(ev)) = maybe else { break; };

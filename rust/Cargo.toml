@@ -12,6 +12,7 @@ iroh = "1.7.0"
 iroh-blobs = "0.103.0"
 iroh-docs = "0.101.0"
 iroh-gossip = "0.101.0"
+iroh-relay = { version = "1.7.0", features = ["server"] }
 iroh-tickets = "1.0.0"
 parquet = { version = "60.3.0", default-features = false, features = ["snap", "zstd", "flate2-rust_backend"] }
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }

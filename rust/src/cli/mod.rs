@@ -3,7 +3,7 @@ mod fetch;
 mod local;
 mod output;
 
-use std::{fs, io::Read, path::Path, path::PathBuf, time::Duration};
+use std::{fs, io::Read, net::SocketAddr, path::Path, path::PathBuf, time::Duration};
 
 use agora_server::{
     core::{Participation, TrainingConfig},
@@ -99,6 +99,12 @@ struct FileConfig {
     wire_precision: Option<PrecisionConfig>,
     /// Optional step at which to retire gracefully and save local weights.
     leave_at: Option<usize>,
+    /// Optional custom Iroh relay URL (connect to a remote relay, or advertise
+    /// this URL when `serve_relay` is enabled behind a TLS reverse proxy).
+    relay: Option<String>,
+    /// Optional local socket address to host an in-process `iroh-relay` server
+    /// inside this node (e.g. `"0.0.0.0:3340"`).
+    serve_relay: Option<SocketAddr>,
     /// SENTINEL anomaly gating mode (`"enforce"`, `"monitor"`, or `"off"`).
     sentinel: Option<SentinelMode>,
     /// Distinct non-banned peer votes required to ban a client (`0` disables bans).
@@ -180,6 +186,8 @@ impl TrainArgs {
                 .or(file.out)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
             internet: self.internet,
+            relay: file.relay,
+            serve_relay: file.serve_relay,
             leave_at: file.leave_at,
             steps: file.steps.unwrap_or(400),
             sync_every: file.sync_every.unwrap_or(20),

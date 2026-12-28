@@ -936,6 +936,14 @@ async fn stage_close_retires_outstanding_acceptance() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn iroh_docs_post_sentinel_ledger_converges_for_live_and_late_peers() -> Result<()> {
     let mut p = peers(&[10, 20, 30], &[100., 100., 0.], 4).await?;
+    let mut _stores = Vec::new();
+    for (i, val) in [1.0f64, 1.05, 1.10].into_iter().enumerate() {
+        let store = nn::VarStore::new(Device::Cpu);
+        let mut w = store.root().ones("weight", &[80]);
+        let _ = tch::no_grad(|| w.fill_(val));
+        p[i].sparta = Sparta::new(&store, 1337)?;
+        _stores.push(store);
+    }
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 3,
@@ -996,4 +1004,114 @@ async fn iroh_docs_post_sentinel_ledger_converges_for_live_and_late_peers() -> R
     late_transport.shutdown().await?;
     assert_eq!(late_transport.budget_metrics().0, 0);
     close(p).await
+}
+
+/// Starts Peer 0 with an in-process embedded `iroh-relay` (`serve_relay`), verifies
+/// Peer 1 joins through Peer 0's relay via `RelayMode::Custom`, completes a full SPARTA
+/// AllReduce round + `iroh-docs` ledger sync, and shuts down cleanly (including the relay).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_iroh_relay_connects_trainers_end_to_end() -> Result<()> {
+    use agora_server::net::TransportOptions;
+
+    // Peer 0 hosts the embedded `iroh-relay` right inside the same process!
+    let t0 = Transport::create_with_options(TransportOptions {
+        internet: false,
+        relay: None,
+        serve_relay: Some("127.0.0.1:0".parse()?),
+        sentinel: Default::default(),
+    })
+    .await?;
+    let relay_url = t0
+        .served_relay_url()
+        .context("creator did not expose in-process relay URL")?;
+    assert!(
+        t0.address().relay_urls().any(|u| *u == relay_url),
+        "creator endpoint did not attach to its own in-process relay {relay_url}"
+    );
+
+    let mut init0 = LocalProgress::trainer(100.0);
+    init0.since_sync_tokens = 5;
+    let s0 = t0.join_stage([42; 32], 0, init0).await?;
+    let invite = agora_server::net::Invite::parse(&s0.invite())?;
+
+    // Peer 1 connects using Peer 0's in-process relay URL.
+    let t1 = Transport::join_with_options(
+        invite,
+        TransportOptions {
+            internet: false,
+            relay: Some(relay_url.clone()),
+            serve_relay: None,
+            sentinel: Default::default(),
+        },
+    )
+    .await?;
+    assert!(
+        t1.address().relay_urls().any(|u| *u == relay_url),
+        "joiner endpoint did not attach to Peer 0's in-process relay {relay_url}"
+    );
+    let mut init1 = LocalProgress::trainer(0.0);
+    init1.since_sync_tokens = 15;
+    let s1 = t1.join_stage([42; 32], 0, init1).await?;
+
+    let store0 = nn::VarStore::new(Device::Cpu);
+    let mut w0 = store0.root().ones("weight", &[40]);
+    let _ = tch::no_grad(|| w0.fill_(1.0));
+    let sparta0 = Sparta::new(&store0, 1337)?;
+
+    let store1 = nn::VarStore::new(Device::Cpu);
+    let mut w1 = store1.root().ones("weight", &[40]);
+    let _ = tch::no_grad(|| w1.fill_(5.0));
+    let sparta1 = Sparta::new(&store1, 1337)?;
+
+    let mut p = vec![
+        Peer {
+            transport: t0,
+            session: s0,
+            sparta: sparta0,
+        },
+        Peer {
+            transport: t1,
+            session: s1,
+            sparta: sparta1,
+        },
+    ];
+    for peer in &p {
+        ensure!(
+            peer.session.wait_for_peers(1, WAIT).await == 1,
+            "relayed peer discovery failed"
+        );
+    }
+
+    let limits = RoundLimits {
+        chunk_elems: 1,
+        max_members: 2,
+        sender_ms: 1000,
+        round_ms: 6000,
+    };
+    let active = form(&mut p, 1, limits).await?;
+    let outputs = try_join_all(active.into_iter().map(execute)).await?;
+    for (peer, out) in p.iter_mut().zip(outputs) {
+        verify(peer, out, &[4.0; 2])?;
+    }
+
+    let id0 = p[0].session.peer_id();
+    let id1 = p[1].session.peer_id();
+    timeout(WAIT, async {
+        loop {
+            if p[0].transport.peer_credits(&id0).attested_tokens == 5
+                && p[0].transport.peer_credits(&id1).attested_tokens == 15
+                && p[1].transport.peer_credits(&id0).attested_tokens == 5
+                && p[1].transport.peer_credits(&id1).attested_tokens == 15
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("relayed iroh-docs ledger did not converge")?;
+
+    close(p).await?;
+    drop((store0, store1));
+    Ok(())
 }

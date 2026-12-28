@@ -68,6 +68,10 @@ pub struct TrainingConfig {
     pub participation: Participation,
     /// Enable public Iroh address discovery and relays.
     pub internet: bool,
+    /// Optional custom Iroh relay URL (remote relay or public URL advertised for `serve_relay`).
+    pub relay: Option<String>,
+    /// Optional local socket address on which to host an in-process `iroh-relay` server.
+    pub serve_relay: Option<std::net::SocketAddr>,
     /// Optional step at which to retire gracefully and save local weights.
     pub leave_at: Option<usize>,
     /// Location of a `.parquet` file or directory of `.parquet` files.
@@ -141,6 +145,11 @@ impl TrainingConfig {
             "invalid startup timeout"
         );
         self.sentinel.validate()?;
+        if let Some(relay) = &self.relay {
+            relay
+                .parse::<crate::net::RelayUrl>()
+                .with_context(|| format!("invalid relay URL: {relay}"))?;
+        }
         let n = self
             .batch
             .checked_mul(self.context)
@@ -431,15 +440,24 @@ impl TrainingConfig {
                         .collect::<std::collections::BTreeSet<_>>(),
                 );
             } else {
+                let relay = self
+                    .relay
+                    .as_deref()
+                    .map(str::parse::<crate::net::RelayUrl>)
+                    .transpose()
+                    .context("invalid relay URL")?;
+                let opts = crate::net::TransportOptions {
+                    internet: self.internet,
+                    relay,
+                    serve_relay: self.serve_relay,
+                    sentinel: self.sentinel,
+                };
                 network = match &self.participation {
                     Participation::Solo => None,
-                    Participation::Create(_) => {
-                        Some(Transport::create_with_sentinel(self.internet, self.sentinel).await?)
+                    Participation::Create(_) => Some(Transport::create_with_options(opts).await?),
+                    Participation::Join(invite) => {
+                        Some(Transport::join_with_options(invite.clone(), opts).await?)
                     }
-                    Participation::Join(invite) => Some(
-                        Transport::join_with_sentinel(self.internet, invite.clone(), self.sentinel)
-                            .await?,
-                    ),
                 };
             }
             let start = Instant::now();
@@ -659,6 +677,8 @@ mod tests {
             weights: None,
             participation: Participation::Solo,
             internet: false,
+            relay: None,
+            serve_relay: None,
             leave_at: None,
             data: "data".into(),
             out: "out".into(),

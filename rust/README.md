@@ -90,10 +90,20 @@ The defaults are
   "bandwidth_mbps": 0,
   "device": "auto",
   "leave_at": null,
+  "relay": null,
+  "serve_relay": null,
   "sentinel": "enforce",
   "ban_quorum": 2
 }
 ```
+
+Any publicly reachable node (such as a hosted VM trainer or future Full
+Observer) can host an in-process `iroh-relay` server by setting
+`"serve_relay": "0.0.0.0:3340"` (and optionally `"relay": "https://relay.example.com"`
+if fronted by TLS) in its JSON `--config`. Quorum-banned peers are automatically
+denied by the in-process relay, and other nodes behind firewalls/NATs connect
+through it by setting `"relay": "https://relay.example.com"` (or
+`"http://<vm-ip>:3340"` on a private network) in their `--config`.
 
 Both timeouts accept 1 through 86,400 seconds. `bandwidth_mbps` is finite
 and nonnegative. All unspecified capacities get equal shares. With positive

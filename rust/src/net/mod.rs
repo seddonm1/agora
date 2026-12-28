@@ -12,14 +12,17 @@
 //!   code with seeded fault injection.
 
 pub mod protocol;
+pub mod relay;
 pub mod sim;
 mod transport;
 
+pub use iroh::RelayUrl;
+pub use relay::RelayServer;
 pub use transport::io;
 #[doc(inline)]
 pub use transport::{
     AcceptedRound, AllReduceOutput, GroupOffer, Invite, SPARTA_ALPN, StageSession, TransferStats,
-    Transport,
+    Transport, TransportOptions,
 };
 
 #[cfg(feature = "test-hooks")]
