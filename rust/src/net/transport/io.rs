@@ -14,7 +14,10 @@ use tokio::sync::watch;
 
 use super::streams::SpartaDispatcher;
 use crate::net::protocol::{
-    AveragingMode, GroupId, PeerId, scheduling::Remotes, sentinel::Accusation,
+    AveragingMode, GroupId, PeerId,
+    ledger::{ReceiptAttestation, WorkReceipt},
+    scheduling::Remotes,
+    sentinel::Accusation,
 };
 
 /// Send half of an ordered, reliable byte stream with QUIC-style half-close and reset.
@@ -150,13 +153,20 @@ pub trait CpuExecutor: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<T>> + Send;
 }
 
-/// Capability for cluster-wide organization ban voting and enforcement.
+/// Capability for cluster-wide organization ban voting, enforcement, and
+/// post-SENTINEL work-ledger publication.
 pub trait Organization: Clone + Send + Sync + 'static {
     /// Returns `true` if `peer` is banned via organization vote quorum.
     fn is_banned(&self, peer: &PeerId) -> bool;
 
-    /// Records and broadcasts a signed SENTINEL accusation on the organization topic.
+    /// Records and broadcasts a signed SENTINEL accusation on the organization layer.
     fn accuse(&self, acc: Accusation);
+
+    /// Publishes a reducer-signed post-SENTINEL [`WorkReceipt`].
+    fn record_work_receipt(&self, receipt: WorkReceipt);
+
+    /// Publishes a receiver-signed [`ReceiptAttestation`] after receiver-side SENTINEL acceptance.
+    fn attest_work_receipt(&self, attestation: ReceiptAttestation);
 }
 
 /// Composite stage-scoped network handle driving SPARTA matchmaking and AllReduce.

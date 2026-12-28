@@ -16,6 +16,7 @@ use crate::{
     net::protocol::{
         AveragingMode, PeerId,
         all_reduce::{BufferCost, Evidence, ReduceStreamHeader, SenderState},
+        ledger::{ReceiptAttestation, WorkReceipt},
         matchmaking::{GroupInfo, JoinGroupReq, Matchmaker, MatchmakingReply as Reply, Reason},
         scheduling::RoundKey,
         sentinel::{Accusation, FaultKind, GateDecision, SentinelGate, SentinelMode, SignalScore},
@@ -30,7 +31,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -1126,6 +1127,8 @@ async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
     let first = range.start;
     let end = range.end;
     let codec = e.group.codec;
+    let mut accepted_chunks = 0u32;
+    let mut max_weight_sum = 0u128;
     for k in range {
         let write_by = if k == first {
             e.clock.initial()
@@ -1164,13 +1167,17 @@ async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
                 e.end_of_frames(src, &mut stream.rx).await?;
             }
             ensure!(e.current(src), "late or banned reducer");
+            let mut chunk_proof = None;
             let slot = if let Some(frame) = frame {
                 let evidence = frame.data.evidence;
                 match e.decode(src, frame, e.weight).await? {
-                    Some(mean) => Slot::Mean {
-                        values: mean.data,
-                        evidence,
-                    },
+                    Some(mean) => {
+                        chunk_proof = evidence;
+                        Slot::Mean {
+                            values: mean.data,
+                            evidence,
+                        }
+                    }
                     None => Slot::SentinelRejected,
                 }
             } else {
@@ -1178,15 +1185,36 @@ async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
             };
             e.record(k, slot)?;
             hook!(e.local, Point::Recorded(k));
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(chunk_proof)
         };
-        if k + 1 == end {
+        let chunk_proof = if k + 1 == end {
             hook!(e.local, Point::Fin);
             stream.tx.send_fin()?;
-            timeout_at(by, async { tokio::try_join!(read, stream.tx.await_ack()) }).await??;
+            timeout_at(by, async { tokio::try_join!(read, stream.tx.await_ack()) })
+                .await??
+                .0
         } else {
-            timeout_at(by, read).await??;
+            timeout_at(by, read).await??
+        };
+        if let Some(proof) = chunk_proof
+            && proof.weight_sum > 0
+        {
+            accepted_chunks = accepted_chunks.saturating_add(1);
+            max_weight_sum = max_weight_sum.max(proof.weight_sum);
         }
+    }
+    if accepted_chunks > 0 && max_weight_sum > 0 && e.net.is_active() && !e.net.is_banned(&id) {
+        let key = e.group.key();
+        e.net.attest_work_receipt(ReceiptAttestation {
+            attester: e.local,
+            reducer: id,
+            run_id: key.run_id,
+            stage_id: key.stage_id,
+            round: key.round,
+            group_id: key.group_id,
+            accepted_chunks,
+            max_weight_sum,
+        });
     }
     Ok(())
 }
@@ -1292,6 +1320,9 @@ async fn reducer<N: SpartaNet>(
     let mut operations = FuturesUnordered::new();
     let codec = e.group.codec;
     let mut previous: Option<Leased<Accumulator>> = None;
+    let mut receipt_chunks = 0u32;
+    let mut receipt_contributors: BTreeMap<PeerId, u64> = BTreeMap::new();
+    let rejected_before = e.stats.lock().unwrap().sentinel_rejected_senders;
     for k in range {
         let r = e.group.elem_range(k);
         let n = r.len();
@@ -1419,6 +1450,21 @@ async fn reducer<N: SpartaNet>(
             break;
         }
         e.record(k, slot)?;
+        if let Some(proof) = response.data.evidence
+            && proof.weight_sum > 0
+        {
+            receipt_chunks = receipt_chunks.saturating_add(1);
+            if e.weight > 0 && proof.contains(local) {
+                receipt_contributors.insert(e.local, e.weight);
+            }
+            for peer in &submitted {
+                let sender_id = peer.incoming.header.sender;
+                let w = peer.incoming.header.weight;
+                if w > 0 && proof.contains(e.ordinal(sender_id)) {
+                    receipt_contributors.insert(sender_id, w);
+                }
+            }
+        }
         for peer in submitted {
             operations.push(advance(e, peer, k + 1, end, Some(response.clone())));
         }
@@ -1428,6 +1474,27 @@ async fn reducer<N: SpartaNet>(
         if result.is_err() {
             e.stats.lock().unwrap().retired_senders += 1;
         }
+    }
+    if receipt_chunks > 0 && !receipt_contributors.is_empty() && e.net.is_active() {
+        let key = e.group.key();
+        let rejected_senders = e
+            .stats
+            .lock()
+            .unwrap()
+            .sentinel_rejected_senders
+            .saturating_sub(rejected_before) as u32;
+        e.net.record_work_receipt(WorkReceipt {
+            issuer: e.local,
+            run_id: key.run_id,
+            stage_id: key.stage_id,
+            round: key.round,
+            group_id: key.group_id,
+            chunk_start: first,
+            chunk_end: end,
+            accepted_chunks: receipt_chunks,
+            rejected_senders,
+            contributors: receipt_contributors.into_iter().collect(),
+        });
     }
     Ok(())
 }

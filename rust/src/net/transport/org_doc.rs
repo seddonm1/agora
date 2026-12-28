@@ -1,0 +1,402 @@
+//! Production [`Organization`](super::io::Organization) adapter backed by `iroh-docs`
+//! and `iroh-blobs`.
+//!
+//! Uses `iroh-docs` range-based set reconciliation and per-author Ed25519 signatures
+//! over a shared namespace derived from [`Invite::key`](super::Invite::key), feeding
+//! validated entries into the pure Sans-I/O [`BanTable`](crate::net::protocol::sentinel::BanTable)
+//! and [`WorkLedger`](crate::net::protocol::ledger::WorkLedger) state machines.
+//!
+//! Key schema (each entry is cryptographically signed by its author `EndpointId`):
+//! - `ban/<hex(target)>` -> postcard [`Accusation`]
+//! - `receipt/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<start>-<end>` -> postcard [`WorkReceipt`]
+//! - `attest/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<hex(reducer)>` -> postcard [`ReceiptAttestation`]
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Weak,
+    time::Duration,
+};
+
+use anyhow::Result;
+use futures_util::StreamExt;
+use iroh::EndpointId;
+use iroh_blobs::Hash;
+use iroh_docs::{
+    Author, AuthorId, Capability, ContentStatus, Entry, NamespaceSecret,
+    api::Doc,
+    engine::LiveEvent,
+    protocol::Docs,
+    store::{DownloadPolicy, FilterKind, Query},
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{self, Instant},
+};
+use tokio_util::bytes::Bytes;
+use tokio_util::sync::CancellationToken;
+
+use crate::net::protocol::{
+    PeerId,
+    ledger::{ReceiptAttestation, WorkReceipt},
+    sentinel::Accusation,
+};
+
+/// Maximum accepted blob size for any org-doc entry (guards against memory abuse).
+pub(super) const MAX_ORG_ENTRY_BYTES: u64 = 16 * 1024;
+const MAX_PENDING_HASHES: usize = 512;
+
+/// Decoded, author- and key-verified organization fact ready for Sans-I/O ingestion.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum OrgFact {
+    Ban(Accusation),
+    Receipt(WorkReceipt),
+    Attestation(ReceiptAttestation),
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Canonical `iroh-docs` key for a ban accusation against `target`.
+pub(super) fn ban_key(target: &PeerId) -> Vec<u8> {
+    format!("ban/{}", hex_encode(target)).into_bytes()
+}
+
+/// Canonical `iroh-docs` key for a reducer's post-SENTINEL [`WorkReceipt`].
+pub(super) fn receipt_key(r: &WorkReceipt) -> Vec<u8> {
+    format!(
+        "receipt/{}/{}/{}/{}/{}-{}",
+        hex_encode(&r.run_id),
+        r.stage_id,
+        r.round,
+        hex_encode(&r.group_id),
+        r.chunk_start,
+        r.chunk_end
+    )
+    .into_bytes()
+}
+
+/// Canonical `iroh-docs` key for a receiver's [`ReceiptAttestation`].
+pub(super) fn attest_key(a: &ReceiptAttestation) -> Vec<u8> {
+    format!(
+        "attest/{}/{}/{}/{}/{}",
+        hex_encode(&a.run_id),
+        a.stage_id,
+        a.round,
+        hex_encode(&a.group_id),
+        hex_encode(&a.reducer)
+    )
+    .into_bytes()
+}
+
+/// Encodes an [`Accusation`] into `(key, value)` for `iroh-docs`.
+pub(super) fn encode_ban(acc: &Accusation) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((ban_key(&acc.target), postcard::to_allocvec(acc)?))
+}
+
+/// Encodes a [`WorkReceipt`] into `(key, value)` for `iroh-docs`.
+pub(super) fn encode_receipt(receipt: &WorkReceipt) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((receipt_key(receipt), postcard::to_allocvec(receipt)?))
+}
+
+/// Encodes a [`ReceiptAttestation`] into `(key, value)` for `iroh-docs`.
+pub(super) fn encode_attestation(att: &ReceiptAttestation) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((attest_key(att), postcard::to_allocvec(att)?))
+}
+
+/// Pure decoder verifying size cap, key schema, trailing bytes, and cryptographic
+/// author binding (`entry.author() == payload author`) before Sans-I/O ingestion.
+pub(super) fn decode_org_entry(author: &PeerId, key: &[u8], value: &[u8]) -> Option<OrgFact> {
+    if value.len() as u64 > MAX_ORG_ENTRY_BYTES {
+        return None;
+    }
+    if key.starts_with(b"ban/") {
+        let (acc, rest) = postcard::take_from_bytes::<Accusation>(value).ok()?;
+        if !rest.is_empty() || !acc.is_valid() || &acc.accuser != author {
+            return None;
+        }
+        if key != ban_key(&acc.target).as_slice() {
+            return None;
+        }
+        Some(OrgFact::Ban(acc))
+    } else if key.starts_with(b"receipt/") {
+        let (receipt, rest) = postcard::take_from_bytes::<WorkReceipt>(value).ok()?;
+        if !rest.is_empty() || !receipt.is_valid() || &receipt.issuer != author {
+            return None;
+        }
+        if key != receipt_key(&receipt).as_slice() {
+            return None;
+        }
+        Some(OrgFact::Receipt(receipt))
+    } else if key.starts_with(b"attest/") {
+        let (att, rest) = postcard::take_from_bytes::<ReceiptAttestation>(value).ok()?;
+        if !rest.is_empty() || !att.is_valid() || &att.attester != author {
+            return None;
+        }
+        if key != attest_key(&att).as_slice() {
+            return None;
+        }
+        Some(OrgFact::Attestation(att))
+    } else {
+        None
+    }
+}
+
+/// Opens the shared org document namespace derived from `invite_key`, imports
+/// the local endpoint's Ed25519 key as its `iroh-docs` author, and configures
+/// prefix-scoped download policy.
+pub(super) async fn open_org_doc(
+    docs: &Docs,
+    secret_key: &[u8; 32],
+    invite_key: &[u8; 32],
+    initial_peers: Vec<iroh::EndpointAddr>,
+) -> Result<(
+    Doc,
+    AuthorId,
+    impl futures_util::Stream<Item = Result<LiveEvent>> + Send + Unpin + 'static,
+)> {
+    let author = Author::from_bytes(secret_key);
+    let author_id = author.id();
+    docs.author_import(author).await?;
+
+    let ns_bytes = blake3::derive_key("agora-v4 org-doc-namespace", invite_key);
+    let ns_secret = NamespaceSecret::from_bytes(&ns_bytes);
+    let doc = docs.import_namespace(Capability::Write(ns_secret)).await?;
+    doc.set_download_policy(DownloadPolicy::NothingExcept(vec![
+        FilterKind::Prefix(Bytes::from_static(b"ban/")),
+        FilterKind::Prefix(Bytes::from_static(b"receipt/")),
+        FilterKind::Prefix(Bytes::from_static(b"attest/")),
+    ]))
+    .await?;
+
+    // Subscribe BEFORE starting sync so zero live/reconciliation events can be missed.
+    let events = doc.subscribe().await?;
+    doc.start_sync(initial_peers).await?;
+    Ok((doc, author_id, events))
+}
+
+async fn ingest_entry(
+    inner: &super::TransportInner,
+    blobs: &iroh_blobs::api::Store,
+    ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
+    entry: &Entry,
+) {
+    if entry.content_len() > MAX_ORG_ENTRY_BYTES {
+        return;
+    }
+    let dedup_key = (entry.author(), entry.key().to_vec(), entry.content_hash());
+    if ingested.contains(&dedup_key) {
+        return;
+    }
+    let Ok(bytes) = blobs.blobs().get_bytes(entry.content_hash()).await else {
+        return;
+    };
+    ingested.insert(dedup_key);
+    let author = *entry.author().as_bytes();
+    if let Some(fact) = decode_org_entry(&author, entry.key(), &bytes) {
+        inner.apply_org_fact(fact);
+    }
+}
+
+async fn scan_doc(
+    inner: &super::TransportInner,
+    doc: &Doc,
+    blobs: &iroh_blobs::api::Store,
+    ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
+) {
+    let Ok(stream) = doc.get_many(Query::all()).await else {
+        return;
+    };
+    tokio::pin!(stream);
+    while let Some(Ok(entry)) = stream.next().await {
+        ingest_entry(inner, blobs, ingested, &entry).await;
+    }
+}
+
+/// Parameters for [`run_org_doc`].
+pub(super) struct OrgDocDriver<E> {
+    pub(super) weak: Weak<super::TransportInner>,
+    pub(super) doc: Doc,
+    pub(super) blobs: iroh_blobs::api::Store,
+    pub(super) author_id: AuthorId,
+    pub(super) events: E,
+    pub(super) writes_rx: mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
+    pub(super) sync_wake_rx: watch::Receiver<u64>,
+    pub(super) stop: CancellationToken,
+}
+
+/// Background driver syncing local org writes into `iroh-docs`, reconciling with
+/// non-banned peers, and feeding verified remote entries into Sans-I/O state.
+pub(super) async fn run_org_doc<E>(driver: OrgDocDriver<E>)
+where
+    E: futures_util::Stream<Item = Result<LiveEvent>> + Send + Unpin + 'static,
+{
+    let OrgDocDriver {
+        weak,
+        doc,
+        blobs,
+        author_id,
+        mut events,
+        mut writes_rx,
+        mut sync_wake_rx,
+        stop,
+    } = driver;
+    let mut ingested: HashSet<(AuthorId, Vec<u8>, Hash)> = HashSet::new();
+    let mut pending_hashes: HashMap<Hash, Vec<Entry>> = HashMap::new();
+    let mut known_peers: HashSet<EndpointId> = HashSet::new();
+    let mut next_sync = Instant::now() + Duration::from_millis(250);
+
+    let work = async {
+        loop {
+            tokio::select! {
+                biased;
+                Some((key, value)) = writes_rx.recv() => {
+                    let _ = doc.set_bytes(author_id, key, value).await;
+                }
+                Ok(()) = sync_wake_rx.changed() => {
+                    sync_wake_rx.borrow_and_update();
+                    let Some(inner) = weak.upgrade() else { break; };
+                    let candidates = inner.org_candidate_addrs();
+                    let fresh: Vec<_> = candidates
+                        .into_iter()
+                        .filter(|addr| known_peers.insert(addr.id))
+                        .collect();
+                    drop(inner);
+                    if !fresh.is_empty() {
+                        let _ = doc.start_sync(fresh).await;
+                    }
+                }
+                _ = time::sleep_until(next_sync) => {
+                    let Some(inner) = weak.upgrade() else { break; };
+                    let candidates = inner.org_candidate_addrs();
+                    known_peers.retain(|id| candidates.iter().any(|a| a.id == *id));
+                    let fresh: Vec<_> = candidates
+                        .into_iter()
+                        .filter(|addr| known_peers.insert(addr.id))
+                        .collect();
+                    if !fresh.is_empty() {
+                        let _ = doc.start_sync(fresh).await;
+                    }
+                    scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                    next_sync = Instant::now() + Duration::from_secs(2);
+                }
+                maybe = events.next() => {
+                    let Some(Ok(ev)) = maybe else { break; };
+                    let Some(inner) = weak.upgrade() else { break; };
+                    match ev {
+                        LiveEvent::InsertLocal { .. } => {}
+                        LiveEvent::InsertRemote {
+                            entry,
+                            content_status,
+                            ..
+                        } => {
+                            if entry.content_len() > MAX_ORG_ENTRY_BYTES {
+                                continue;
+                            }
+                            if content_status == ContentStatus::Complete {
+                                ingest_entry(&inner, &blobs, &mut ingested, &entry).await;
+                            } else if pending_hashes.len() < MAX_PENDING_HASHES {
+                                pending_hashes
+                                    .entry(entry.content_hash())
+                                    .or_default()
+                                    .push(entry);
+                            }
+                        }
+                        LiveEvent::ContentReady { hash } => {
+                            if let Some(entries) = pending_hashes.remove(&hash) {
+                                for entry in entries {
+                                    ingest_entry(&inner, &blobs, &mut ingested, &entry).await;
+                                }
+                            } else {
+                                scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                            }
+                        }
+                        LiveEvent::PendingContentReady | LiveEvent::SyncFinished(_) => {
+                            scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                        }
+                        LiveEvent::NeighborUp(_) | LiveEvent::NeighborDown(_) => {}
+                    }
+                }
+            }
+        }
+    };
+    let _ = stop.run_until_cancelled(work).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::protocol::sentinel::FaultKind;
+
+    #[test]
+    fn org_entry_codec_verifies_author_and_key_binding() -> Result<()> {
+        let acc = Accusation {
+            accuser: [1; 32],
+            target: [2; 32],
+            run_id: [3; 32],
+            stage_id: 0,
+            round: 1,
+            group_id: [4; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 12.0,
+            threshold: 3.0,
+        };
+        let (k, v) = encode_ban(&acc)?;
+        assert_eq!(
+            decode_org_entry(&[1; 32], &k, &v),
+            Some(OrgFact::Ban(acc.clone()))
+        );
+        // Wrong cryptographic author rejected.
+        assert_eq!(decode_org_entry(&[9; 32], &k, &v), None);
+        // Wrong target key rejected.
+        assert_eq!(decode_org_entry(&[1; 32], &ban_key(&[9; 32]), &v), None);
+        // Trailing bytes rejected.
+        let mut bad = v.clone();
+        bad.push(0);
+        assert_eq!(decode_org_entry(&[1; 32], &k, &bad), None);
+
+        let receipt = WorkReceipt {
+            issuer: [5; 32],
+            run_id: [3; 32],
+            stage_id: 0,
+            round: 2,
+            group_id: [6; 16],
+            chunk_start: 0,
+            chunk_end: 2,
+            accepted_chunks: 2,
+            rejected_senders: 0,
+            contributors: vec![([1; 32], 10), ([5; 32], 20)],
+        };
+        let (rk, rv) = encode_receipt(&receipt)?;
+        assert_eq!(
+            decode_org_entry(&[5; 32], &rk, &rv),
+            Some(OrgFact::Receipt(receipt.clone()))
+        );
+        assert_eq!(decode_org_entry(&[1; 32], &rk, &rv), None);
+
+        let att = ReceiptAttestation {
+            attester: [1; 32],
+            reducer: [5; 32],
+            run_id: [3; 32],
+            stage_id: 0,
+            round: 2,
+            group_id: [6; 16],
+            accepted_chunks: 2,
+            max_weight_sum: 30,
+        };
+        let (ak, av) = encode_attestation(&att)?;
+        assert_eq!(
+            decode_org_entry(&[1; 32], &ak, &av),
+            Some(OrgFact::Attestation(att))
+        );
+        assert_eq!(decode_org_entry(&[5; 32], &ak, &av), None);
+        Ok(())
+    }
+}

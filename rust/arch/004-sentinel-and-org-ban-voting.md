@@ -52,23 +52,34 @@ bypass scoring. The modes affect local behavior as follows.
 
 Future activation and gradient screening will require separate calibration.
 
-### Vote scope and retention
+### Vote scope, post-SENTINEL work ledger, and `iroh-docs` replication
 
 The endpoint validates its immutable policy before starting discovery.
-The `agora-v4 org` topic spans all runs and stages sharing the invite.
-Run, stage, group, round and chunk identify the observation. Each endpoint
-counts one vote per distinct authenticated accuser and target. A later
-ban of an accuser leaves those facts intact. All modes enforce incoming
-votes with a positive local quorum (default two). A quorum of zero disables
-bans while retaining votes. No endpoint bans itself.
+Organization state spans all runs and stages sharing the invite and is
+abstracted behind the `Organization` capability trait (`src/net/transport/io.rs`):
 
-The in-memory store admits up to 512 distinct valid vote envelopes per
-endpoint and counts only retained votes. Duplicates leave the original
-envelope intact. On saturation it declines new facts without evicting
-existing ones. The organization worker queues new records, replays the
-store on neighbor connection and periodically, and resubscribes with
-bounded backoff after errors. The store survives subscription restarts
-and ends with the endpoint.
+- **Production adapter ([org_doc.rs](../src/net/transport/org_doc.rs)):**
+  Backed by `iroh-docs` + `iroh-blobs` (`Docs::memory` + `MemStore`) over a
+  shared `NamespaceSecret` derived from `Invite::key`. Each node imports its
+  own Iroh Ed25519 keypair as its `iroh-docs` `Author`, so every entry is
+  cryptographically bound to its `PeerId` (`entry.author() == payload author`).
+  A prefix `DownloadPolicy` restricts automatic blob fetches to `ban/`,
+  `receipt/`, and `attest/`, and entries above 16 KiB are rejected before read.
+  Range-based set reconciliation syncs bans and ledger records to live and
+  late-joining peers automatically.
+- **Pure Sans-I/O CRDTs ([sentinel.rs](../src/net/protocol/sentinel.rs), [ledger.rs](../src/net/protocol/ledger.rs)):**
+  - `BanTable` is a monotonic G-Set CRDT over `(accuser, target)` facts. All
+    modes enforce incoming votes with a positive local quorum (default two);
+    a quorum of zero disables bans while retaining votes, and no endpoint bans
+    itself.
+  - `WorkLedger` is a monotonic G-Set CRDT over reducer-signed post-SENTINEL
+    `WorkReceipt`s and receiver-signed `ReceiptAttestation`s (filtering banned
+    issuers/attesters lazily at query time so receipts, attestations, and bans
+    commute in any delivery order and multi-reducer rounds never double-count
+    contributor weights).
+- **DST adapter ([sim.rs](../src/net/sim.rs)):** Feeds the exact same Sans-I/O
+  `BanTable` and `WorkLedger` state machines over virtual time with live fault
+  and partition injection.
 
 A local ban filters membership and matchmaking, rejects new SPARTA
 streams, removes routes and closes registered inbound and outbound

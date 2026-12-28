@@ -18,15 +18,12 @@
   - Support an optional `--revision <git-branch-or-commit>` on `agora-server fetch` (with manifest/SHA-256 pinning) so continued pretraining can start from an un-annealed **Stage 1** intermediate checkpoint rather than only the final Stage 3 annealed `main` checkpoint.
   - Optionally support importing `olmo-core` optimizer state when resuming from a specific step.
 
-## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger
-- **Goal:** Use battle-tested `iroh-docs` (multi-author signed KV store with range-based set reconciliation over `iroh-gossip` + `iroh-blobs`) behind the `Organization` capability trait instead of maintaining a hand-rolled org replay cache, covering:
-  - `ban/<target_peer>` — SENTINEL accusations & quorum bans
-  - `receipt/<run>/<stage>/<round>/<chunk>` — signed post-SENTINEL **Work Receipts** bound to `(run_id, stage_id, round, group_id, chunk_range, accepted_evidence_bitmap, accepted_weight_sum, reducer_id)` with reducer + receiver cross-attestation so neither senders nor rogue reducers can forge credit
+## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger ✅ (Slice 2A Done)
+- **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable` and `WorkLedger` (`src/net/protocol/ledger.rs`), covering `ban/<target>`, `receipt/<run>/<stage>/<round>/<group>/<start>-<end>`, and `attest/<run>/<stage>/<round>/<group>/<reducer>` with prefix `DownloadPolicy` and 16 KiB entry cap.
+- **Next keys on the same org doc (Phases 2B/2C):**
   - `quarantine/<corpus>/<row>` — optional quorum-flagged poisoned/contaminated document rows
   - `observer/<peer>` — Phase 2 Full Observer directory & checkpoint watermarks
-- **Dependency alignment verified:**
-  - `iroh = "1.7.0"` + `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` (all target `iroh ^1` and share a single `Endpoint` / `Router` / `Gossip` instance).
-  - Keep strict `DownloadPolicy` / entry-size limits on the org doc and keep `BanTable` + ledger aggregation purely Sans-I/O so `tests/simulation.rs` stays virtual-time deterministic behind the `Organization` trait.
+  - Optional persistent `Docs::persistent` + `FsStore` mode for long-running Observers.
 
 ## 4. Remaining Hardening & Phase 2/3 Roadmap
 - **Astra review follow-ups (remaining P1/P2):**

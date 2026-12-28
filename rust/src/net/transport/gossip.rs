@@ -8,14 +8,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     str,
-    sync::Weak,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use iroh::{EndpointAddr, SecretKey, Signature};
-use iroh_gossip::{Event as GossipEvent, GossipTopic, TopicId};
+use iroh_gossip::{
+    TopicId,
+    api::{Event as GossipEvent, GossipTopic},
+};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -26,7 +28,6 @@ use tokio::{
 use crate::net::protocol::{
     AveragingMode, RunId,
     progress::{Broadcast, Event, LocalProgress, ProgressTable, StageProgress},
-    sentinel::Accusation,
 };
 
 const PREFIX: &str = "agora4";
@@ -125,180 +126,13 @@ impl Invite {
         let context = format!("agora-v4 stage {stage_id}");
         TopicId::from_bytes(blake3::derive_key(&context, &self.key))
     }
-
-    /// Derives the deterministic cluster-wide organization topic (ban votes, directory).
-    pub fn org_topic(&self) -> TopicId {
-        TopicId::from_bytes(blake3::derive_key("agora-v4 org", &self.key))
-    }
 }
 
 #[derive(Serialize, Deserialize)]
 enum TopicKind {
     Stage,
-    Org,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireOrg {
-    version: u8,
-    topic: TopicKind,
-    accusation: Accusation,
-}
-
-pub(super) fn encode_accusation(
-    secret: &SecretKey,
-    key: &[u8; 32],
-    accusation: &Accusation,
-) -> Result<Vec<u8>> {
-    let body = WireOrg {
-        version: 2,
-        topic: TopicKind::Org,
-        accusation: accusation.clone(),
-    };
-    let mut bytes = postcard::to_allocvec(&body)?;
-    let proof = blake3::keyed_hash(key, &bytes);
-    bytes.extend_from_slice(&secret.sign(proof.as_bytes()).to_bytes());
-    ensure!(bytes.len() <= 4096, "oversize org announcement");
-    Ok(bytes)
-}
-
-pub(super) fn decode_accusation(bytes: &[u8], key: &[u8; 32]) -> Option<Accusation> {
-    if !(68..=4096).contains(&bytes.len()) {
-        return None;
-    }
-    let (msg, sig) = bytes.split_at(bytes.len() - 64);
-    let (body, rest) = postcard::take_from_bytes::<WireOrg>(msg).ok()?;
-    if body.version != 2 || !matches!(body.topic, TopicKind::Org) || !rest.is_empty() {
-        return None;
-    }
-    if !body.accusation.is_valid() {
-        return None;
-    }
-    let author = iroh::EndpointId::from_bytes(&body.accusation.accuser).ok()?;
-    let proof = blake3::keyed_hash(key, msg);
-    author
-        .verify(
-            proof.as_bytes(),
-            &Signature::from_bytes(sig.try_into().ok()?),
-        )
-        .ok()?;
-    Some(body.accusation)
-}
-
-/// Drives the organization gossip topic for eventually consistent ban voting.
-///
-/// Reads from the authoritative bounded envelope store on [`TransportInner`](super::TransportInner)
-/// so signed accusations survive gossip subscription restarts and replay cleanly
-/// to new neighbors (`NeighborUp`) and periodic anti-entropy ticks.
-pub(super) async fn run_org(
-    weak: Weak<super::TransportInner>,
-    topic: GossipTopic,
-    wake_rx: &mut watch::Receiver<u64>,
-) -> Result<()> {
-    let (tx, mut rx) = topic.split();
-    let mut confirmed = BTreeSet::new();
-    let mut pending: BTreeMap<iroh::EndpointId, Instant> = BTreeMap::new();
-    let mut retry = Duration::from_millis(250);
-    let mut reconcile = Instant::now();
-    let mut replay_at = Instant::now() + Duration::from_secs(5);
-
-    // Never retain the endpoint across an actor send or a backpressured join.
-    let mut queued = BTreeSet::new();
-    let mut replay = |full: bool| {
-        if full {
-            queued.clear();
-        }
-        weak.upgrade()
-            .map(|inner| inner.org_envelopes(&mut queued))
-            .unwrap_or_default()
-    };
-    loop {
-        let wake = reconcile.min(replay_at);
-        tokio::select! {
-            biased;
-            Ok(()) = wake_rx.changed() => {
-                wake_rx.borrow_and_update();
-                for bytes in replay(false) {
-                    tx.broadcast(bytes.into()).await?;
-                }
-            }
-            _ = time::sleep_until(wake) => {
-                if replay_at <= Instant::now() {
-                    for bytes in replay(true) {
-                        tx.broadcast(bytes.into()).await?;
-                    }
-                    replay_at = Instant::now() + Duration::from_secs(10);
-                }
-            }
-            event = rx.next() => match event.context("org gossip closed")?? {
-                GossipEvent::NeighborUp(id) => {
-                    confirmed.insert(id);
-                    pending.remove(&id);
-                    reconcile = Instant::now();
-                    for bytes in replay(true) {
-                        tx.broadcast(bytes.into()).await?;
-                    }
-                }
-                GossipEvent::NeighborDown(id) => {
-                    confirmed.remove(&id);
-                    pending.remove(&id);
-                    reconcile = Instant::now();
-                }
-                GossipEvent::Lagged => {
-                    confirmed.clear();
-                    pending.clear();
-                    reconcile = Instant::now();
-                }
-                GossipEvent::Received(msg) => {
-                    let Some(inner) = weak.upgrade() else { return Ok(()); };
-                    let Some(acc) = decode_accusation(&msg.content, &inner.invite.key) else {
-                        continue;
-                    };
-                    inner.observe_envelope(&acc, msg.content.to_vec());
-                }
-                _ => {}
-            }
-        }
-        let Some(inner) = weak.upgrade() else {
-            return Ok(());
-        };
-        if reconcile <= Instant::now() {
-            let now = Instant::now();
-            let mut wanted = inner.org_candidates();
-            wanted.retain(|id| !inner.is_banned(id.as_bytes()));
-            drop(inner);
-            confirmed.retain(|id| wanted.contains(id));
-            pending.retain(|id, _| wanted.contains(id) && !confirmed.contains(id));
-            let to_join: Vec<_> = wanted
-                .iter()
-                .copied()
-                .filter(|id| {
-                    !confirmed.contains(id) && pending.get(id).is_none_or(|&next| next <= now)
-                })
-                .collect();
-            if !to_join.is_empty() {
-                if tx.join_peers(to_join.clone()).await.is_err() {
-                    reconcile = now + retry;
-                    retry = (retry * 2).min(Duration::from_secs(5));
-                } else {
-                    for id in to_join {
-                        pending.insert(id, now + Duration::from_secs(3));
-                    }
-                    reconcile = now + Duration::from_millis(500);
-                    retry = Duration::from_millis(250);
-                }
-            } else {
-                let interval = if confirmed.is_empty() {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(2)
-                };
-                reconcile = now + interval;
-                retry = Duration::from_millis(250);
-            }
-        }
-    }
-}
 /// Wire body serialized with postcard inside a signed gossip announcement.
 #[derive(Serialize, Deserialize)]
 struct WireProgress {
@@ -475,7 +309,6 @@ pub(super) async fn announce(
                     }
                     Event::Received(p)
                 }
-                _ => continue,
             }
         };
         let now = origin.elapsed();
@@ -609,28 +442,5 @@ mod tests {
         assert!(decode(&bytes, &[6; 32], true).is_none());
         bytes[10] ^= 1;
         assert!(decode(&bytes, &[7; 32], true).is_none());
-    }
-
-    #[test]
-    fn org_accusation_signature_and_tamper_rejection() -> Result<()> {
-        let secret = SecretKey::generate();
-        let acc = Accusation {
-            accuser: *secret.public().as_bytes(),
-            target: [9; 32],
-            run_id: [5; 32],
-            stage_id: 0,
-            round: 2,
-            group_id: [3; 16],
-            chunk: 1,
-            kind: crate::net::protocol::sentinel::FaultKind::MeanAnomaly,
-            score: 42.5,
-            threshold: 1.0,
-        };
-        let mut bytes = encode_accusation(&secret, &[7; 32], &acc)?;
-        assert_eq!(decode_accusation(&bytes, &[7; 32]), Some(acc));
-        assert!(decode_accusation(&bytes, &[6; 32]).is_none());
-        bytes[4] ^= 1;
-        assert!(decode_accusation(&bytes, &[7; 32]).is_none());
-        Ok(())
     }
 }

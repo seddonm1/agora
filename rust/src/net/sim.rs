@@ -28,6 +28,10 @@ use crate::{
         protocol::{
             AveragingMode, GroupId, PeerId, RunId,
             all_reduce::Evidence,
+            ledger::{
+                AttestationKey, PeerLedgerStats, ReceiptAttestation, ReceiptKey, WorkLedger,
+                WorkReceipt,
+            },
             matchmaking::{GroupInfo, JoinGroupReq, RoundLimits},
             progress::{Event, LocalProgress, ProgressTable, StageProgress},
             scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
@@ -413,10 +417,40 @@ struct NodeState {
     control: StageControl,
     sentinel: Arc<Mutex<SentinelGate>>,
     org: Mutex<OrgStore<Accusation>>,
+    ledger: Mutex<SimLedgerStore>,
     /// Start a single expiry worker when a Tokio runtime is available.
     expiry_started: AtomicBool,
     tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct SimLedgerStore {
+    ledger: WorkLedger,
+    receipts: BTreeMap<ReceiptKey, WorkReceipt>,
+    attestations: BTreeMap<AttestationKey, ReceiptAttestation>,
+}
+
+impl SimLedgerStore {
+    fn observe_receipt(&mut self, receipt: WorkReceipt) -> bool {
+        let key = receipt.key();
+        if self.ledger.observe_receipt(receipt.clone()) {
+            self.receipts.insert(key, receipt);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn observe_attestation(&mut self, att: ReceiptAttestation) -> bool {
+        let key = att.key();
+        if self.ledger.observe_attestation(att.clone()) {
+            self.attestations.insert(key, att);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl NodeState {
@@ -618,7 +652,57 @@ impl FabricState {
         update.newly_recorded
     }
 
-    /// Replays per-node organization-topic accusation caches across reachable
+    fn deliver_receipt(&self, from: PeerId, receipt: WorkReceipt) {
+        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
+        let targets: Vec<Arc<NodeState>> = self
+            .nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.id != from && !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for target in targets {
+            if self.is_partitioned(from, target.id)
+                || target.org.lock().unwrap().bans.is_banned(&from)
+                || self.rng_gossip.lock().unwrap().chance(drop_rate)
+            {
+                continue;
+            }
+            target
+                .ledger
+                .lock()
+                .unwrap()
+                .observe_receipt(receipt.clone());
+        }
+    }
+
+    fn deliver_attestation(&self, from: PeerId, att: ReceiptAttestation) {
+        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
+        let targets: Vec<Arc<NodeState>> = self
+            .nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.id != from && !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for target in targets {
+            if self.is_partitioned(from, target.id)
+                || target.org.lock().unwrap().bans.is_banned(&from)
+                || self.rng_gossip.lock().unwrap().chance(drop_rate)
+            {
+                continue;
+            }
+            target
+                .ledger
+                .lock()
+                .unwrap()
+                .observe_attestation(att.clone());
+        }
+    }
+
+    /// Replays per-node organization accusation and work-ledger caches across reachable
     /// live neighbors until a pass admits nothing. With gossip loss enabled,
     /// subsequent ticks can deliver records missed during an earlier pass.
     fn replay_org_topic(&self) {
@@ -642,7 +726,14 @@ impl FabricState {
                     .values()
                     .cloned()
                     .collect();
-                if cached.is_empty() {
+                let (receipts, attestations) = {
+                    let store = src.ledger.lock().unwrap();
+                    (
+                        store.receipts.values().cloned().collect::<Vec<_>>(),
+                        store.attestations.values().cloned().collect::<Vec<_>>(),
+                    )
+                };
+                if cached.is_empty() && receipts.is_empty() && attestations.is_empty() {
                     continue;
                 }
                 for dst in &nodes {
@@ -655,6 +746,20 @@ impl FabricState {
                     for acc in &cached {
                         if !self.rng_gossip.lock().unwrap().chance(drop_rate)
                             && self.apply_accusation(dst, acc)
+                        {
+                            changed = true;
+                        }
+                    }
+                    for r in &receipts {
+                        if !self.rng_gossip.lock().unwrap().chance(drop_rate)
+                            && dst.ledger.lock().unwrap().observe_receipt(r.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                    for a in &attestations {
+                        if !self.rng_gossip.lock().unwrap().chance(drop_rate)
+                            && dst.ledger.lock().unwrap().observe_attestation(a.clone())
                         {
                             changed = true;
                         }
@@ -900,6 +1005,7 @@ impl SimNetwork {
             control,
             sentinel: Arc::new(Mutex::new(gate)),
             org: Mutex::new(OrgStore::new(id, sentinel.ban_quorum)),
+            ledger: Mutex::default(),
             expiry_started: AtomicBool::new(false),
             tasks: Mutex::default(),
             closed: AtomicBool::new(false),
@@ -1081,6 +1187,40 @@ impl Organization for SimPeerNet {
             self.fabric.deliver_accusation(self.state.id, acc);
         }
     }
+
+    fn record_work_receipt(&self, receipt: WorkReceipt) {
+        if self.state.closed.load(SeqCst) || !receipt.is_valid() || receipt.issuer != self.state.id
+        {
+            return;
+        }
+        if self
+            .state
+            .ledger
+            .lock()
+            .unwrap()
+            .observe_receipt(receipt.clone())
+        {
+            self.fabric.deliver_receipt(self.state.id, receipt);
+        }
+    }
+
+    fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
+        if self.state.closed.load(SeqCst)
+            || !attestation.is_valid()
+            || attestation.attester != self.state.id
+        {
+            return;
+        }
+        if self
+            .state
+            .ledger
+            .lock()
+            .unwrap()
+            .observe_attestation(attestation.clone())
+        {
+            self.fabric.deliver_attestation(self.state.id, attestation);
+        }
+    }
 }
 
 impl PeerNet for SimPeerNet {
@@ -1140,6 +1280,20 @@ impl SimNode {
     /// Returns the current number of distinct votes recorded against `target`.
     pub fn ban_votes(&self, target: &PeerId) -> usize {
         self.state.org.lock().unwrap().bans.vote_count(target)
+    }
+
+    /// Returns a deterministic snapshot of post-SENTINEL attested credits across all peers.
+    pub fn ledger_snapshot(&self) -> BTreeMap<PeerId, PeerLedgerStats> {
+        let org = self.state.org.lock().unwrap();
+        let ledger = self.state.ledger.lock().unwrap();
+        ledger.ledger.snapshot(|p| org.bans.is_banned(p))
+    }
+
+    /// Returns post-SENTINEL attested credits for a single `peer`.
+    pub fn peer_credits(&self, peer: &PeerId) -> PeerLedgerStats {
+        let org = self.state.org.lock().unwrap();
+        let ledger = self.state.ledger.lock().unwrap();
+        ledger.ledger.peer_stats(peer, |p| org.bans.is_banned(p))
     }
 
     /// Returns `(live_bytes, peak_bytes, peak_cpu_jobs)` for this node's possibly shared 32 MiB budget.

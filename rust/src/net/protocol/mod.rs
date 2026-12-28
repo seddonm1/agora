@@ -9,8 +9,10 @@
 //! - [`all_reduce`]: Sender transitions, contribution evidence and buffer sizes.
 //! - [`scheduling`]: Sample-weighted round triggering and token accounting.
 //! - [`sentinel`]: SENTINEL anomaly gating and eventually consistent ban voting.
+//! - [`ledger`]: Post-SENTINEL attested contribution ledger CRDT.
 
 pub mod all_reduce;
+pub mod ledger;
 pub mod matchmaking;
 pub mod progress;
 pub mod scheduling;

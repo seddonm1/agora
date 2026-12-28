@@ -194,11 +194,14 @@ All modes honor incoming organization votes unless `ban_quorum` is zero.
 An endpoint counts distinct accusers across runs and stages sharing the
 invite. Once its quorum is reached, it filters the target from membership
 and matchmaking and closes the target's SPARTA connections. Already
-committed chunks survive. Each endpoint retains the first 512 distinct
-valid vote envelopes for replay. Further votes cannot be admitted after
-saturation. Agreement requires the same retained votes and quorum, subject
-to local self-protection. Invite possession does not establish independent
-voter identities.
+committed chunks survive. Organization state (signed ban votes plus
+post-SENTINEL attested work-ledger receipts and receiver attestations) is
+replicated behind the `Organization` trait using `iroh-docs` + `iroh-blobs`
+range-based set reconciliation over a namespace derived from the `agora4`
+invite secret, with a strict prefix download policy (`ban/`, `receipt/`,
+`attest/`), a 16 KiB per-entry size cap, and pure Sans-I/O `BanTable` and
+`WorkLedger` CRDT state machines. Invite possession does not establish
+independent voter identities.
 
 Frames contain at most 524,288 values. FP24 uses round-to-nearest-even with
 15 mantissa bits. FP32 is lossless. Split encoding compresses only exponents

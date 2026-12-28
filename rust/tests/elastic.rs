@@ -930,3 +930,70 @@ async fn stage_close_retires_outstanding_acceptance() -> Result<()> {
     }
     Ok(())
 }
+
+/// Verifies `iroh-docs` range-based set reconciliation for post-SENTINEL work ledger
+/// receipts/attestations across live peers and a late-joining peer joining after the round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iroh_docs_post_sentinel_ledger_converges_for_live_and_late_peers() -> Result<()> {
+    let mut p = peers(&[10, 20, 30], &[100., 100., 0.], 4).await?;
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 3,
+        sender_ms: 1000,
+        round_ms: 6000,
+    };
+    let active = form(&mut p, 1, limits).await?;
+    let outputs = try_join_all(active.into_iter().map(execute)).await?;
+    for (peer, out) in p.iter_mut().zip(outputs) {
+        assert_eq!(out.apply(&mut peer.sparta)?, 4);
+    }
+
+    let id0 = p[0].session.peer_id();
+    let id1 = p[1].session.peer_id();
+    let id2 = p[2].session.peer_id();
+
+    // All three live endpoints converge via `iroh-docs` to exact post-SENTINEL credits.
+    timeout(WAIT, async {
+        loop {
+            let ready = p.iter().all(|peer| {
+                peer.transport.peer_credits(&id0).attested_tokens == 10
+                    && peer.transport.peer_credits(&id1).attested_tokens == 20
+                    && peer.transport.peer_credits(&id2).attested_tokens == 30
+                    && peer.transport.peer_credits(&id0).reduced_chunks > 0
+                    && peer.transport.peer_credits(&id1).reduced_chunks > 0
+            });
+            if ready {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("iroh-docs post-SENTINEL ledger did not converge on live peers")?;
+
+    let expected = p[0].transport.ledger_snapshot();
+    assert_eq!(p[1].transport.ledger_snapshot(), expected);
+    assert_eq!(p[2].transport.ledger_snapshot(), expected);
+
+    // Late-joining Peer 4 connects AFTER round 1 finished and reconciles the entire ledger
+    // automatically via `iroh-docs` range-based set reconciliation.
+    let late_transport = Transport::join(
+        false,
+        agora_server::net::Invite::parse(&p[0].session.invite())?,
+    )
+    .await?;
+    timeout(WAIT, async {
+        loop {
+            if late_transport.ledger_snapshot() == expected {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("late joiner did not reconcile post-SENTINEL ledger via iroh-docs")?;
+
+    late_transport.shutdown().await?;
+    assert_eq!(late_transport.budget_metrics().0, 0);
+    close(p).await
+}

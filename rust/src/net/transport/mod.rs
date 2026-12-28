@@ -3,6 +3,7 @@
 pub(crate) mod budget;
 mod gossip;
 pub mod io;
+mod org_doc;
 pub(crate) mod streams;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
@@ -11,6 +12,7 @@ use crate::{
     net::protocol::{
         AveragingMode, GroupId, PeerId, RunId,
         all_reduce::Evidence,
+        ledger::{PeerLedgerStats, ReceiptAttestation, WorkLedger, WorkReceipt},
         matchmaking::{GroupInfo, JoinGroupReq, RoundLimits},
         progress::{LocalProgress, ProgressTable},
         scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
@@ -29,7 +31,10 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, VarInt, presets},
     protocol::Router,
 };
+use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
+use iroh_docs::protocol::Docs;
 use iroh_gossip::Gossip;
+use org_doc::OrgFact;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
@@ -41,7 +46,7 @@ use std::{
 use streams::{Reservation, SpartaDispatcher, SpartaProtocol};
 pub use streams::{SPARTA_ALPN, TransferStats};
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -92,25 +97,39 @@ struct TransportInner {
     /// Currently active stage generation ID per `StageKey` (fences stale outputs, P0.5).
     active_generations: Mutex<HashMap<StageKey, ActiveStage>>,
     next_generation: AtomicU64,
-    /// Immutable SENTINEL policy chosen before router & org-topic startup (P0.8).
+    /// Immutable SENTINEL policy chosen before router & org-doc startup (P0.8).
     sentinel_cfg: SentinelConfig,
-    /// Authoritative organization vote CRDT + bounded signed envelope store (P0.9).
-    org: Mutex<OrgStore<Vec<u8>>>,
+    /// Pure Sans-I/O organization state fed by local writes and `iroh-docs` sync.
+    org: Mutex<OrgState>,
     bans_tx: watch::Sender<BTreeSet<PeerId>>,
-    org_wake_tx: watch::Sender<u64>,
+    org_writes_tx: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
+    org_sync_tx: watch::Sender<u64>,
     org_task: Mutex<Option<JoinHandle<()>>>,
     root: CancellationToken,
 }
 
-/// One admission boundary for signed production envelopes and simulated records.
-/// Never count an envelope we cannot retain for a future neighbor.
+struct OrgState {
+    bans: BanTable,
+    ledger: WorkLedger,
+}
+
+impl OrgState {
+    fn new(local: PeerId, quorum: usize) -> Self {
+        Self {
+            bans: BanTable::new(local, quorum),
+            ledger: WorkLedger::new(),
+        }
+    }
+}
+
+/// Bounded per-node admission store used by the deterministic simulator (`sim.rs`).
 pub(crate) struct OrgStore<T> {
     pub(crate) bans: BanTable,
     pub(crate) envelopes: BTreeMap<(PeerId, PeerId), T>,
 }
 
 impl<T> OrgStore<T> {
-    /// Creates an empty organization replica for a single endpoint.
+    /// Creates an empty organization replica for a single simulated endpoint.
     pub(crate) fn new(local: PeerId, quorum: usize) -> Self {
         Self {
             bans: BanTable::new(local, quorum),
@@ -140,34 +159,37 @@ impl TransportInner {
         self.org.lock().unwrap().bans.is_banned(peer)
     }
 
-    pub(super) fn org_candidates(&self) -> BTreeSet<EndpointId> {
-        let mut out: BTreeSet<_> = self.seeds.lock().unwrap().keys().copied().collect();
+    pub(super) fn org_candidate_addrs(&self) -> Vec<EndpointAddr> {
+        let mut by_id: BTreeMap<EndpointId, EndpointAddr> = BTreeMap::new();
+        for (id, addr) in self.seeds.lock().unwrap().iter() {
+            if !self.is_banned(id.as_bytes()) {
+                by_id.insert(*id, addr.clone());
+            }
+        }
         for addr in self.routes.lock().unwrap().values() {
-            out.insert(addr.id);
+            if !self.is_banned(addr.id.as_bytes()) {
+                by_id.insert(addr.id, addr.clone());
+            }
         }
-        out
+        by_id.into_values().collect()
     }
 
-    /// Snapshot only envelopes not already queued by this subscription.
-    pub(super) fn org_envelopes(&self, queued: &mut BTreeSet<(PeerId, PeerId)>) -> Vec<Vec<u8>> {
-        self.org
-            .lock()
-            .unwrap()
-            .envelopes
-            .iter()
-            .filter(|(key, _)| queued.insert(**key))
-            .map(|(_, bytes)| bytes.clone())
-            .collect()
-    }
-
-    /// Atomically merges an authenticated accusation + its signed wire envelope (P0.9).
-    pub(super) fn observe_envelope(&self, acc: &Accusation, envelope: Vec<u8>) {
-        let update = self.org.lock().unwrap().observe(acc, envelope);
-        if let Some(target) = update.newly_banned {
-            self.enforce_ban(target);
-        }
-        if update.newly_recorded {
-            self.org_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    /// Applies one author-verified [`OrgFact`] from `iroh-docs` or local emission
+    /// into the pure Sans-I/O `BanTable` / `WorkLedger` state machines.
+    pub(super) fn apply_org_fact(&self, fact: OrgFact) {
+        match fact {
+            OrgFact::Ban(acc) => {
+                let newly_banned = self.org.lock().unwrap().bans.observe(&acc).newly_banned;
+                if let Some(target) = newly_banned {
+                    self.enforce_ban(target);
+                }
+            }
+            OrgFact::Receipt(receipt) => {
+                self.org.lock().unwrap().ledger.observe_receipt(receipt);
+            }
+            OrgFact::Attestation(att) => {
+                self.org.lock().unwrap().ledger.observe_attestation(att);
+            }
         }
     }
 
@@ -210,6 +232,7 @@ impl TransportInner {
         if let Some(a) = addr {
             routes.insert((stage, id), a.clone());
             self.lookup.set_endpoint_info(a);
+            self.org_sync_tx.send_modify(|v| *v = v.wrapping_add(1));
         } else {
             routes.remove(&(stage, id));
             let spare = routes
@@ -312,6 +335,10 @@ impl Transport {
             self.inner.lookup.set_endpoint_info(a.clone());
         }
         *installed = seeds;
+        drop(installed);
+        self.inner
+            .org_sync_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -343,12 +370,18 @@ impl Transport {
                 .await
                 .context("Iroh relay unavailable")?;
         }
+        let blobs = MemStore::default();
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let docs = Docs::memory()
+            .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+            .await?;
         budget::verify_workspace()?;
         let dispatcher = Arc::new(SpartaDispatcher::default());
         let inbound_conns = Arc::new(Mutex::new(HashMap::new()));
         let router = Router::builder(endpoint)
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None))
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(iroh_docs::ALPN, docs.clone())
             .accept(
                 SPARTA_ALPN,
                 SpartaProtocol {
@@ -357,13 +390,21 @@ impl Transport {
                 },
             )
             .spawn();
+        let (doc, author_id, events) = org_doc::open_org_doc(
+            &docs,
+            &router.endpoint().secret_key().to_bytes(),
+            &invite.key,
+            invite.seeds.clone(),
+        )
+        .await?;
         let incarnation =
             u64::from_le_bytes(iroh::SecretKey::generate().to_bytes()[..8].try_into()?);
         let seeds = Mutex::new(invite.seeds.iter().map(|a| (a.id, a.clone())).collect());
         let local_id = *router.endpoint().id().as_bytes();
-        let org = Mutex::new(OrgStore::new(local_id, sentinel_cfg.ban_quorum));
+        let org = Mutex::new(OrgState::new(local_id, sentinel_cfg.ban_quorum));
         let (bans_tx, _) = watch::channel(BTreeSet::new());
-        let (org_wake_tx, mut org_wake_rx) = watch::channel(0u64);
+        let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
+        let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
         let inner = Arc::new(TransportInner {
             shutdown: OnceLock::new(),
             subscriptions: TaskTracker::new(),
@@ -385,34 +426,25 @@ impl Transport {
             sentinel_cfg,
             org,
             bans_tx,
-            org_wake_tx,
+            org_writes_tx,
+            org_sync_tx,
             org_task: Mutex::default(),
             root: CancellationToken::new(),
         });
         // Weak reference so dropping the last Transport does not leak TransportInner (P1.13).
         let weak = Arc::downgrade(&inner);
         let org_stop = inner.root.child_token();
-        let org_handle = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = org_stop.cancelled() => {}
-                _ = async {
-                    let mut retry = Duration::from_millis(250);
-                    loop {
-                        let Some(inner) = weak.upgrade() else { return; };
-                        let seeds: Vec<_> = inner.org_candidates().into_iter().collect();
-                        let topic_id = inner.invite.org_topic();
-                        let gossip = inner.gossip.clone();
-                        drop(inner);
-                        if let Ok(topic) = gossip.subscribe(topic_id, seeds).await {
-                            let _ = gossip::run_org(weak.clone(), topic, &mut org_wake_rx).await;
-                        }
-                        sleep(retry).await;
-                        retry = (retry * 2).min(Duration::from_secs(5));
-                    }
-                } => {}
-            }
-        });
+        let blob_store: iroh_blobs::api::Store = (*blobs).clone();
+        let org_handle = tokio::spawn(org_doc::run_org_doc(org_doc::OrgDocDriver {
+            weak,
+            doc,
+            blobs: blob_store,
+            author_id,
+            events,
+            writes_rx: org_writes_rx,
+            sync_wake_rx: org_sync_rx,
+            stop: org_stop,
+        }));
         *inner.org_task.lock().unwrap() = Some(org_handle);
         Ok(Self { inner })
     }
@@ -432,7 +464,7 @@ impl Transport {
         self.inner.org.lock().unwrap().bans.vote_count(target)
     }
 
-    /// Records a local SENTINEL accusation, caches its signed envelope, and wakes the org topic.
+    /// Records a local SENTINEL accusation and publishes it into the shared `iroh-docs` org replica.
     pub fn accuse(&self, acc: Accusation) {
         if self.inner.sentinel_cfg.mode != SentinelMode::Enforce
             || self.inner.root.is_cancelled()
@@ -448,13 +480,48 @@ impl Transport {
         if !should_send {
             return;
         }
-        if let Ok(bytes) = gossip::encode_accusation(
-            self.inner.router.endpoint().secret_key(),
-            &self.inner.invite.key,
-            &acc,
-        ) {
-            self.inner.observe_envelope(&acc, bytes);
+        if let Ok(kv) = org_doc::encode_ban(&acc) {
+            self.inner.apply_org_fact(OrgFact::Ban(acc));
+            let _ = self.inner.org_writes_tx.try_send(kv);
         }
+    }
+
+    /// Publishes a reducer-signed post-SENTINEL [`WorkReceipt`] into the shared `iroh-docs` org replica.
+    pub fn record_work_receipt(&self, receipt: WorkReceipt) {
+        if self.inner.root.is_cancelled() || !receipt.is_valid() || receipt.issuer != self.peer_id()
+        {
+            return;
+        }
+        if let Ok(kv) = org_doc::encode_receipt(&receipt) {
+            self.inner.apply_org_fact(OrgFact::Receipt(receipt));
+            let _ = self.inner.org_writes_tx.try_send(kv);
+        }
+    }
+
+    /// Publishes a receiver-signed [`ReceiptAttestation`] into the shared `iroh-docs` org replica.
+    pub fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
+        if self.inner.root.is_cancelled()
+            || !attestation.is_valid()
+            || attestation.attester != self.peer_id()
+        {
+            return;
+        }
+        if let Ok(kv) = org_doc::encode_attestation(&attestation) {
+            self.inner.apply_org_fact(OrgFact::Attestation(attestation));
+            let _ = self.inner.org_writes_tx.try_send(kv);
+        }
+    }
+
+    /// Returns a deterministic snapshot of post-SENTINEL attested credits across all peers.
+    pub fn ledger_snapshot(&self) -> BTreeMap<PeerId, PeerLedgerStats> {
+        let org = self.inner.org.lock().unwrap();
+        org.ledger.snapshot(|p| org.bans.is_banned(p))
+    }
+
+    /// Returns post-SENTINEL attested credits for a single `peer`.
+    pub fn peer_credits(&self, peer: &PeerId) -> PeerLedgerStats {
+        let org = self.inner.org.lock().unwrap();
+        org.ledger.peer_stats(peer, |p| org.bans.is_banned(p))
     }
 
     /// Public peer identity.
@@ -957,6 +1024,18 @@ impl Organization for IrohNet {
     fn accuse(&self, acc: Accusation) {
         if self.is_active() {
             self.transport.accuse(acc);
+        }
+    }
+
+    fn record_work_receipt(&self, receipt: WorkReceipt) {
+        if self.is_active() {
+            self.transport.record_work_receipt(receipt);
+        }
+    }
+
+    fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
+        if self.is_active() {
+            self.transport.attest_work_receipt(attestation);
         }
     }
 }

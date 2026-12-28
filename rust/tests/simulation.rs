@@ -1315,3 +1315,97 @@ async fn dst_org_loss_and_ban_during_dial() -> Result<()> {
     }
     Ok(())
 }
+
+/// Verifies post-SENTINEL work ledger receipts & receiver attestations:
+/// - Honest peers earn exact attested tokens and reducer chunk counts.
+/// - A SENTINEL-rejected Byzantine sender earns 0 credits and is quorum-banned.
+/// - A partitioned late joiner stays isolated until `heal()`, then converges
+///   to the exact same `ledger_snapshot()` and ban state.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_post_sentinel_work_ledger_converges_and_excludes_byzantine() -> Result<()> {
+    let net = SimNetwork::new(
+        0x1ED6_E401,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+            gossip_drop_rate: 0.0,
+            stream_window: 256 * 1024,
+        },
+    );
+    let specs = [
+        (100.0, 1.0, 10u64),
+        (100.0, 1.02, 20u64),
+        (0.0, 1.01, 30u64),
+        (0.0, -300.0, 999u64), // Byzantine sign-flip sender
+    ];
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    for (i, (bw, val, toks)) in specs.into_iter().enumerate() {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = toks;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 4)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    net.tick_gossip();
+
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 4,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+    let r1 = try_join_all(
+        nodes
+            .iter()
+            .zip(spartas.iter_mut())
+            .map(|(n, s)| n.run_round(1, s, CODEC, limits)),
+    )
+    .await?;
+    for out in r1.iter().take(3) {
+        assert_eq!(out.as_ref().expect("honest peer formed").updated_elems, 4);
+    }
+    net.sync_org_topic();
+
+    let bad_id = nodes[3].peer_id();
+    let expected_snap = nodes[0].ledger_snapshot();
+    for n in nodes.iter().take(3) {
+        assert!(n.is_banned(&bad_id));
+        assert_eq!(n.ledger_snapshot(), expected_snap);
+        assert_eq!(n.peer_credits(&nodes[0].peer_id()).attested_tokens, 10);
+        assert_eq!(n.peer_credits(&nodes[1].peer_id()).attested_tokens, 20);
+        assert_eq!(n.peer_credits(&nodes[2].peer_id()).attested_tokens, 30);
+        assert_eq!(n.peer_credits(&bad_id).attested_tokens, 0);
+        assert_eq!(n.peer_credits(&bad_id).unattested_tokens, 0);
+        assert!(n.peer_credits(&nodes[0].peer_id()).reduced_chunks > 0);
+        assert!(n.peer_credits(&nodes[1].peer_id()).reduced_chunks > 0);
+    }
+
+    // Late joiner starts partitioned: sees empty ledger until healed, then converges identically.
+    let late_id = peer_id(5);
+    for n in &nodes {
+        net.partition(late_id, n.peer_id());
+    }
+    let late = net.add_node(
+        late_id,
+        LocalProgress::trainer(100.0),
+        SentinelConfig::default(),
+    )?;
+    assert!(late.ledger_snapshot().is_empty());
+    net.heal(late_id, nodes[0].peer_id());
+    assert!(late.is_banned(&bad_id));
+    assert_eq!(late.ledger_snapshot(), expected_snap);
+
+    for n in &nodes {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    late.shutdown().await;
+    late.assert_invariants()?;
+    drop(stores);
+    Ok(())
+}
