@@ -538,6 +538,43 @@ mod tests {
             )?,
             d_v3
         );
+
+        // ADR 009: Same initial weights SHA produces identical run_id; different initial weights
+        // SHA changes run_id while leaving metadata_digest, pipeline_digest, and layouts intact
+        // for both S=1 (V2) and S=2 (V3).
+        let alt_sha = [0x99u8; 32];
+        for split in [Split::Balanced { stages: 1 }, Split::Balanced { stages: 2 }] {
+            let cfg = base_cfg(split.clone());
+            let base_id = build_run_identity(
+                &Olmicro,
+                &split,
+                RunInputs::from_training(&cfg)?,
+                [1; 32],
+                meta.base_weights_sha256,
+                cfg.timeout,
+            )?;
+            let same_id = build_run_identity(
+                &Olmicro,
+                &split,
+                RunInputs::from_training(&cfg)?,
+                [1; 32],
+                meta.base_weights_sha256,
+                cfg.timeout,
+            )?;
+            let alt_id = build_run_identity(
+                &Olmicro,
+                &split,
+                RunInputs::from_training(&cfg)?,
+                [1; 32],
+                alt_sha,
+                cfg.timeout,
+            )?;
+            assert_eq!(base_id.plan.run_id, same_id.plan.run_id);
+            assert_ne!(base_id.plan.run_id, alt_id.plan.run_id);
+            assert_eq!(base_id.plan.metadata_digest, alt_id.plan.metadata_digest);
+            assert_eq!(base_id.plan.pipeline_digest, alt_id.plan.pipeline_digest);
+            assert_eq!(base_id.layouts, alt_id.layouts);
+        }
         Ok(())
     }
 }

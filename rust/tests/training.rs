@@ -678,3 +678,318 @@ fn partial_cli_validation_failures() -> Result<()> {
     }
     Ok(())
 }
+
+/// ADR 009 end-to-end `--weights` test: distinct finite full Toy checkpoint passed via CLI
+/// `--weights` across `plan`, mixed `--local --local-roles` (`stage=0,stage=1,observer`),
+/// plan-vs-weights mismatch rejection, and downstream `--stage 1` / bootstrap exclusions.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
+    use agora_server::{
+        core::server::descriptor::{RunPlanV1, verify_plan},
+        models::{
+            checkpoint::{self, CheckpointSource, StageStoreRef},
+            pipeline::PipelineSpec,
+            spec::{LoadScope, ModelSpec, Split},
+            toy::ToyCausalLm,
+        },
+    };
+    use tch::Device;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    // Build a second, distinct valid finite full checkpoint by perturbing weights and saving.
+    let p2 = toy.pipeline(&Split::Balanced { stages: 2 })?;
+    let loaded = toy.load(
+        &assets,
+        &p2,
+        LoadScope::Full,
+        CheckpointSource::Base,
+        Device::Cpu,
+    )?;
+    let base_sha = loaded
+        .source
+        .full_source_sha256
+        .expect("full load must report full_source_sha256");
+    for stage in &loaded.stages {
+        tch::no_grad(|| {
+            for (_name, mut t) in stage.store.variables() {
+                let _ = t.g_add_scalar_(0.05);
+            }
+        });
+    }
+    let stage_refs: Vec<StageStoreRef<'_>> = loaded
+        .stages
+        .iter()
+        .map(|s| StageStoreRef {
+            id: s.id,
+            store: &s.store,
+        })
+        .collect();
+    let alt_weights = toy.save_atomic(&p2, LoadScope::Full, &stage_refs, dir.path(), "alt")?;
+    let alt_sha = checkpoint::verify_full(fs::File::open(&alt_weights)?, &p2)?;
+    assert_ne!(
+        alt_sha, base_sha,
+        "distinct checkpoint must have a distinct SHA-256"
+    );
+
+    let cfg_path = dir.path().join("two.json");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "steps": 4,
+                "sync_every": 2,
+                "batch": 4,
+                "context": 8,
+                "lr": 0.01,
+                "threads": 1,
+                "timeout_secs": 20,
+                "startup_timeout_secs": 30,
+                "wire_precision": "fp32",
+                "device": "cpu"
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+
+    // 1. `agora-server plan --weights <alt>` binds `initial_weights_sha256 == alt_sha`.
+    let plan_path = dir.path().join("alt-plan.json");
+    let plan_out = watchdog::run(
+        Command::new(BINARY)
+            .args(["plan", "--config"])
+            .arg(&cfg_path)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--weights")
+            .arg(&alt_weights)
+            .arg("--out")
+            .arg(&plan_path),
+        Duration::from_secs(30),
+    )?;
+    ensure!(
+        plan_out.status.success(),
+        "plan --weights failed:\n{}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan = RunPlanV1::from_json_bytes(&fs::read(&plan_path)?)?;
+    assert_eq!(plan.initial_weights_sha256, alt_sha);
+    let _verified = verify_plan(&toy, plan)?;
+
+    // 2. Mixed local (`stage=0,stage=1,observer`, `stage=0,stage=1,full`, AND `stage=0,fallback`)
+    //    with `--weights <alt>` all succeed end-to-end, confirming Full Trainer, FullFallback,
+    //    Partial stages, and Observer agree!
+    for (label, count, roles) in [
+        ("obs", "3", "stage=0,stage=1,observer"),
+        ("full", "3", "stage=0,stage=1,full"),
+        ("fb", "2", "stage=0,fallback"),
+    ] {
+        let out_dir = dir.path().join(format!("out-alt-{label}"));
+        let res = watchdog::run(
+            Command::new(BINARY)
+                .args([
+                    "train",
+                    "--local",
+                    count,
+                    "--local-roles",
+                    roles,
+                    "--config",
+                ])
+                .arg(&cfg_path)
+                .arg("--data")
+                .arg(&parquet)
+                .arg("--weights")
+                .arg(&alt_weights)
+                .arg("--out")
+                .arg(&out_dir),
+            Duration::from_secs(90),
+        )?;
+        let log = String::from_utf8(res.stdout)?;
+        let err = String::from_utf8(res.stderr)?;
+        ensure!(
+            res.status.success(),
+            "mixed local ({label}) --weights failed:\nstderr:\n{err}\nstdout:\n{log}"
+        );
+        assert!(log.contains("partial_report=true") && log.contains("checkpoint="));
+    }
+
+    // 3. Passing a DIFFERENT valid full checkpoint (base `model.safetensors`) against `alt-plan.json`
+    //    must fail closed on Observer, direct Partial (`--stage 1`), AND FullFallback (`--serve-fallback`)!
+    let base_weights = model_dir.join("model.safetensors");
+    let obs_cfg = dir.path().join("obs.json");
+    fs::write(
+        &obs_cfg,
+        format!(r#"{{"model":"toy","model_dir":"{}"}}"#, model_dir.display()),
+    )?;
+    let mismatch_obs = watchdog::run(
+        Command::new(BINARY)
+            .args(["observe", "--config"])
+            .arg(&obs_cfg)
+            .arg("--run-plan")
+            .arg(&plan_path)
+            .arg("--weights")
+            .arg(&base_weights),
+        Duration::from_secs(30),
+    )?;
+    let mismatch_obs_err = String::from_utf8_lossy(&mismatch_obs.stderr);
+    assert!(
+        !mismatch_obs.status.success(),
+        "observe must reject mismatched full checkpoint against plan"
+    );
+    assert!(
+        mismatch_obs_err.contains("initial_weights_sha256")
+            || mismatch_obs_err.contains("SHA-256")
+            || mismatch_obs_err.contains("mismatch")
+            || mismatch_obs_err.contains("disagrees"),
+        "expected observe plan/weights mismatch error, got:\n{mismatch_obs_err}"
+    );
+
+    let dummy_seed = iroh::EndpointAddr::from_parts(
+        iroh::SecretKey::from_bytes(&[9u8; 32]).public(),
+        [iroh::TransportAddr::Ip(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            44444,
+        )))],
+    );
+    let dummy_table = agora_server::net::protocol::progress::ProgressTable::new(
+        [0u8; 32],
+        0,
+        [0u8; 32],
+        0,
+        agora_server::net::protocol::progress::LocalProgress {
+            stage_round: 0,
+            closed_round: 0,
+            since_sync_tokens: 0,
+            bandwidth_mbps: 0.0,
+            mode: agora_server::net::protocol::AveragingMode::Normal,
+            looking_for_round: None,
+            ghost: false,
+        },
+    );
+    let dummy_invite =
+        agora_server::net::Invite::create().ticket(dummy_seed, &dummy_table, Duration::ZERO);
+
+    for (label, extra_args) in [
+        ("partial_stage1", vec!["--stage", "1"]),
+        ("full_fallback", vec!["--serve-fallback"]),
+    ] {
+        let mut cmd = Command::new(BINARY);
+        cmd.args(["train", "--config"])
+            .arg(&cfg_path)
+            .args(&extra_args)
+            .arg("--run-plan")
+            .arg(&plan_path)
+            .arg("--weights")
+            .arg(&base_weights)
+            .arg("--join")
+            .arg(&dummy_invite);
+        if label == "full_fallback" {
+            cmd.arg("--data").arg(&parquet);
+        }
+        let res = watchdog::run(&mut cmd, Duration::from_secs(30))?;
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            !res.status.success(),
+            "{label} must reject mismatched full checkpoint against plan"
+        );
+        assert!(
+            stderr.contains("initial_weights_sha256")
+                || stderr.contains("SHA-256")
+                || stderr.contains("mismatch")
+                || stderr.contains("disagrees"),
+            "expected {label} plan/weights mismatch error, got:\n{stderr}"
+        );
+    }
+
+    // 4. Downstream `--stage 1` rejects `--data` and missing `--run-plan`, and BOTH Partial
+    //    (`--stage 0`) and FullFallback (`--serve-fallback`) with a valid `--join` invite reject
+    //    combining `--weights` with `bootstrap_from_observer`!
+    let bad_s1_data = watchdog::run(
+        Command::new(BINARY)
+            .args(["train", "--config"])
+            .arg(&cfg_path)
+            .arg("--stage")
+            .arg("1")
+            .arg("--run-plan")
+            .arg(&plan_path)
+            .arg("--weights")
+            .arg(&alt_weights)
+            .arg("--data")
+            .arg(&parquet),
+        Duration::from_secs(15),
+    )?;
+    assert!(!bad_s1_data.status.success());
+
+    let bad_s1_no_plan = watchdog::run(
+        Command::new(BINARY)
+            .args(["train", "--config"])
+            .arg(&cfg_path)
+            .arg("--stage")
+            .arg("1")
+            .arg("--weights")
+            .arg(&alt_weights),
+        Duration::from_secs(15),
+    )?;
+    assert!(!bad_s1_no_plan.status.success());
+
+    let boot_cfg = dir.path().join("boot.json");
+    let fake_peer = "07".repeat(32);
+    fs::write(
+        &boot_cfg,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "bootstrap_from_observer": {{"peer": "{fake_peer}"}},
+                "device": "cpu"
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+    for (label, role_args) in [
+        ("partial", vec!["--stage", "0"]),
+        ("fallback", vec!["--serve-fallback"]),
+    ] {
+        let bad_boot = watchdog::run(
+            Command::new(BINARY)
+                .args(["train", "--config"])
+                .arg(&boot_cfg)
+                .args(&role_args)
+                .arg("--run-plan")
+                .arg(&plan_path)
+                .arg("--weights")
+                .arg(&alt_weights)
+                .arg("--data")
+                .arg(&parquet)
+                .arg("--join")
+                .arg(&dummy_invite),
+            Duration::from_secs(15),
+        )?;
+        assert!(
+            !bad_boot.status.success(),
+            "{label} must reject --weights + bootstrap_from_observer"
+        );
+        let boot_err = String::from_utf8_lossy(&bad_boot.stderr);
+        assert!(
+            boot_err.contains("cannot combine --weights with bootstrap_from_observer"),
+            "expected exact weights/bootstrap conflict for {label}, got:\n{boot_err}"
+        );
+    }
+    Ok(())
+}

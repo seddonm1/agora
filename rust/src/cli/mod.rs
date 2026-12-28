@@ -18,7 +18,7 @@ use agora_server::{
             },
         },
     },
-    models::spec::Split,
+    models::spec::{Digest, Split},
     net::{
         Invite,
         protocol::sentinel::{SentinelConfig, SentinelMode},
@@ -33,6 +33,22 @@ use tokio_util::sync::CancellationToken;
 
 const DEFAULT_DATA: &str = "data";
 
+/// Generic checkpoint fetch options passed from `agora-server fetch` into the model catalog.
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FetchOptions {
+    /// Optional Git branch or 40-digit lowercase commit SHA for an intermediate checkpoint.
+    #[arg(long, value_name = "REF")]
+    pub(super) revision: Option<String>,
+    /// Optional 64-digit lowercase hex SHA-256 pin for the fetched `model.safetensors`.
+    #[arg(
+        long,
+        value_name = "HEX",
+        requires = "revision",
+        value_parser = parse_hex_digest
+    )]
+    pub(super) weights_sha256: Option<Digest>,
+}
+
 /// The server's top-level commands.
 #[derive(Parser)]
 #[command(
@@ -43,11 +59,14 @@ enum Cli {
     /// Download and verify the pinned checkpoint and tokenizer.
     Fetch {
         /// Model family to fetch.
-        #[arg(long, value_enum, default_value_t = ModelId::Olmicro)]
+        #[arg(long, value_enum, default_value_t = ModelId::default())]
         model: ModelId,
         /// Directory for the published model files (defaults to the model's standard path).
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        /// Optional explicit revision and SHA-256 pin (ADR 009).
+        #[command(flatten)]
+        opts: FetchOptions,
     },
     /// Compute and write a verified `RunPlanV1` JSON file offline without starting networking.
     Plan(PlanArgs),
@@ -254,6 +273,9 @@ struct PlanArgs {
     /// Directory containing pinned model assets.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Optional full-model safetensors checkpoint overriding the base weights.
+    #[arg(long, value_name = "FILE")]
+    weights: Option<PathBuf>,
     /// Destination path for the canonical `RunPlanV1` JSON file.
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
@@ -304,6 +326,9 @@ struct TrainArgs {
     /// Optional JSON file overriding hyperparameters and advanced paths.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Optional full-model safetensors checkpoint overriding the base weights.
+    #[arg(long, value_name = "FILE")]
+    weights: Option<PathBuf>,
     /// Write the verified `RunPlanV1` JSON to this file before emitting an invite.
     #[arg(long, value_name = "FILE", conflicts_with = "local")]
     write_run_plan: Option<PathBuf>,
@@ -356,7 +381,7 @@ struct TrainArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "solo", "join", "local", "internet", "config", "out", "data",
+            "solo", "join", "local", "internet", "config", "weights", "out", "data",
             "write_run_plan", "run_plan", "stage", "serve_fallback",
             "pipeline_microbatches", "pipeline_max_inflight", "pipeline_max_leases",
             "pipeline_max_activation_bytes", "pipeline_timeout_ms", "pipeline_lease_ttl_ms",
@@ -376,6 +401,9 @@ struct ObserveArgs {
     /// Optional JSON file overriding Observer paths, relay, cadence, and bootstrap settings.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Optional full-model safetensors checkpoint matching `plan.initial_weights_sha256`.
+    #[arg(long, value_name = "FILE")]
+    weights: Option<PathBuf>,
     /// Join an existing group with an `agora4` invite or `@path`. Omit to start a seed group.
     #[arg(long, value_name = "INVITE")]
     join: Option<String>,
@@ -477,7 +505,7 @@ impl PlanArgs {
                 .data
                 .or(file.data)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA)),
-            weights: file.weights,
+            weights: self.weights.or(file.weights),
             split,
             out: file
                 .out
@@ -671,7 +699,7 @@ impl TrainArgs {
                 .data
                 .or(file.data)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA)),
-            weights: file.weights,
+            weights: self.weights.or(file.weights),
             split,
             out: self
                 .out
@@ -899,7 +927,7 @@ impl ObserveArgs {
             model_dir: file
                 .model_dir
                 .unwrap_or_else(|| PathBuf::from(model.default_model_dir())),
-            weights: file.weights,
+            weights: self.weights.or(file.weights),
             out: self
                 .out
                 .or(file.out)
@@ -960,9 +988,13 @@ fn install_shutdown_signals() -> CancellationToken {
 /// Signal handlers are installed ONLY for long-running commands that consume them (P0.13).
 pub(super) async fn run() -> Result<()> {
     match Cli::parse() {
-        Cli::Fetch { model, model_dir } => {
+        Cli::Fetch {
+            model,
+            model_dir,
+            opts,
+        } => {
             let dir = model_dir.unwrap_or_else(|| PathBuf::from(model.default_model_dir()));
-            model.fetch(&dir).await
+            model.fetch(&dir, opts).await
         }
         Cli::Plan(args) => {
             let (model, config, out) = args.resolve()?;
@@ -1276,6 +1308,275 @@ mod tests {
                 "unexpectedly accepted {args:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_cli_options_and_weights_precedence() -> Result<()> {
+        let parse_fetch = |args: &[&str]| -> Result<(ModelId, Option<PathBuf>, FetchOptions)> {
+            let Cli::Fetch {
+                model,
+                model_dir,
+                opts,
+            } = Cli::try_parse_from(
+                ["agora-server", "fetch"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?
+            else {
+                bail!("expected fetch subcommand")
+            };
+            Ok((model, model_dir, opts))
+        };
+
+        // Default fetch (no --revision)
+        let (m, dir_opt, opts) = parse_fetch(&[])?;
+        assert_eq!(m, ModelId::default());
+        assert!(dir_opt.is_none());
+        assert_eq!(opts, FetchOptions::default());
+
+        // Branch, commit, and valid 64-char lowercase hex pin
+        let pin = "ab".repeat(32);
+        let (_, _, opts_b) = parse_fetch(&["--revision", "stage1-step0100000"])?;
+        assert_eq!(opts_b.revision.as_deref(), Some("stage1-step0100000"));
+        assert!(opts_b.weights_sha256.is_none());
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (_, _, opts_c) = parse_fetch(&["--revision", commit, "--weights-sha256", &pin])?;
+        assert_eq!(opts_c.revision.as_deref(), Some(commit));
+        assert_eq!(opts_c.weights_sha256, Some([0xab; 32]));
+
+        // Reject duplicate flags, pin without revision, 63/65 digits, nonhex, uppercase pins
+        for bad in [
+            &["--revision", "main", "--revision", "stage1-step0081000"][..],
+            &["--weights-sha256", &pin],
+            &[
+                "--revision",
+                "main",
+                "--weights-sha256",
+                &pin,
+                "--weights-sha256",
+                &pin,
+            ],
+            &["--revision", "main", "--weights-sha256", &"a".repeat(63)],
+            &["--revision", "main", "--weights-sha256", &"a".repeat(65)],
+            &["--revision", "main", "--weights-sha256", &"g".repeat(64)],
+            &["--revision", "main", "--weights-sha256", &"A".repeat(64)],
+        ] {
+            assert!(
+                parse_fetch(bad).is_err(),
+                "unexpectedly accepted fetch args: {bad:?}"
+            );
+        }
+
+        // Reject --worker --weights
+        assert!(
+            Cli::try_parse_from(["agora-server", "train", "--worker", "--weights", "w.st"])
+                .is_err()
+        );
+
+        // Reject Toy revision before creating any fixture directory
+        #[cfg(feature = "test-hooks")]
+        {
+            let tmp = tempfile::tempdir()?;
+            let toy_dir = tmp.path().join("toy-should-not-exist");
+            let err = ModelId::Toy
+                .fetch(
+                    &toy_dir,
+                    FetchOptions {
+                        revision: Some("stage1-step0100000".into()),
+                        weights_sha256: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("toy") || err.to_string().contains("revision"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                !toy_dir.exists(),
+                "toy fetch with revision must fail before creating directory"
+            );
+        }
+
+        // Verify CLI > JSON > None `--weights` precedence across plan, train, direct stage, and observe
+        let tmp = tempfile::tempdir()?;
+        let cfg_with_w = tmp.path().join("with_w.json");
+        fs::write(&cfg_with_w, r#"{"weights":"json.safetensors"}"#)?;
+        let cfg_no_w = tmp.path().join("no_w.json");
+        fs::write(&cfg_no_w, r#"{}"#)?;
+
+        // 1. PlanArgs
+        let plan_of = |args: &[&str]| -> Result<Option<PathBuf>> {
+            let Cli::Plan(p) = Cli::try_parse_from(
+                ["agora-server", "plan", "--out", "p.json"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?
+            else {
+                bail!("expected plan")
+            };
+            Ok(p.resolve()?.1.weights)
+        };
+        assert_eq!(plan_of(&["--config", cfg_no_w.to_str().unwrap()])?, None);
+        assert_eq!(
+            plan_of(&["--config", cfg_with_w.to_str().unwrap()])?,
+            Some(PathBuf::from("json.safetensors"))
+        );
+        assert_eq!(
+            plan_of(&[
+                "--config",
+                cfg_with_w.to_str().unwrap(),
+                "--weights",
+                "cli.safetensors"
+            ])?,
+            Some(PathBuf::from("cli.safetensors"))
+        );
+
+        // 2. TrainArgs (solo + direct stage 0 + direct stage 1 with run-plan)
+        assert_eq!(
+            train(&["--solo", "--config", cfg_no_w.to_str().unwrap()])?
+                .config
+                .weights,
+            None
+        );
+        assert_eq!(
+            train(&["--solo", "--config", cfg_with_w.to_str().unwrap()])?
+                .config
+                .weights,
+            Some(PathBuf::from("json.safetensors"))
+        );
+        assert_eq!(
+            train(&[
+                "--solo",
+                "--config",
+                cfg_with_w.to_str().unwrap(),
+                "--weights",
+                "cli.safetensors"
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("cli.safetensors"))
+        );
+
+        let s2_plan_cfg = tmp.path().join("s2.json");
+        fs::write(
+            &s2_plan_cfg,
+            r#"{"pipeline_stages":2,"weights":"json.safetensors"}"#,
+        )?;
+        let base_s2 = train(&["--solo", "--config", s2_plan_cfg.to_str().unwrap()])?.config;
+        let meta = Olmicro.metadata()?;
+        let identity = build_run_identity(
+            &Olmicro,
+            &base_s2.split,
+            RunInputs::from_training(&base_s2)?,
+            [0x22; 32],
+            meta.base_weights_sha256,
+            base_s2.timeout,
+        )?;
+        let plan_path = tmp.path().join("plan.json");
+        fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
+
+        let s2_no_w_cfg = tmp.path().join("s2_no_w.json");
+        fs::write(&s2_no_w_cfg, r#"{"pipeline_stages":2}"#)?;
+
+        // Direct stage 0: None < JSON < CLI
+        assert_eq!(
+            train(&["--stage", "0", "--config", s2_no_w_cfg.to_str().unwrap()])?
+                .config
+                .weights,
+            None
+        );
+        assert_eq!(
+            train(&["--stage", "0", "--config", s2_plan_cfg.to_str().unwrap()])?
+                .config
+                .weights,
+            Some(PathBuf::from("json.safetensors"))
+        );
+        assert_eq!(
+            train(&[
+                "--stage",
+                "0",
+                "--config",
+                s2_plan_cfg.to_str().unwrap(),
+                "--weights",
+                "cli_s0.safetensors"
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("cli_s0.safetensors"))
+        );
+
+        // Direct stage 1: None < JSON < CLI
+        assert_eq!(
+            train(&["--stage", "1", "--run-plan", plan_path.to_str().unwrap()])?
+                .config
+                .weights,
+            None
+        );
+        assert_eq!(
+            train(&[
+                "--stage",
+                "1",
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                s2_plan_cfg.to_str().unwrap(),
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("json.safetensors"))
+        );
+        assert_eq!(
+            train(&[
+                "--stage",
+                "1",
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                s2_plan_cfg.to_str().unwrap(),
+                "--weights",
+                "cli_s1.safetensors"
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("cli_s1.safetensors"))
+        );
+
+        // 3. ObserveArgs
+        let obs_cfg = tmp.path().join("obs_w.json");
+        fs::write(&obs_cfg, r#"{"weights":"obs_json.safetensors"}"#)?;
+        assert_eq!(
+            observe(&["--run-plan", plan_path.to_str().unwrap()])?
+                .config
+                .weights,
+            None
+        );
+        assert_eq!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_cfg.to_str().unwrap()
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("obs_json.safetensors"))
+        );
+        assert_eq!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_cfg.to_str().unwrap(),
+                "--weights",
+                "obs_cli.safetensors"
+            ])?
+            .config
+            .weights,
+            Some(PathBuf::from("obs_cli.safetensors"))
+        );
         Ok(())
     }
 }

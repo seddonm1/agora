@@ -12,11 +12,10 @@
   - Track per-component norm telemetry (embeddings, DeltaNet blocks, full-attention blocks, `lm_head`) over rounds so Observers can spot slow architectural growth distinct from hard single-step spikes.
   - Explore an optional G-Set **Data Quarantine CRDT** on `agora-v4 org` so quorum-flagged poisoned `(corpus_id, physical_row)` documents can be skipped cluster-wide without consensus.
 
-## 2. OLMicro Intermediate Checkpoints (`allenai/olmicro`)
-- **Reference:** [github.com/allenai/olmicro](https://github.com/allenai/olmicro) (`allenai/olmicro-275m-base` publishes ~1,707 intermediate checkpoints across `stage1-stepNNNNNNN`, `stage2-...`, and `stage3-...` branches, plus full `olmo-core` optimizer states).
-- **Task:**
-  - Support an optional `--revision <git-branch-or-commit>` on `agora-server fetch` (with manifest/SHA-256 pinning) so continued pretraining can start from an un-annealed **Stage 1** intermediate checkpoint rather than only the final Stage 3 annealed `main` checkpoint.
-  - Optionally support importing `olmo-core` optimizer state when resuming from a specific step.
+## 2. OLMicro Intermediate Checkpoints (`allenai/olmicro`) ✅ Done
+- [AI2 lists 1,707 checkpoints across five model sizes](https://github.com/allenai/olmicro#models). The [275M model card](https://huggingface.co/allenai/olmicro-275m-base#checkpoints) lists 212 intermediate branches.
+- Implemented per [ADR 009](arch/009-olmicro-intermediate-checkpoints.md): `agora-server fetch [--revision <branch-or-commit> [--weights-sha256 <hex>]]` resolves branches once via HEAD, proves ABI compatibility against `config.json` / `tokenizer.json` / `tokenizer_config.json` before downloading weights, runs streaming full-checkpoint verification (`checkpoint::verify_full`), and atomically publishes `checkpoints/<commit>.safetensors` + `checkpoints/<commit>.<req_sha256>.json` without touching the default Stage-1 midpoint (`stage1-step0081000`).
+- Exposed `--weights <FILE>` on `plan`, `train`, and `observe` (CLI > JSON > default base), starting each trainer stage with fresh AdamW state (Python-pickled `olmo-core` DCP import explicitly excluded).
 
 ## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger ✅ (Slice 2A Done)
 - **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable` and `WorkLedger` (`src/net/protocol/ledger.rs`), covering `ban/<target>`, `receipt/<run>/<stage>/<round>/<group>/<start>-<end>`, and `attest/<run>/<stage>/<round>/<group>/<reducer>` with prefix `DownloadPolicy` and 16 KiB entry cap.

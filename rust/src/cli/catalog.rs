@@ -27,7 +27,7 @@ use sha2::{Digest as _, Sha256};
 use tch::Device;
 use tokio_util::sync::CancellationToken;
 
-use super::fetch;
+use super::{FetchOptions, fetch};
 
 /// Supported built-in model families selectable from JSON config or CLI.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
@@ -60,12 +60,20 @@ impl ModelId {
         }
     }
 
-    /// Downloads and verifies the pinned assets for this model family.
-    pub(super) async fn fetch(self, dir: &Path) -> Result<()> {
+    /// Downloads and verifies the pinned assets for this model family (or an explicit
+    /// intermediate revision for OLMicro per ADR 009).
+    pub(super) async fn fetch(self, dir: &Path, opts: FetchOptions) -> Result<()> {
         match self {
-            Self::Olmicro => fetch::model(dir).await,
+            Self::Olmicro => match opts.revision.as_deref() {
+                None => fetch::model(dir).await,
+                Some(rev) => fetch::intermediate(dir, rev, opts.weights_sha256).await,
+            },
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
+                anyhow::ensure!(
+                    opts.revision.is_none() && opts.weights_sha256.is_none(),
+                    "toy model does not support --revision or --weights-sha256"
+                );
                 agora_server::models::toy::ToyCausalLm::create_fixture(dir)?;
                 Ok(())
             }

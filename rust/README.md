@@ -67,6 +67,7 @@ SPARTA metadata construction took 3 ms per worker and the first masks took
 | `--data PATH` | Parquet file or directory, default `data` |
 | `--out DIR` | Publication directory, default `runs/olmicro` |
 | `--config FILE` | Strict JSON up to 1 MiB |
+| `--weights FILE` | Full checkpoint safetensors overriding JSON `weights` and default base |
 | `--write-run-plan FILE` | Write verified `RunPlanV1` JSON atomically before publishing invite |
 | `--run-plan FILE` | Verified `RunPlanV1` JSON (required for downstream `--stage K` where `K > 0`) |
 | `--stage K` | Run as a single-stage Partial Trainer hosting only stage `K` (`0 <= K < S`, `S >= 2`) |
@@ -79,10 +80,17 @@ SPARTA metadata construction took 3 ms per worker and the first masks took
 
 Additional top-level commands:
 
-- `agora-server plan --config FILE --data PATH --out RUN_PLAN.json` — computes
-  and writes a verified `RunPlanV1` offline without opening sockets or loading
-  training tensors.
-- `agora-server observe --run-plan RUN_PLAN.json [--config FILE] [--join INVITE] [--out DIR] [--internet]` —
+- `agora-server fetch [--model MODEL] [--model-dir DIR] [--revision <branch-or-commit> [--weights-sha256 <hex>]]` —
+  without `--revision`, installs and verifies the pinned Stage-1 base checkpoint
+  (`stage1-step0081000`) with zero-network cache hits; with `--revision`, resolves
+  an explicit OLMicro intermediate branch or commit, verifies ABI compatibility
+  against all three JSON assets before downloading weights, validates all tensors
+  via streaming scan, and atomically publishes `DIR/checkpoints/<commit>.safetensors`
+  and its provenance manifest sidecar (see [ADR 009](arch/009-olmicro-intermediate-checkpoints.md)).
+- `agora-server plan --config FILE --data PATH [--weights FILE] --out RUN_PLAN.json` — computes
+  and writes a verified `RunPlanV1` offline. It loads the full checkpoint on
+  CPU to verify it and opens no network sockets.
+- `agora-server observe --run-plan RUN_PLAN.json [--config FILE] [--weights FILE] [--join INVITE] [--out DIR] [--internet]` —
   runs a CPU-only Full Observer following all `S` pipeline stages, serving
   streaming `agora/boundary/2` checkpoints, and saving canonical safetensors on
   schedule and graceful `Ctrl-C`/`SIGTERM` shutdown.

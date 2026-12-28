@@ -140,8 +140,13 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/olmicro-275m-base");
         let assets = Olmicro.verify_assets(&dir)?;
 
-        // S=1 golden logits check
+        // S=1 golden logits check + zero-allocation verify_full digest parity
         let p1 = Olmicro.pipeline(&Split::Balanced { stages: 1 })?;
+        let scanned_sha = crate::models::checkpoint::verify_full(
+            std::fs::File::open(assets.base_weights_path())?,
+            &p1,
+        )?;
+        assert_eq!(scanned_sha, Olmicro.metadata()?.base_weights_sha256);
         let full = Olmicro.load(
             &assets,
             &p1,
