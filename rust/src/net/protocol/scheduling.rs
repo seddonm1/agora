@@ -1,6 +1,6 @@
 //! One synchronous owner of local token credit, seeking and attempt watermarks.
 use super::{
-    GroupId, PeerId, RunId,
+    AveragingMode, GroupId, PeerId, RunId,
     progress::{LocalProgress, ProgressTable},
 };
 use anyhow::{Context, Result, ensure};
@@ -24,16 +24,18 @@ pub struct RoundKey {
     pub group_id: GroupId,
 }
 /// Live remote totals, excluding the local watch echo.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Remotes {
-    /// Eligible IDs.
+    /// Eligible `Normal` non-ghost trainer IDs.
     pub ids: BTreeSet<PeerId>,
-    /// Highest completed or closed round.
+    /// Highest completed or closed round among eligible `Normal` trainers.
     pub floor: u64,
-    /// Total unspent tokens.
+    /// Total unspent tokens across eligible `Normal` trainers.
     pub tokens: u128,
-    /// Active seeking announcements.
+    /// Active seeking announcements from eligible `Normal` trainers.
     pub seeks: BTreeSet<(PeerId, u64)>,
+    /// Live compatible non-banned `Observer` receiver IDs.
+    pub observers: BTreeSet<PeerId>,
 }
 impl Remotes {
     /// Identical membership and trigger rules for production and virtual time.
@@ -43,15 +45,19 @@ impl Remotes {
         banned: impl Fn(&PeerId) -> bool,
     ) -> Self {
         let mut out = Self::default();
-        for p in table
-            .live_peers(now)
-            .filter(|p| p.eligible_normal() && !banned(&p.author))
-        {
-            out.ids.insert(p.author);
-            out.floor = out.floor.max(p.stage_round.max(p.closed_round));
-            out.tokens += u128::from(p.since_sync_tokens);
-            if let Some(r) = p.looking_for_round {
-                out.seeks.insert((p.author, r));
+        for p in table.live_peers(now).filter(|p| !banned(&p.author)) {
+            if p.eligible_normal() {
+                out.ids.insert(p.author);
+                let peer_floor = p.stage_round.max(p.closed_round);
+                if peer_floor < u64::MAX {
+                    out.floor = out.floor.max(peer_floor);
+                }
+                out.tokens += u128::from(p.since_sync_tokens);
+                if let Some(r) = p.looking_for_round {
+                    out.seeks.insert((p.author, r));
+                }
+            } else if p.eligible_observer() {
+                out.observers.insert(p.author);
             }
         }
         out
@@ -87,6 +93,10 @@ impl StageSchedule {
     }
     /// Accounts for a successful optimizer step, including work during exchange.
     pub fn record_step(&mut self, tokens: u64) -> Result<()> {
+        ensure!(
+            self.local.mode == AveragingMode::Normal,
+            "non-Normal peer cannot record optimizer steps"
+        );
         let next = self
             .local
             .since_sync_tokens
@@ -106,7 +116,7 @@ impl StageSchedule {
         interval: Duration,
         drain: bool,
     ) -> Result<Option<u64>> {
-        if self.inflight.is_some() || self.local.looking_for_round.is_some() {
+        if self.inflight.is_some() || self.local.looking_for_round.is_some() || self.local.ghost {
             return Ok(None);
         }
         let next = self
@@ -117,6 +127,7 @@ impl StageSchedule {
             .context("round overflow")?;
         let requested = remote.seeks.iter().any(|(_, r)| *r == next);
         if !remote.ids.is_subset(&self.previous.ids)
+            || !remote.observers.is_subset(&self.previous.observers)
             || remote
                 .seeks
                 .difference(&self.previous.seeks)
@@ -125,16 +136,30 @@ impl StageSchedule {
             self.next_retry_at = Duration::ZERO;
             self.backoff = Duration::from_millis(250);
         }
-        let n = self.local.since_sync_tokens;
-        let due = if drain {
-            n > 0
-        } else {
-            now >= self.next_retry_at
-                && (requested
-                    || u128::from(n) + remote.tokens >= u128::from(threshold)
-                    || (n > 0 && now.saturating_sub(self.last) >= interval))
+        let ready = match self.local.mode {
+            AveragingMode::Observer => !drain && now >= self.next_retry_at && requested,
+            AveragingMode::Normal | AveragingMode::Client => {
+                let n = self.local.since_sync_tokens;
+                if !remote.ids.is_empty() {
+                    if drain {
+                        n > 0
+                    } else {
+                        now >= self.next_retry_at
+                            && (requested
+                                || u128::from(n) + remote.tokens >= u128::from(threshold)
+                                || (n > 0 && now.saturating_sub(self.last) >= interval))
+                    }
+                } else if self.local.mode == AveragingMode::Normal && !remote.observers.is_empty() {
+                    // One Normal trainer with live Observer receiver(s): trigger only on local positive work.
+                    n > 0
+                        && (drain
+                            || (now >= self.next_retry_at
+                                && (n >= threshold || now.saturating_sub(self.last) >= interval)))
+                } else {
+                    false
+                }
+            }
         };
-        let ready = due && !remote.ids.is_empty();
         self.previous = remote;
         Ok(ready.then_some(next))
     }
@@ -150,6 +175,10 @@ impl StageSchedule {
             self.inflight.is_none()
                 && key.round > self.highest_accepted.max(self.local.stage_round),
             "stale or concurrent round"
+        );
+        ensure!(
+            self.local.mode == AveragingMode::Normal || self.local.since_sync_tokens == 0,
+            "non-Normal peer holds nonzero credit"
         );
         self.highest_accepted = key.round;
         self.local.looking_for_round = None;

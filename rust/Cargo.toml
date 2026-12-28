@@ -22,7 +22,7 @@ sha2 = "0.11.3"
 tch = "0.28.0"
 tempfile = "3.27.0"
 tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "convert"] }
-tokio = { version = "1.55.0", features = ["io-util", "io-std", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "io-std", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 zstd = "0.14.6"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 safetensors = "0.3.3"

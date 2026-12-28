@@ -23,6 +23,82 @@ pub type Digest = [u8; 32];
 /// Zero-based pipeline stage identifier (`0..stage_count`).
 pub type StageId = u16;
 
+/// Per-stage applied round and local parameter version watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StageStamp {
+    /// Pipeline stage identifier (`0..stage_count`).
+    pub stage_id: StageId,
+    /// Highest applied SPARTA round selector for this stage.
+    pub stage_round: u64,
+    /// Local parameter version for this stage (`>= 1`).
+    pub param_version: u64,
+}
+
+/// Complete multi-stage version stamp captured at one owner safe point.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImageStamp {
+    /// Owner-wide monotonic version (`>= 1`).
+    pub owner_version: u64,
+    /// Ordered per-stage stamps (`0..stage_count`).
+    pub stages: Vec<StageStamp>,
+}
+
+impl ImageStamp {
+    /// Validates stage ordering, non-empty stage list, and checked version bounds.
+    pub fn validate(&self, stage_count: u16) -> Result<()> {
+        ensure!(stage_count > 0, "empty stage count");
+        ensure!(
+            self.stages.len() == usize::from(stage_count),
+            "stamp stage count {} != expected {stage_count}",
+            self.stages.len()
+        );
+        ensure!(
+            self.owner_version >= 1 && self.owner_version < u64::MAX,
+            "invalid owner_version {}",
+            self.owner_version
+        );
+        for (idx, s) in self.stages.iter().enumerate() {
+            ensure!(
+                usize::from(s.stage_id) == idx,
+                "stamp stage_id {} != index {idx}",
+                s.stage_id
+            );
+            ensure!(
+                s.param_version >= 1 && s.param_version <= self.owner_version,
+                "invalid stage {} param_version {} for owner_version {}",
+                s.stage_id,
+                s.param_version,
+                self.owner_version
+            );
+            ensure!(
+                s.stage_round < u64::MAX,
+                "stage {} round at terminal u64::MAX",
+                s.stage_id
+            );
+        }
+        Ok(())
+    }
+
+    /// Canonical BLAKE3 stamp digest `BLAKE3("agora-stamps-v1" || postcard(self))`.
+    pub fn digest(&self) -> Result<Digest> {
+        let body = postcard::to_allocvec(self)?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"agora-stamps-v1");
+        h.update(&body);
+        Ok(*h.finalize().as_bytes())
+    }
+
+    /// Minimum applied stage round across all stages.
+    pub fn min_round(&self) -> u64 {
+        self.stages.iter().map(|s| s.stage_round).min().unwrap_or(0)
+    }
+
+    /// Maximum applied stage round across all stages.
+    pub fn max_round(&self) -> u64 {
+        self.stages.iter().map(|s| s.stage_round).max().unwrap_or(0)
+    }
+}
+
 /// Which subset of pipeline stages to load, save, or validate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoadScope {

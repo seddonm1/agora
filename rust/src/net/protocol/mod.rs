@@ -10,10 +10,14 @@
 //! - [`scheduling`]: Sample-weighted round triggering and token accounting.
 //! - [`sentinel`]: SENTINEL anomaly gating and eventually consistent ban voting.
 //! - [`ledger`]: Post-SENTINEL attested contribution ledger CRDT.
+//! - [`observer`]: Authenticated `observer/<peer>` directory CRDT.
+//! - [`boundary`]: Authenticated `agora/boundary/2` checkpoint request/reply protocol.
 
 pub mod all_reduce;
+pub mod boundary;
 pub mod ledger;
 pub mod matchmaking;
+pub mod observer;
 pub mod progress;
 pub mod scheduling;
 pub mod sentinel;
@@ -42,7 +46,8 @@ pub enum AveragingMode {
     /// Client participant (e.g. Ghost warmup): sends and receives chunks with
     /// zero reducer allocation (`peer_fraction = 0.0`) and never acts as matchmaker.
     Client,
-    /// Read-only observer: excluded from matchmaking and AllReduce groups entirely.
+    /// Read-only CPU observer: follows trainer-led SPARTA rounds as an optional
+    /// zero-weight receiver without reducing, leading, or skewing averages.
     Observer,
 }
 

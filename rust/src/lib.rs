@@ -1,10 +1,12 @@
-//! Continue pretraining `OLMicro` with FP32 master weights and consensus-free SPARTA over Iroh.
+//! Continue pretraining causal language models with FP32 master weights,
+//! multi-stage consensus-free SPARTA, and CPU Full Observers over Iroh.
 //!
-//! Each process owns its model, FP32 `AdamW` optimizer, and an independent
-//! seeded token stream. The [networking module](net) discovers peers over
-//! `iroh-gossip` and runs ephemeral 1-round matchmaking plus fault-tolerant
-//! partitioned AllReduce over `agora/sparta/2` using ZipNN-style
-//! [`tch::WireCodec::ExpSplitZstd`] compression (`Fp24` or `Fp32`).
+//! Each Full Trainer owns all `S` pipeline stages in independent FP32
+//! `VarStore`s, an FP32 `AdamW` optimizer per stage, and an independent seeded
+//! token stream. Each CPU-only Full Observer follows all `S` stages via
+//! zero-weight SPARTA `FollowOpen` pull streams, publishes `observer/<peer>`
+//! watermarks to `iroh-docs`, serves streaming `agora/boundary/2` checkpoints,
+//! and writes canonical FP32 safetensors checkpoints.
 //!
 //! # Entry points
 //!
@@ -12,7 +14,8 @@
 //!   [`data::Corpus::open`] to stream and tokenize documents across background
 //!   worker threads with zero disk cache.
 //! - Choose [`core::Participation`] and run [`core::TrainingConfig::run`]
-//!   to train one peer.
+//!   (or [`core::TrainingConfig::run_with_options`]) to train one peer, or run
+//!   [`core::ObserverConfig::run`] for a CPU-only Full Observer.
 //! - Use [`models::spec::ModelSpec`] (for example [`models::olmicro::Olmicro`])
 //!   to verify assets, partition a model into stages, and load checkpoints into
 //!   independent FP32 `VarStore`s.

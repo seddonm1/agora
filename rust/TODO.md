@@ -30,8 +30,6 @@
   - Partition `SentinelGate` baselines by parameter/scale class and decay strikes on explicit round boundaries (P1.9).
   - Unify malformed-payload handling and expose `Monitor`-mode anomaly metrics/distributions (P1.8).
   - Add versioned organization policy / voter epoch metadata (P1.7).
-  - Add multi-stage shared `ByteBudget` contention tests in `tests/simulation.rs` (P1.15).
-  - Schedule `ProgressTable::next_expiry` / `Event::Timer` expiry ticks inside `SimNetwork` (P1.12).
 - **Phase 2B (Done):** Model-agnostic `ModelSpec` / `PipelineSpec` / `StageModule` split, independent per-stage `StageHost`, global multi-stage gradient clipping, header-driven selective safetensors loading, `RunDescriptorV3`, and `ToyCausalLm` proof of zero OLMicro coupling (see `arch/006-model-agnostic-stages.md`).
-- **Phase 2C (Next):** Multi-topic `stage-k` subscriptions and CPU-only **Full Observer** nodes serving live streaming checkpoints + `iroh-docs` ledger snapshots.
-- **Phase 3:** **Partial Trainers** hosting individual pipeline stages with stateless forward/backward QUIC RPCs, bounded VRAM activation leases, and SENTINEL gating on inter-stage activations and gradients.
+- **Phase 2C (Done):** Multi-topic `stage-k` subscriptions on one `Transport`, paced per-chunk accumulator SPARTA averaging across `0..S` stages (P1.15), per-stage virtual-time expiry DST (P1.12), CPU-only **Full Observer** (`agora-server observe` / `plan`) with `FollowOpen` pull streams, incremental CPU freeze, `observer/<peer>` CRDT on `iroh-docs` with protected blob GC, and streaming `agora/boundary/2` checkpoint bootstrap (see `arch/007-multi-stage-observer.md`).
+- **Phase 3 (Next):** **Partial Trainers** hosting individual pipeline stages with stateless forward/backward QUIC RPCs, bounded VRAM activation leases, and SENTINEL gating on inter-stage activations and gradients.

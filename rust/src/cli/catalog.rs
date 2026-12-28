@@ -4,12 +4,28 @@
 use std::path::Path;
 
 use agora_server::{
-    core::{Progress, TrainingConfig, server::runtime::LocalWorker},
-    models::olmicro::Olmicro,
+    core::{
+        ObserverConfig, Progress, TrainOptions, TrainingConfig,
+        server::{
+            descriptor::{RunInputs, build_run_identity},
+            runtime::{LocalWorker, write_run_plan_atomic},
+        },
+    },
+    data::CorpusIndex,
+    models::{
+        checkpoint::CheckpointSource,
+        olmicro::Olmicro,
+        pipeline::PipelineSpec,
+        spec::{Digest, LoadScope, ModelSpec},
+    },
+    net::protocol::RunId,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tch::Device;
+use tokio_util::sync::CancellationToken;
 
 use super::fetch;
 
@@ -20,6 +36,9 @@ pub(super) enum ModelId {
     /// Pinned OLMicro 275M Stage 1 midpoint (`stage1-step0081000`).
     #[default]
     Olmicro,
+    /// Tiny 3-block deterministic language model for integration tests.
+    #[cfg(feature = "test-hooks")]
+    Toy,
 }
 
 impl ModelId {
@@ -27,6 +46,8 @@ impl ModelId {
     pub(super) const fn default_model_dir(self) -> &'static str {
         match self {
             Self::Olmicro => "models/olmicro-275m-base",
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => "models/toy-lm",
         }
     }
 
@@ -34,6 +55,8 @@ impl ModelId {
     pub(super) const fn default_out_dir(self) -> &'static str {
         match self {
             Self::Olmicro => "runs/olmicro",
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => "runs/toy",
         }
     }
 
@@ -41,6 +64,11 @@ impl ModelId {
     pub(super) async fn fetch(self, dir: &Path) -> Result<()> {
         match self {
             Self::Olmicro => fetch::model(dir).await,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                agora_server::models::toy::ToyCausalLm::create_fixture(dir)?;
+                Ok(())
+            }
         }
     }
 
@@ -48,13 +76,167 @@ impl ModelId {
     pub(super) fn validate(self, cfg: &TrainingConfig) -> Result<()> {
         match self {
             Self::Olmicro => cfg.validate(&Olmicro),
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) = agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)
+                    .with_context(|| {
+                        format!("opening toy fixture at {}", cfg.model_dir.display())
+                    })?;
+                cfg.validate(&toy)
+            }
         }
     }
 
-    /// Runs a direct trainer for this model.
-    pub(super) async fn run(self, cfg: TrainingConfig, report: impl Fn(Progress)) -> Result<()> {
+    /// Validates an [`ObserverConfig`] against the chosen model specification.
+    pub(super) fn validate_observer(self, cfg: &ObserverConfig) -> Result<()> {
         match self {
-            Self::Olmicro => cfg.run(Olmicro, report).await,
+            Self::Olmicro => {
+                cfg.validate(&Olmicro)?;
+                Ok(())
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) = agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)
+                    .with_context(|| {
+                        format!("opening toy fixture at {}", cfg.model_dir.display())
+                    })?;
+                cfg.validate(&toy)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Independently computes expected `(run_id, pipeline_digest, layouts)` for the
+    /// `--local` supervisor so parent verification never trusts self-reported worker identity (P0.14).
+    pub(super) fn expected_identity(
+        self,
+        cfg: &TrainingConfig,
+    ) -> Result<(RunId, Digest, Vec<[u8; 32]>)> {
+        let index = CorpusIndex::inspect(&cfg.data)?;
+        let inputs = RunInputs::from_training(cfg)?;
+        let corpus_id = index.corpus_id();
+        let initial_sha = match &cfg.weights {
+            Some(path) => sha256_file(path)
+                .with_context(|| format!("hashing initial weights {}", path.display()))?,
+            None => match self {
+                Self::Olmicro => Olmicro.metadata()?.base_weights_sha256,
+                #[cfg(feature = "test-hooks")]
+                Self::Toy => {
+                    let (toy, _) =
+                        agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                    toy.metadata()?.base_weights_sha256
+                }
+            },
+        };
+        let identity = match self {
+            Self::Olmicro => build_run_identity(
+                &Olmicro,
+                &cfg.split,
+                inputs,
+                corpus_id,
+                initial_sha,
+                cfg.timeout,
+            )?,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                build_run_identity(
+                    &toy,
+                    &cfg.split,
+                    inputs,
+                    corpus_id,
+                    initial_sha,
+                    cfg.timeout,
+                )?
+            }
+        };
+        Ok((
+            identity.plan.run_id,
+            identity.plan.pipeline_digest,
+            identity.layouts,
+        ))
+    }
+
+    /// Computes and atomically writes a verified [`RunPlanV1`](agora_server::core::RunPlanV1)
+    /// after verifying model assets, corpus index, and full checkpoint loadability on CPU (P1.11).
+    pub(super) fn write_plan(self, cfg: &TrainingConfig, out: &Path) -> Result<()> {
+        self.validate(cfg)?;
+        let index = CorpusIndex::inspect(&cfg.data)?;
+        let inputs = RunInputs::from_training(cfg)?;
+        let corpus_id = index.corpus_id();
+        let source = match cfg.weights.as_deref() {
+            Some(p) => CheckpointSource::Full(p),
+            None => CheckpointSource::Base,
+        };
+        let identity = match self {
+            Self::Olmicro => {
+                let assets = Olmicro.verify_assets(&cfg.model_dir)?;
+                let pipeline = Olmicro.pipeline(&cfg.split)?;
+                let loaded =
+                    Olmicro.load(&assets, &pipeline, LoadScope::Full, source, Device::Cpu)?;
+                let initial_sha = loaded
+                    .source
+                    .full_source_sha256
+                    .context("verified checkpoint missing whole-file SHA-256")?;
+                drop(loaded);
+                build_run_identity(
+                    &Olmicro,
+                    &cfg.split,
+                    inputs,
+                    corpus_id,
+                    initial_sha,
+                    cfg.timeout,
+                )?
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, assets) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                let pipeline = toy.pipeline(&cfg.split)?;
+                let loaded = toy.load(&assets, &pipeline, LoadScope::Full, source, Device::Cpu)?;
+                let initial_sha = loaded
+                    .source
+                    .full_source_sha256
+                    .context("verified checkpoint missing whole-file SHA-256")?;
+                drop(loaded);
+                build_run_identity(
+                    &toy,
+                    &cfg.split,
+                    inputs,
+                    corpus_id,
+                    initial_sha,
+                    cfg.timeout,
+                )?
+            }
+        };
+        write_run_plan_atomic(&identity.plan, out)?;
+        println!(
+            "run_plan={} run={} pipeline={} stages={}",
+            out.display(),
+            blake3::Hash::from_bytes(identity.plan.run_id),
+            blake3::Hash::from_bytes(identity.plan.pipeline_digest),
+            identity.pipeline.stage_count()
+        );
+        Ok(())
+    }
+
+    /// Runs a direct trainer for this model honoring cooperative shutdown via `stop` (P0.13).
+    pub(super) async fn run_with_stop(
+        self,
+        cfg: TrainingConfig,
+        opts: TrainOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => cfg.run_with_stop(Olmicro, opts, stop, report).await,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                cfg.run_with_stop(toy, opts, stop, report).await
+            }
         }
     }
 
@@ -67,6 +249,45 @@ impl ModelId {
     ) -> Result<()> {
         match self {
             Self::Olmicro => cfg.run_local(Olmicro, worker, report).await,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                cfg.run_local(toy, worker, report).await
+            }
         }
     }
+
+    /// Runs a CPU-only Full Observer for this model until `stop` is cancelled.
+    pub(super) async fn observe(
+        self,
+        cfg: ObserverConfig,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => cfg.run(Olmicro, stop, report).await,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                cfg.run(toy, stop, report).await
+            }
+        }
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
 }

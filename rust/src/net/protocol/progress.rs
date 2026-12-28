@@ -251,6 +251,11 @@ impl<A> ProgressTable<A> {
             return false;
         }
         if record.stage_round > record.closed_round
+            || record
+                .looking_for_round
+                .is_some_and(|r| r <= record.closed_round)
+            || (record.mode == AveragingMode::Observer
+                && (record.ghost || record.since_sync_tokens != 0))
             || self
                 .retired
                 .get(&(record.author, record.incarnation))
@@ -371,6 +376,11 @@ impl<A> StageProgress<A> {
     pub fn eligible_normal(&self) -> bool {
         self.mode == AveragingMode::Normal && !self.ghost
     }
+
+    /// Live non-ghost read-only observer eligible to receive averaged means.
+    pub fn eligible_observer(&self) -> bool {
+        self.mode == AveragingMode::Observer && !self.ghost && self.since_sync_tokens == 0
+    }
 }
 impl LocalProgress {
     /// Initial progress of an ordinary trainer.
@@ -384,5 +394,41 @@ impl LocalProgress {
             looking_for_round: None,
             ghost: false,
         }
+    }
+
+    /// Initial progress of a CPU-only Full Observer.
+    pub fn observer(bandwidth_mbps: f32) -> Self {
+        Self {
+            mode: AveragingMode::Observer,
+            ..Self::trainer(bandwidth_mbps)
+        }
+    }
+
+    /// Validates invariants on initial or updated local progress before registration.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.bandwidth_mbps.is_finite() && self.bandwidth_mbps >= 0.0,
+            "invalid bandwidth_mbps"
+        );
+        anyhow::ensure!(
+            self.stage_round <= self.closed_round,
+            "stage_round {} exceeds closed_round {}",
+            self.stage_round,
+            self.closed_round
+        );
+        if let Some(r) = self.looking_for_round {
+            anyhow::ensure!(
+                r > self.closed_round,
+                "looking_for_round {r} must exceed closed_round {}",
+                self.closed_round
+            );
+        }
+        if self.mode == AveragingMode::Observer {
+            anyhow::ensure!(
+                !self.ghost && self.since_sync_tokens == 0,
+                "observer cannot be ghost or hold token credit"
+            );
+        }
+        Ok(())
     }
 }

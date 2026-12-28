@@ -1409,3 +1409,1306 @@ async fn dst_post_sentinel_work_ledger_converges_and_excludes_byzantine() -> Res
     drop(stores);
     Ok(())
 }
+
+// ============================================================================
+// Slice 2C Multi-Stage, CPU Full Observer, Boundary & Per-Stage Expiry DST
+// ============================================================================
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_two_stages_one_dispatcher_contend() -> Result<()> {
+    use agora_server::net::sim::Lane;
+
+    const CHUNK: usize = 524_288;
+    const PART_ELEMS: usize = CHUNK + 64;
+    // Sparta picks 5% (1/20) per round, so 20 * PART_ELEMS total elements yields PART_ELEMS selected.
+    let raw_fp32 = WireCodec::Raw(WirePrecision::Fp32);
+    let limits = RoundLimits {
+        chunk_elems: CHUNK as u32,
+        max_members: 2,
+        sender_ms: 4_000,
+        round_ms: 20_000,
+    };
+
+    for share_budget in [true, false] {
+        let net = SimNetwork::new(
+            0x2C01_0001 ^ u64::from(share_budget),
+            RUN_ID,
+            0,
+            FaultConfig {
+                min_delay: Duration::from_millis(2),
+                max_delay: Duration::from_millis(8),
+                gossip_drop_rate: 0.0,
+                stream_window: 256 * 1024,
+            },
+        );
+        let shared = SharedBudget::default();
+        let b0 = if share_budget {
+            shared.clone()
+        } else {
+            SharedBudget::default()
+        };
+        let b1 = if share_budget {
+            shared.clone()
+        } else {
+            SharedBudget::default()
+        };
+
+        let mut init0 = LocalProgress::trainer(100.0);
+        init0.since_sync_tokens = 2;
+        let mut init1 = LocalProgress::trainer(0.0);
+        init1.since_sync_tokens = 2;
+
+        let n0 =
+            net.add_node_with_budget(peer_id(1), init0.clone(), SentinelConfig::default(), &b0)?;
+        let n1 =
+            net.add_node_with_budget(peer_id(2), init1.clone(), SentinelConfig::default(), &b1)?;
+        let n0_s0 = n0.stage(0).unwrap();
+        let n1_s0 = n1.stage(0).unwrap();
+        let n0_s1 = n0.add_stage(1, init0)?;
+        let n1_s1 = n1.add_stage(1, init1)?;
+        net.tick_gossip();
+
+        let (_st00, mut sp00) = make_sparta(1.0, PART_ELEMS as i64)?;
+        let (_st10, mut sp10) = make_sparta(3.0, PART_ELEMS as i64)?;
+        let (_st01, mut sp01) = make_sparta(10.0, PART_ELEMS as i64)?;
+        let (_st11, mut sp11) = make_sparta(14.0, PART_ELEMS as i64)?;
+
+        let (r00, r10, r01, r11) = timeout(Duration::from_secs(30), async {
+            tokio::try_join!(
+                n0_s0.run_round(1, &mut sp00, raw_fp32, limits),
+                n1_s0.run_round(1, &mut sp10, raw_fp32, limits),
+                n0_s1.run_round(1, &mut sp01, raw_fp32, limits),
+                n1_s1.run_round(1, &mut sp11, raw_fp32, limits),
+            )
+        })
+        .await??;
+
+        let r00 = r00.expect("n0 stage 0 formed");
+        let r10 = r10.expect("n1 stage 0 formed");
+        let r01 = r01.expect("n0 stage 1 formed");
+        let r11 = r11.expect("n1 stage 1 formed");
+
+        for (r, expected) in [
+            (&r00, 2.0f32),
+            (&r10, 2.0f32),
+            (&r01, 12.0f32),
+            (&r11, 12.0f32),
+        ] {
+            assert_eq!(r.updated_elems, PART_ELEMS);
+            assert_eq!(r.stats.missing_chunks, 0);
+            assert_eq!(r.stats.retired_senders, 0);
+            assert_eq!(r.stats.retired_reducers, 0);
+            for slot in &r.means {
+                let vals = slot.as_ref().expect("full chunk mean");
+                assert!(vals.iter().all(|&x| (x - expected).abs() < 1e-6));
+            }
+        }
+        // Peer 0 reduced BOTH stages on its single dispatcher: accumulator cap <= 4 MiB, aggregate <= 32 MiB.
+        assert!(
+            b0.accumulator_waits() > 0,
+            "expected accumulator contention across 2 stages"
+        );
+        assert!(
+            n0.lane_peak(Lane::Accumulator) <= 4 * 1024 * 1024,
+            "accumulator lane exceeded 4 MiB: {}",
+            n0.lane_peak(Lane::Accumulator)
+        );
+        for n in [&n0, &n1] {
+            n.shutdown().await;
+            n.assert_invariants()?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_stage_cancel_during_admission() -> Result<()> {
+    let net = SimNetwork::new(
+        0x2C02_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+            gossip_drop_rate: 0.0,
+            stream_window: 4096,
+        },
+    );
+    let mut init0 = LocalProgress::trainer(100.0);
+    init0.since_sync_tokens = 5;
+    let mut init1 = LocalProgress::trainer(0.0);
+    init1.since_sync_tokens = 7;
+
+    let n0 = net.add_node(peer_id(1), init0.clone(), SentinelConfig::default())?;
+    let n1 = net.add_node(peer_id(2), init1.clone(), SentinelConfig::default())?;
+    let n0_s0 = n0.stage(0).unwrap();
+    let n1_s0 = n1.stage(0).unwrap();
+    let n0_s1 = n0.add_stage(1, init0)?;
+    let n1_s1 = n1.add_stage(1, init1)?;
+    net.tick_gossip();
+
+    let (_st00, mut sp00) = make_sparta(1.0, 4)?;
+    let (_st10, mut sp10) = make_sparta(3.0, 4)?;
+    let (_st01, mut sp01) = make_sparta(10.0, 4)?;
+    let (_st11, mut sp11) = make_sparta(20.0, 4)?;
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 2,
+        sender_ms: 800,
+        round_ms: 4_000,
+    };
+
+    // Cancel n0's stage-0 attempt mid-flight while stage-1 completes unaffected.
+    let cancel_s0 = async {
+        let fut = n0_s0.run_round(1, &mut sp00, CODEC, limits);
+        let _ = timeout(Duration::from_millis(15), fut).await;
+    };
+    let (_, r10_res, r01_res, r11_res) = tokio::join!(
+        cancel_s0,
+        n1_s0.run_round(1, &mut sp10, CODEC, limits),
+        n0_s1.run_round(1, &mut sp01, CODEC, limits),
+        n1_s1.run_round(1, &mut sp11, CODEC, limits),
+    );
+    let _ = r10_res;
+    let r01 = r01_res?.expect("stage 1 n0 succeeded");
+    let r11 = r11_res?.expect("stage 1 n1 succeeded");
+    assert_eq!(r01.updated_elems, 4);
+    assert_eq!(r11.updated_elems, 4);
+
+    // Stage 0 rolled back cleanly (tokens preserved) and successor round 2 succeeds!
+    assert_eq!(n0_s0.control().progress().since_sync_tokens, 5);
+    n0_s0.control().assert_clean()?;
+    n1_s0.control().assert_clean()?;
+    net.tick_gossip();
+    let (r00_next, r10_next) = tokio::try_join!(
+        n0_s0.run_round(2, &mut sp00, CODEC, limits),
+        n1_s0.run_round(2, &mut sp10, CODEC, limits),
+    )?;
+    assert_eq!(r00_next.expect("stage 0 round 2 n0").updated_elems, 4);
+    assert_eq!(r10_next.expect("stage 0 round 2 n1").updated_elems, 4);
+
+    for n in [&n0, &n1] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_observer_follows_trainers_two_stages() -> Result<()> {
+    let raw_fp32 = WireCodec::Raw(WirePrecision::Fp32);
+    let net = SimNetwork::new(
+        0x2C03_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(6),
+            gossip_drop_rate: 0.0,
+            stream_window: 64 * 1024,
+        },
+    );
+    let trainer_specs = [
+        (1u8, 100.0, 1u64, 1.0f64),
+        (2, 100.0, 1, 1.25),
+        (3, 0.0, 2, 1.5),
+    ];
+    let mut trainers = Vec::new();
+    let mut t_s0 = Vec::new();
+    let mut t_s1 = Vec::new();
+    let mut stores = Vec::new();
+    let mut sp_s0 = Vec::new();
+    let mut sp_s1 = Vec::new();
+
+    for (id, bw, tok, val) in trainer_specs {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = tok;
+        let node = net.add_node(peer_id(id), init.clone(), SentinelConfig::default())?;
+        t_s0.push(node.stage(0).unwrap());
+        t_s1.push(node.add_stage(1, init)?);
+        trainers.push(node);
+        let (st0, sp0) = make_sparta(val, 2)?;
+        let (st1, sp1) = make_sparta(val * 2.0, 2)?;
+        stores.push(st0);
+        stores.push(st1);
+        sp_s0.push(sp0);
+        sp_s1.push(sp1);
+    }
+
+    // Lowest-ID Observer [0; 32] with huge bandwidth 1000.0 and stale baseline -1000.0.
+    let obs_init = LocalProgress::observer(1000.0);
+    let obs = net.add_node(peer_id(0), obs_init.clone(), SentinelConfig::default())?;
+    let obs_s0 = obs.stage(0).unwrap();
+    let obs_s1 = obs.add_stage(1, obs_init)?;
+    let (obs_st0, mut obs_sp0) = make_sparta(-1000.0, 2)?;
+    let (obs_st1, mut obs_sp1) = make_sparta(-1000.0, 2)?;
+    stores.push(obs_st0);
+    stores.push(obs_st1);
+    net.tick_gossip();
+
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 8,
+        sender_ms: 1000,
+        round_ms: 5000,
+    };
+
+    // Trainers are due at threshold 4 (sum 1+1+2=4); Observer waits until trainers seek.
+    assert_eq!(obs_s0.due(0, Duration::from_secs(10), false)?, None);
+    for st in &t_s0 {
+        assert_eq!(st.due(4, Duration::from_secs(10), false)?, Some(1));
+    }
+
+    // Run 20 rounds with no intervening training updates (renewing credits) so Observer covers all 40 elems!
+    for round in 1..=20u64 {
+        if round > 1 {
+            for (i, (_, _, tok, _)) in trainer_specs.iter().enumerate() {
+                t_s0[i].record_step(*tok)?;
+                t_s1[i].record_step(*tok)?;
+            }
+            net.tick_gossip();
+        }
+        let obs_f0 = async {
+            let mut w = obs_s0.net().membership_watch();
+            loop {
+                if let Some(r) = obs_s0.due(0, Duration::from_secs(10), false)? {
+                    return obs_s0.run_round(r, &mut obs_sp0, raw_fp32, limits).await;
+                }
+                assert!(MembershipWatch::changed(&mut w).await);
+            }
+        };
+        let obs_f1 = async {
+            let mut w = obs_s1.net().membership_watch();
+            loop {
+                if let Some(r) = obs_s1.due(0, Duration::from_secs(10), false)? {
+                    return obs_s1.run_round(r, &mut obs_sp1, raw_fp32, limits).await;
+                }
+                assert!(MembershipWatch::changed(&mut w).await);
+            }
+        };
+        let (r0_t, r1_t, o0, o1) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(
+                try_join_all(
+                    t_s0.iter()
+                        .zip(sp_s0.iter_mut())
+                        .map(|(st, sp)| st.run_round(round, sp, raw_fp32, limits))
+                ),
+                try_join_all(
+                    t_s1.iter()
+                        .zip(sp_s1.iter_mut())
+                        .map(|(st, sp)| st.run_round(round, sp, raw_fp32, limits))
+                ),
+                obs_f0,
+                obs_f1,
+            )
+        })
+        .await??;
+
+        let o0 = o0.expect("observer followed stage 0");
+        let o1 = o1.expect("observer followed stage 1");
+        assert_eq!(o0.weight, 0);
+        assert_eq!(o1.weight, 0);
+        assert_eq!(o0.updated_elems, 2);
+        assert_eq!(o1.updated_elems, 2);
+        // Observer is never assigned reducer chunks and never sets a positive bit.
+        assert!(o0.group.chunks_for_reducer(&obs.peer_id()).is_none());
+        assert!(o1.group.chunks_for_reducer(&obs.peer_id()).is_none());
+        let obs_idx = o0
+            .group
+            .ordered_peers
+            .iter()
+            .position(|(p, _)| *p == obs.peer_id())
+            .unwrap();
+        for ev in o0.evidence.iter().flatten() {
+            assert_eq!(ev.weight_sum, 4);
+            let contributors: u32 = ev.positive.iter().map(|b| b.count_ones()).sum();
+            assert_eq!(contributors, 3);
+            assert!(!ev.contains(obs_idx));
+        }
+        if round == 1 {
+            for r in r0_t.iter().flatten() {
+                let m = r.means[0].as_ref().unwrap();
+                assert!(m.iter().all(|&x| (x - 1.3125).abs() < 1e-6));
+            }
+            for r in r1_t.iter().flatten() {
+                let m = r.means[0].as_ref().unwrap();
+                assert!(m.iter().all(|&x| (x - 2.625).abs() < 1e-6));
+            }
+        }
+        let m0 = o0.means[0].as_ref().unwrap();
+        let m1 = o1.means[0].as_ref().unwrap();
+        assert!(m0.iter().all(|&x| (x - 1.3125).abs() < 1e-6));
+        assert!(m1.iter().all(|&x| (x - 2.625).abs() < 1e-6));
+    }
+
+    // After 20 distinct selectors over 40 elements, Observer matches exact FP32 target on all 40 elements!
+    let mut full0 = vec![0.0f32; 40];
+    let mut full1 = vec![0.0f32; 40];
+    obs_sp0.read_canonical_slice(0, &mut full0)?;
+    obs_sp1.read_canonical_slice(0, &mut full1)?;
+    assert!(
+        full0.iter().all(|&x| (x - 1.3125).abs() < 1e-6),
+        "stage 0: {full0:?}"
+    );
+    assert!(
+        full1.iter().all(|&x| (x - 2.625).abs() < 1e-6),
+        "stage 1: {full1:?}"
+    );
+
+    net.sync_org_topic();
+    // Observer produced zero ledger credits, zero accusations authored, and zero ban votes (P1.16).
+    for t in &trainers {
+        assert_eq!(t.peer_credits(&obs.peer_id()).attested_tokens, 0);
+        assert_eq!(t.peer_credits(&obs.peer_id()).reduced_chunks, 0);
+        assert_eq!(t.ban_votes(&obs.peer_id()), 0);
+        assert_eq!(t.accusations_authored_by(&obs.peer_id()), 0);
+        assert!(!t.is_banned(&obs.peer_id()));
+    }
+    assert_eq!(obs.accusations_authored_by(&obs.peer_id()), 0);
+
+    // Let follow grace settle and shut down cleanly.
+    sleep(Duration::from_secs(2)).await;
+    obs.shutdown().await;
+    obs.assert_invariants()?;
+    for t in &trainers {
+        t.shutdown().await;
+        t.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_receiver_liveness_and_faults() -> Result<()> {
+    use agora_server::net::sim::{Direction, SimProtocol, StreamFault};
+
+    let net = SimNetwork::new(
+        0x2C04_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(5),
+            gossip_drop_rate: 0.0,
+            stream_window: 8192,
+        },
+    );
+
+    // 1. Observer alone stays idle across multiple intervals.
+    let obs = net.add_node(
+        peer_id(10),
+        LocalProgress::observer(100.0),
+        SentinelConfig::default(),
+    )?;
+    for _ in 0..3 {
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(obs.due(0, Duration::from_secs(1), false)?, None);
+    }
+
+    // 2. Add 1 trainer: positive-only trigger forms 1-Normal + 1-Observer round!
+    let mut t1_init = LocalProgress::trainer(100.0);
+    t1_init.since_sync_tokens = 10;
+    let t1 = net.add_node(peer_id(1), t1_init, SentinelConfig::default())?;
+    net.tick_gossip();
+    assert_eq!(t1.due(10, Duration::from_secs(10), false)?, Some(1));
+
+    let (_st1, mut sp1) = make_sparta(2.5, 4)?;
+    let (_sto, mut spo) = make_sparta(-99.0, 4)?;
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 4,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+    let obs_r1 = async {
+        let mut w = obs.net().membership_watch();
+        loop {
+            if let Some(r) = obs.due(0, Duration::from_secs(10), false)? {
+                return obs.run_round(r, &mut spo, CODEC, limits).await;
+            }
+            assert!(MembershipWatch::changed(&mut w).await);
+        }
+    };
+    let (r_t1, r_obs) = tokio::try_join!(t1.run_round(1, &mut sp1, CODEC, limits), obs_r1)?;
+    assert_eq!(r_t1.expect("1-Normal+Obs trainer").updated_elems, 4);
+    assert_eq!(r_obs.expect("1-Normal+Obs observer").updated_elems, 4);
+
+    // 3. Add a 2nd trainer and stall the Observer's response stream: trainers finish without waiting!
+    let mut t2_init = LocalProgress::trainer(50.0);
+    t2_init.since_sync_tokens = 10;
+    let t2 = net.add_node(peer_id(2), t2_init, SentinelConfig::default())?;
+    let (_st2, mut sp2) = make_sparta(3.5, 4)?;
+    t1.record_step(10)?;
+    net.tick_gossip();
+
+    // Stall follow responses to the Observer.
+    net.set_stream_fault(
+        SimProtocol::Sparta,
+        t1.peer_id(),
+        obs.peer_id(),
+        Direction::Response,
+        Some(StreamFault::StallAt(0)),
+    );
+    net.set_stream_fault(
+        SimProtocol::Sparta,
+        t2.peer_id(),
+        obs.peer_id(),
+        Direction::Response,
+        Some(StreamFault::StallAt(0)),
+    );
+    let obs_r2 = async {
+        let mut w = obs.net().membership_watch();
+        loop {
+            if let Some(r) = obs.due(0, Duration::from_secs(10), false)? {
+                return obs.run_round(r, &mut spo, CODEC, limits).await;
+            }
+            assert!(MembershipWatch::changed(&mut w).await);
+        }
+    };
+    let (r1, r2, r_obs2) = tokio::try_join!(
+        t1.run_round(2, &mut sp1, CODEC, limits),
+        t2.run_round(2, &mut sp2, CODEC, limits),
+        obs_r2,
+    )?;
+    assert_eq!(r1.expect("t1 r2").updated_elems, 4);
+    assert_eq!(r2.expect("t2 r2").updated_elems, 4);
+    let _ = r_obs2;
+    // Healthy trainers never ban or retire because of a stalled Observer!
+    assert!(!t1.is_banned(&obs.peer_id()));
+    assert!(!t2.is_banned(&obs.peer_id()));
+
+    // Clear fault and verify Observer recovers on round 3!
+    net.clear_stream_faults();
+    t1.record_step(10)?;
+    t2.record_step(10)?;
+    net.tick_gossip();
+    let obs_r3 = async {
+        let mut w = obs.net().membership_watch();
+        loop {
+            if let Some(r) = obs.due(0, Duration::from_secs(10), false)? {
+                return obs.run_round(r, &mut spo, CODEC, limits).await;
+            }
+            assert!(MembershipWatch::changed(&mut w).await);
+        }
+    };
+    let (r1, r2, r_obs3) = tokio::try_join!(
+        t1.run_round(3, &mut sp1, CODEC, limits),
+        t2.run_round(3, &mut sp2, CODEC, limits),
+        obs_r3,
+    )?;
+    assert_eq!(r1.expect("t1 r3").updated_elems, 4);
+    assert_eq!(r2.expect("t2 r3").updated_elems, 4);
+    assert_eq!(r_obs3.expect("obs recovered r3").updated_elems, 4);
+
+    sleep(Duration::from_secs(2)).await;
+    for n in [t1, t2, obs] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+/// Minimal 2-block `ModelSpec` for deterministic `agora/boundary/2` DST tests
+/// (compiles with default features, zero external files required).
+struct MiniBoundaryModel;
+
+struct MiniStage {
+    ctx: std::sync::Arc<agora_server::models::stage::StageContext>,
+    _w: tch::Tensor,
+}
+
+impl agora_server::models::pipeline::PipelineSpec for MiniBoundaryModel {
+    fn block_schema(&self) -> Result<Vec<agora_server::models::pipeline::BlockSchema>> {
+        use agora_server::models::pipeline::{BlockSchema, ParamSpec};
+        Ok(vec![
+            BlockSchema {
+                parameters: vec![ParamSpec::new("mini.b0.weight", [32, 32])],
+                output_width: 32,
+            },
+            BlockSchema {
+                parameters: vec![ParamSpec::new("mini.b1.weight", [32, 32])],
+                output_width: 32,
+            },
+        ])
+    }
+}
+
+impl agora_server::models::spec::ModelSpec for MiniBoundaryModel {
+    type Stage = MiniStage;
+
+    fn metadata(&self) -> Result<agora_server::models::spec::ModelMetadata> {
+        Ok(agora_server::models::spec::ModelMetadata {
+            family: "mini-dst",
+            revision: "v1",
+            math_abi: 1,
+            tokens: agora_server::models::spec::TokenSpec {
+                eos_id: 1,
+                eos_token: "<eos>",
+                vocab_size: 16,
+                max_context: 16,
+            },
+            config_sha256: [1; 32],
+            tokenizer_sha256: [2; 32],
+            base_weights_sha256: [3; 32],
+        })
+    }
+
+    fn verify_assets(
+        &self,
+        _dir: &std::path::Path,
+    ) -> Result<agora_server::models::spec::VerifiedAssets> {
+        anyhow::bail!("MiniBoundaryModel does not load disk assets")
+    }
+
+    fn probe_device(&self, _device: Device) -> Result<()> {
+        Ok(())
+    }
+
+    fn build_stage(
+        &self,
+        root: &nn::Path<'_>,
+        context: std::sync::Arc<agora_server::models::stage::StageContext>,
+    ) -> Result<Self::Stage> {
+        let p = root / "mini";
+        let blk = context.descriptor.blocks.start;
+        let w = (&p / format!("b{blk}")).zeros("weight", &[32, 32]);
+        Ok(MiniStage {
+            ctx: context,
+            _w: w,
+        })
+    }
+}
+
+impl agora_server::models::stage::StageModule for MiniStage {
+    fn context(&self) -> &std::sync::Arc<agora_server::models::stage::StageContext> {
+        &self.ctx
+    }
+
+    fn forward_hidden(
+        &self,
+        _input: agora_server::models::stage::StageInput,
+        _mode: agora_server::models::stage::ForwardMode,
+    ) -> Result<tch::Tensor> {
+        anyhow::bail!("unused in boundary DST")
+    }
+
+    fn project_logits(&self, _hidden: &tch::Tensor) -> Result<tch::Tensor> {
+        anyhow::bail!("unused in boundary DST")
+    }
+}
+
+fn build_mini_boundary_fixture(
+    obs: &agora_server::net::sim::SimNode,
+    s0_val: f32,
+    s1_val: f32,
+) -> Result<(
+    std::sync::Arc<agora_server::net::ExpectedBoundary>,
+    agora_server::net::SharedCatalog,
+    std::sync::Arc<agora_server::net::FrozenArtifact>,
+    agora_server::net::protocol::observer::ObserverRecordV1,
+)> {
+    use agora_server::{
+        models::{
+            pipeline::PipelineSpec,
+            spec::{ImageStamp, ModelSpec, Split, StageStamp},
+        },
+        net::{
+            ExpectedBoundary,
+            protocol::observer::{ObserverRecordV1, SnapshotSummary},
+            shared_catalog,
+        },
+    };
+    let meta = MiniBoundaryModel.metadata()?;
+    let pipeline = MiniBoundaryModel.pipeline(&Split::Balanced { stages: 2 })?;
+    let expected = std::sync::Arc::new(ExpectedBoundary {
+        run_id: RUN_ID,
+        pipeline: pipeline.clone(),
+        metadata_digest: meta.digest(),
+        initial_weights_sha256: meta.base_weights_sha256,
+        partition_seed: 1337,
+    });
+    let stamp = ImageStamp {
+        owner_version: 14,
+        stages: vec![
+            StageStamp {
+                stage_id: 0,
+                stage_round: 7,
+                param_version: 9,
+            },
+            StageStamp {
+                stage_id: 1,
+                stage_round: 4,
+                param_version: 6,
+            },
+        ],
+    };
+    let s0 = vec![s0_val; 1024];
+    let s1 = vec![s1_val; 1024];
+    let catalog = shared_catalog();
+    let permit = catalog.lock().unwrap().try_reserve_generation().unwrap();
+    let art = obs.build_artifact(&expected, stamp.clone(), &[(0, &s0), (1, &s1)], permit)?;
+    catalog.lock().unwrap().promote(art.clone());
+    obs.serve_boundaries(catalog.clone());
+
+    let rec = ObserverRecordV1 {
+        version: 1,
+        peer: obs.peer_id(),
+        incarnation: obs.incarnation(),
+        sequence: 1,
+        run_id: RUN_ID,
+        metadata_digest: meta.digest(),
+        initial_weights_sha256: meta.base_weights_sha256,
+        pipeline_digest: pipeline.digest(),
+        stage_count: 2,
+        serving: true,
+        address: vec![1, 2, 3, 4],
+        snapshot: Some(SnapshotSummary {
+            snapshot_id: art.snapshot_id,
+            owner_version: stamp.owner_version,
+            min_round: stamp.min_round(),
+            max_round: stamp.max_round(),
+            stamp_digest: stamp.digest()?,
+            inline: stamp.stages.clone(),
+        }),
+    };
+    Ok((expected, catalog, art, rec))
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_boundary_full_and_stage() -> Result<()> {
+    use agora_server::{
+        models::spec::{LoadScope, ModelSpec},
+        net::{VerifiedDownload, sim::Lane},
+    };
+
+    let net = SimNetwork::new(
+        0x2C05_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(5),
+            gossip_drop_rate: 0.0,
+            stream_window: 4096,
+        },
+    );
+    let obs = net.add_node(
+        peer_id(1),
+        LocalProgress::observer(100.0),
+        SentinelConfig::default(),
+    )?;
+    let joiner = net.add_node(
+        peer_id(2),
+        LocalProgress::trainer(50.0),
+        SentinelConfig::default(),
+    )?;
+
+    // Partition before Observer publishes; joiner cannot see record until heal!
+    net.partition(obs.peer_id(), joiner.peer_id());
+    let (expected, _catalog, art, rec) = build_mini_boundary_fixture(&obs, 1.75, -2.25)?;
+    obs.publish_observer(rec)?;
+    assert!(joiner.directory_observer(obs.peer_id()).is_none());
+
+    net.heal(obs.peer_id(), joiner.peer_id());
+    let pin = joiner.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+
+    // 1. Fetch Full (stages 0 and 1) and install transactionally.
+    let dl = joiner
+        .fetch_boundary(
+            expected.clone(),
+            &pin,
+            LoadScope::Full,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await?;
+    let VerifiedDownload::Full(verified) = dl else {
+        anyhow::bail!("expected Full download")
+    };
+    assert_eq!(verified.snapshot_id, art.snapshot_id);
+    assert_eq!(verified.stamp.owner_version, 14);
+    assert_eq!(verified.stamp.stages[0].stage_round, 7);
+    assert_eq!(verified.stamp.stages[1].stage_round, 4);
+    let installed = verified.set.try_install_all(
+        &MiniBoundaryModel,
+        &expected.pipeline,
+        Device::Cpu,
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(installed.len(), 2);
+    let mut vals0 = vec![0.0f32; 1024];
+    let mut vals1 = vec![0.0f32; 1024];
+    installed[0].sparta.read_canonical_slice(0, &mut vals0)?;
+    installed[1].sparta.read_canonical_slice(0, &mut vals1)?;
+    assert!(vals0.iter().all(|&v| v == 1.75));
+    assert!(vals1.iter().all(|&v| v == -2.25));
+
+    // 2. Fetch Stage(1) only and install ONLY stage 1!
+    let dl_s1 = joiner
+        .fetch_boundary(
+            expected.clone(),
+            &pin,
+            LoadScope::Stage(1),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await?;
+    let VerifiedDownload::Stage { stamp, stage, .. } = dl_s1 else {
+        anyhow::bail!("expected Stage(1) download")
+    };
+    assert_eq!(stamp.stage_id, 1);
+    assert_eq!(stamp.stage_round, 4);
+    let ctx1 = std::sync::Arc::new(agora_server::models::stage::StageContext {
+        descriptor: expected.pipeline.stage(1)?.clone(),
+        stage_count: 2,
+        device: Device::Cpu,
+        tokens: MiniBoundaryModel.metadata()?.tokens,
+        pipeline_digest: expected.pipeline.digest(),
+    });
+    let (_store1, _mod1, sparta1) = stage.try_install(Device::Cpu, |root| {
+        MiniBoundaryModel.build_stage(root, ctx1)
+    })?;
+    let mut only1 = vec![0.0f32; 1024];
+    sparta1.read_canonical_slice(0, &mut only1)?;
+    assert!(only1.iter().all(|&v| v == -2.25));
+
+    assert!(obs.lane_peak(Lane::BoundaryTx) <= 128 * 1024);
+    assert!(joiner.lane_peak(Lane::BoundaryRx) <= 64 * 1024);
+    for n in [obs, joiner] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_boundary_aborts_atomically() -> Result<()> {
+    use agora_server::{
+        models::spec::LoadScope,
+        net::{
+            BoundaryLimits,
+            sim::{Direction, SimProtocol, StreamFault},
+        },
+    };
+
+    let net = SimNetwork::new(
+        0x2C06_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(4),
+            gossip_drop_rate: 0.0,
+            stream_window: 2048,
+        },
+    );
+    let obs = net.add_node(
+        peer_id(1),
+        LocalProgress::observer(100.0),
+        SentinelConfig::default(),
+    )?;
+    let joiner = net.add_node(
+        peer_id(2),
+        LocalProgress::trainer(50.0),
+        SentinelConfig::default(),
+    )?;
+    joiner.set_boundary_limits(BoundaryLimits {
+        opening: Duration::from_secs(1),
+        idle: Duration::from_millis(400),
+        total: Duration::from_secs(10),
+        bytes_per_sec: 8 * 1024 * 1024,
+    });
+    let (expected, _catalog, art, rec) = build_mini_boundary_fixture(&obs, 3.0, 4.0)?;
+    obs.publish_observer(rec)?;
+    let pin = joiner.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+
+    for fault in [
+        StreamFault::CutAt(4500),
+        StreamFault::FlipAt {
+            offset: 300,
+            mask: 0x80,
+        },
+        StreamFault::FlipAt {
+            offset: 5000,
+            mask: 0x01,
+        },
+        StreamFault::StallAt(2000),
+    ] {
+        net.set_stream_fault(
+            SimProtocol::Boundary,
+            obs.peer_id(),
+            joiner.peer_id(),
+            Direction::Response,
+            Some(fault),
+        );
+        let res = joiner
+            .fetch_boundary(
+                expected.clone(),
+                &pin,
+                LoadScope::Full,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "expected failure for boundary fault {fault:?}"
+        );
+        assert_eq!(
+            joiner.budget_metrics().0,
+            0,
+            "leaked rx budget on {fault:?}"
+        );
+    }
+
+    net.clear_stream_faults();
+    // Clean retry succeeds immediately after faults clear.
+    let ok = joiner
+        .fetch_boundary(
+            expected.clone(),
+            &pin,
+            LoadScope::Full,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await?;
+    assert!(matches!(ok, agora_server::net::VerifiedDownload::Full(_)));
+
+    for n in [obs, joiner] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_boundary_bans_and_pressure() -> Result<()> {
+    use agora_server::{
+        models::spec::LoadScope,
+        net::{
+            BoundaryLimits,
+            protocol::sentinel::{Accusation, FaultKind},
+            sim::{Direction, SimProtocol, StreamFault},
+        },
+    };
+
+    let net = SimNetwork::new(
+        0x2C07_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(5),
+            gossip_drop_rate: 0.0,
+            stream_window: 2048,
+        },
+    );
+    let sentinel = SentinelConfig {
+        ban_quorum: 1,
+        ..SentinelConfig::default()
+    };
+    let obs = net.add_node(peer_id(1), LocalProgress::observer(100.0), sentinel)?;
+    obs.set_boundary_limits(BoundaryLimits {
+        opening: Duration::from_secs(2),
+        idle: Duration::from_secs(5),
+        total: Duration::from_secs(30),
+        bytes_per_sec: 16 * 1024, // Slow egress to exercise concurrent reader cap
+    });
+    let (expected, _catalog, art, rec) = build_mini_boundary_fixture(&obs, 5.0, 6.0)?;
+    obs.publish_observer(rec)?;
+
+    // 1. Concurrent reader cap (MAX_BOUNDARY_SERVERS = 2): 3 concurrent clients -> at most 2 succeed
+    //    simultaneously and 3rd is rejected promptly with Busy rather than hanging!
+    let c1 = net.add_node(peer_id(2), LocalProgress::trainer(50.0), sentinel)?;
+    let c2 = net.add_node(peer_id(3), LocalProgress::trainer(50.0), sentinel)?;
+    let c3 = net.add_node(peer_id(4), LocalProgress::trainer(50.0), sentinel)?;
+    net.sync_org_topic();
+    let p1 = c1.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+    let p2 = c2.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+    let p3 = c3.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+    let dl = Instant::now() + Duration::from_secs(15);
+
+    // Stall c1 and c2 mid-response so both server slots stay occupied while c3 arrives!
+    net.set_stream_fault(
+        SimProtocol::Boundary,
+        obs.peer_id(),
+        c1.peer_id(),
+        Direction::Response,
+        Some(StreamFault::StallAt(512)),
+    );
+    net.set_stream_fault(
+        SimProtocol::Boundary,
+        obs.peer_id(),
+        c2.peer_id(),
+        Direction::Response,
+        Some(StreamFault::StallAt(512)),
+    );
+    let f1 = c1.fetch_boundary(expected.clone(), &p1, LoadScope::Full, dl);
+    let f2 = c2.fetch_boundary(expected.clone(), &p2, LoadScope::Full, dl);
+    let f3_and_unblock = async {
+        sleep(Duration::from_millis(100)).await;
+        let t0 = Instant::now();
+        let r3 = c3
+            .fetch_boundary(expected.clone(), &p3, LoadScope::Full, dl)
+            .await;
+        assert!(r3.is_err(), "3rd concurrent reader must be rejected Busy");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "Busy reject must be prompt"
+        );
+        net.clear_stream_faults();
+    };
+    let (r1, r2, ()) = tokio::join!(f1, f2, f3_and_unblock);
+    assert!(r1.is_ok(), "admitted reader 1 failed: {:?}", r1.err());
+    assert!(r2.is_ok(), "admitted reader 2 failed: {:?}", r2.err());
+
+    // 2. Ban mid-download aborts immediately even while stalled!
+    net.set_stream_fault(
+        SimProtocol::Boundary,
+        obs.peer_id(),
+        c3.peer_id(),
+        Direction::Response,
+        Some(StreamFault::StallAt(512)),
+    );
+    let ban_start = Instant::now();
+    let (fetch_res, ()) = tokio::join!(
+        c3.fetch_boundary(
+            expected.clone(),
+            &p3,
+            LoadScope::Full,
+            Instant::now() + Duration::from_secs(30)
+        ),
+        async {
+            sleep(Duration::from_millis(80)).await;
+            c3.submit_accusation(Accusation {
+                accuser: c3.peer_id(),
+                target: obs.peer_id(),
+                run_id: RUN_ID,
+                stage_id: 0,
+                round: 1,
+                group_id: [1; 16],
+                chunk: 0,
+                kind: FaultKind::MalformedPayload,
+                score: 0.0,
+                threshold: 0.0,
+            });
+        }
+    );
+    assert!(fetch_res.is_err(), "mid-download ban must abort fetch");
+    assert!(
+        ban_start.elapsed() < Duration::from_secs(1),
+        "mid-download ban waited too long: {:?}",
+        ban_start.elapsed()
+    );
+    // Pre-banned peer is rejected immediately on select_snapshot too.
+    assert!(c3.select_snapshot(obs.peer_id(), RUN_ID, None).is_err());
+
+    for n in [obs, c1, c2, c3] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_expiry_changes_due_and_leader_by_stage() -> Result<()> {
+    let net = SimNetwork::new(0x2C08_0001, RUN_ID, 0, FaultConfig::default());
+    let mut init0 = LocalProgress::trainer(10.0);
+    init0.since_sync_tokens = 1;
+    let mut init1 = LocalProgress::trainer(100.0);
+    init1.since_sync_tokens = 10;
+
+    let n0 = net.add_node(peer_id(2), init0.clone(), SentinelConfig::default())?;
+    let n1 = net.add_node(peer_id(1), init1.clone(), SentinelConfig::default())?;
+    let n0_s0 = n0.stage(0).unwrap();
+    let n1_s0 = n1.stage(0).unwrap();
+    let n0_s1 = n0.add_stage(1, init0)?;
+    let n1_s1 = n1.add_stage(1, init1)?;
+    // Both peers seek round 1 on both stages: lowest ID (n1 = [1; 32]) is leader until it expires.
+    n0_s0.announce_seek(1)?;
+    n0_s1.announce_seek(1)?;
+    n1_s0.announce_seek(1)?;
+    n1_s1.announce_seek(1)?;
+    net.tick_gossip();
+
+    let mut w0 = n0_s0.net().membership_watch();
+    let mut w1 = n0_s1.net().membership_watch();
+    assert!(n0_s0.remotes().ids.contains(&n1.peer_id()));
+    assert!(n0_s1.remotes().ids.contains(&n1.peer_id()));
+    assert_eq!(n0_s0.matchmaker_for(1), Some(n1.peer_id()));
+    assert_eq!(n0_s1.matchmaker_for(1), Some(n1.peer_id()));
+
+    // At TTL/2, refresh ONLY stage 1 so stage 0 and stage 1 expire at staggered deadlines!
+    sleep(TTL / 2).await;
+    n1_s1.broadcast_progress();
+    net.partition(n0.peer_id(), n1.peer_id());
+
+    // Just before TTL, neither stage has expired.
+    sleep(TTL / 2 - Duration::from_millis(50)).await;
+    assert!(n0_s0.remotes().ids.contains(&n1.peer_id()));
+    assert!(n0_s1.remotes().ids.contains(&n1.peer_id()));
+
+    // Crossing TTL: stage 0 expires independently and notifies w0 without polling,
+    // while stage 1 still has peer 1 live!
+    timeout(Duration::from_millis(200), async {
+        while n0_s0.remotes().ids.contains(&n1.peer_id()) {
+            assert!(MembershipWatch::changed(&mut w0).await);
+        }
+    })
+    .await?;
+    assert!(!n0_s0.remotes().ids.contains(&n1.peer_id()));
+    assert_eq!(n0_s0.matchmaker_for(1), Some(n0.peer_id()));
+    n0_s0.cancel_seek();
+    assert_eq!(n0_s0.due(1, Duration::from_secs(10), false)?, None);
+    // Stage 1 is still live!
+    assert!(n0_s1.remotes().ids.contains(&n1.peer_id()));
+    assert_eq!(n0_s1.matchmaker_for(1), Some(n1.peer_id()));
+
+    // Crossing 1.5 * TTL: stage 1 expires too and notifies w1!
+    timeout(TTL / 2 + Duration::from_millis(200), async {
+        while n0_s1.remotes().ids.contains(&n1.peer_id()) {
+            assert!(MembershipWatch::changed(&mut w1).await);
+        }
+    })
+    .await?;
+    assert!(!n0_s1.remotes().ids.contains(&n1.peer_id()));
+    assert_eq!(n0_s1.matchmaker_for(1), Some(n0.peer_id()));
+    n0_s1.cancel_seek();
+    n1_s0.cancel_seek();
+    n1_s1.cancel_seek();
+
+    // Heal and broadcast higher sequence: stage 0 and stage 1 recover cleanly!
+    net.heal(n0.peer_id(), n1.peer_id());
+    n1_s0.record_step(1)?;
+    n1_s1.record_step(1)?;
+    assert!(n0_s0.remotes().ids.contains(&n1.peer_id()));
+    assert!(n0_s1.remotes().ids.contains(&n1.peer_id()));
+
+    for n in [n0, n1] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+async fn run_two_stage_replay_scenario(seed: u64) -> Result<Vec<(u16, RoundTraceEntry)>> {
+    let net = SimNetwork::new(
+        seed,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(3),
+            max_delay: Duration::from_millis(15),
+            gossip_drop_rate: 0.05,
+            stream_window: 4096,
+        },
+    );
+    let mut nodes = Vec::new();
+    let mut s0 = Vec::new();
+    let mut s1 = Vec::new();
+    let mut stores = Vec::new();
+    let mut sp0 = Vec::new();
+    let mut sp1 = Vec::new();
+    for (id, bw, val, tok, is_obs) in [
+        (1u8, 100.0, 1.0f64, 2u64, false),
+        (2, 50.0, 1.5, 3, false),
+        (3, 100.0, -50.0, 0, true),
+    ] {
+        let mut init = if is_obs {
+            LocalProgress::observer(bw)
+        } else {
+            LocalProgress::trainer(bw)
+        };
+        init.since_sync_tokens = tok;
+        let node = net.add_node(peer_id(id), init.clone(), SentinelConfig::default())?;
+        s0.push(node.stage(0).unwrap());
+        s1.push(node.add_stage(1, init)?);
+        nodes.push(node);
+        let (st0, p0) = make_sparta(val, 4)?;
+        let (st1, p1) = make_sparta(val * 2.0, 4)?;
+        stores.push(st0);
+        stores.push(st1);
+        sp0.push(p0);
+        sp1.push(p1);
+    }
+    for _ in 0..4 {
+        net.tick_gossip();
+    }
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 4,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+    let (r0, r1) = tokio::try_join!(
+        try_join_all(
+            s0.iter()
+                .zip(sp0.iter_mut())
+                .map(|(st, sp)| st.run_round(1, sp, CODEC, limits))
+        ),
+        try_join_all(
+            s1.iter()
+                .zip(sp1.iter_mut())
+                .map(|(st, sp)| st.run_round(1, sp, CODEC, limits))
+        ),
+    )?;
+    let mut out = Vec::new();
+    for (stage_idx, (stages, results)) in [(0u16, (&s0, r0)), (1u16, (&s1, r1))] {
+        for (st, res) in stages.iter().zip(results) {
+            let p = st.control().progress();
+            let entry = match res {
+                Some(r) => RoundTraceEntry {
+                    peer: st.peer_id(),
+                    group_id: Some(r.group.group_id),
+                    ordered_peers: r.group.ordered_peers.clone(),
+                    weight: r.weight,
+                    updated_elems: r.updated_elems,
+                    means_bits: r
+                        .means
+                        .iter()
+                        .map(|m| m.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect()))
+                        .collect(),
+                    evidence: r.evidence,
+                    stats: (
+                        r.stats.payload_bytes,
+                        r.stats.missing_chunks,
+                        r.stats.retired_senders,
+                        r.stats.retired_reducers,
+                        r.stats.sentinel_rejected_senders,
+                        r.stats.sentinel_rejected_means,
+                    ),
+                    stage_round: p.stage_round,
+                    closed_round: p.closed_round,
+                    tokens: p.since_sync_tokens,
+                    banned: Vec::new(),
+                },
+                None => RoundTraceEntry {
+                    peer: st.peer_id(),
+                    group_id: None,
+                    ordered_peers: Vec::new(),
+                    weight: 0,
+                    updated_elems: 0,
+                    means_bits: Vec::new(),
+                    evidence: Vec::new(),
+                    stats: (0, 0, 0, 0, 0, 0),
+                    stage_round: p.stage_round,
+                    closed_round: p.closed_round,
+                    tokens: p.since_sync_tokens,
+                    banned: Vec::new(),
+                },
+            };
+            out.push((stage_idx, entry));
+        }
+    }
+    sleep(Duration::from_secs(2)).await;
+    for n in &nodes {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(out)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_two_stage_seed_replay() -> Result<()> {
+    let seed = std::env::var("SIM_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0x2C09_BEEF);
+    let a = run_two_stage_replay_scenario(seed).await?;
+    let b = run_two_stage_replay_scenario(seed).await?;
+    assert_eq!(a, b);
+    assert!(a.iter().any(|(s, e)| *s == 0 && e.updated_elems == 4));
+    assert!(a.iter().any(|(s, e)| *s == 1 && e.updated_elems == 4));
+    Ok(())
+}
+
+/// Regression test verifying concurrent `agora/boundary/2` download alongside active
+/// two-stage SPARTA exchanges respects every 32 MiB / 4 MiB / 128 KiB / 64 KiB lane cap (P0.4, P0.15, P1.16).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_boundary_with_concurrent_two_stage_sparta() -> Result<()> {
+    use agora_server::{
+        models::spec::LoadScope,
+        net::{VerifiedDownload, sim::Lane},
+    };
+
+    let shared = SharedBudget::default();
+    let net = SimNetwork::new(
+        0x2C10_0001,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(6),
+            gossip_drop_rate: 0.0,
+            stream_window: 16 * 1024,
+        },
+    );
+    let mut init0 = LocalProgress::trainer(100.0);
+    init0.since_sync_tokens = 2;
+    let mut init1 = LocalProgress::trainer(0.0);
+    init1.since_sync_tokens = 2;
+    let t0 = net.add_node_with_budget(
+        peer_id(1),
+        init0.clone(),
+        SentinelConfig::default(),
+        &shared,
+    )?;
+    let t1 = net.add_node_with_budget(
+        peer_id(2),
+        init1.clone(),
+        SentinelConfig::default(),
+        &shared,
+    )?;
+    let obs = net.add_node_with_budget(
+        peer_id(3),
+        LocalProgress::observer(100.0),
+        SentinelConfig::default(),
+        &shared,
+    )?;
+    let joiner = net.add_node_with_budget(
+        peer_id(4),
+        LocalProgress::trainer(50.0),
+        SentinelConfig::default(),
+        &shared,
+    )?;
+    let t0_s0 = t0.stage(0).unwrap();
+    let t1_s0 = t1.stage(0).unwrap();
+    let t0_s1 = t0.add_stage(1, init0)?;
+    let t1_s1 = t1.add_stage(1, init1)?;
+    net.tick_gossip();
+
+    let (expected, _cat, art, rec) = build_mini_boundary_fixture(&obs, 2.5, -1.5)?;
+    obs.publish_observer(rec)?;
+    let pin = joiner.select_snapshot(obs.peer_id(), RUN_ID, Some(art.snapshot_id))?;
+
+    let (_s00, mut sp00) = make_sparta(1.0, 2048)?;
+    let (_s10, mut sp10) = make_sparta(3.0, 2048)?;
+    let (_s01, mut sp01) = make_sparta(10.0, 2048)?;
+    let (_s11, mut sp11) = make_sparta(14.0, 2048)?;
+    let limits = RoundLimits {
+        chunk_elems: 1024,
+        max_members: 4,
+        sender_ms: 2_000,
+        round_ms: 10_000,
+    };
+    let dl = Instant::now() + Duration::from_secs(15);
+    let (r00, r10, r01, r11, bdl) = tokio::try_join!(
+        t0_s0.run_round(1, &mut sp00, WireCodec::Raw(WirePrecision::Fp32), limits),
+        t1_s0.run_round(1, &mut sp10, WireCodec::Raw(WirePrecision::Fp32), limits),
+        t0_s1.run_round(1, &mut sp01, WireCodec::Raw(WirePrecision::Fp32), limits),
+        t1_s1.run_round(1, &mut sp11, WireCodec::Raw(WirePrecision::Fp32), limits),
+        joiner.fetch_boundary(expected.clone(), &pin, LoadScope::Full, dl),
+    )?;
+    assert_eq!(r00.unwrap().updated_elems, 2048);
+    assert_eq!(r10.unwrap().updated_elems, 2048);
+    assert_eq!(r01.unwrap().updated_elems, 2048);
+    assert_eq!(r11.unwrap().updated_elems, 2048);
+    assert!(matches!(bdl, VerifiedDownload::Full(_)));
+
+    assert!(shared.lane_peak(Lane::Accumulator) <= 4 * 1024 * 1024);
+    assert!(shared.lane_peak(Lane::BoundaryTx) <= 128 * 1024);
+    assert!(shared.lane_peak(Lane::BoundaryRx) <= 64 * 1024);
+    assert!(shared.metrics().1 <= 32 * 1024 * 1024);
+    for n in [t0, t1, obs, joiner] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}

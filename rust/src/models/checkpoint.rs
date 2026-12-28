@@ -792,6 +792,160 @@ pub fn save_store_atomic(store: &nn::VarStore, dir: &Path, prefix: &str) -> Resu
     publish_raw_store(store, dir, prefix, |_| Ok(()))
 }
 
+/// Publishes a canonical full FP32 safetensors file directly from owned sorted
+/// per-stage CPU FP32 slices (used by the Full Observer's background exporter
+/// without borrowing any live `VarStore`).
+pub fn save_frozen_slices_atomic(
+    pipeline: &Pipeline,
+    stage_slices: &[(StageId, &[f32])],
+    dir: &Path,
+    prefix: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|x| x.is_ascii_alphanumeric() || x == b'-'),
+        "invalid checkpoint prefix"
+    );
+    ensure!(
+        stage_slices.len() == usize::from(pipeline.stage_count()),
+        "frozen stage count {} != pipeline {}",
+        stage_slices.len(),
+        pipeline.stage_count()
+    );
+    let mut named: BTreeMap<String, (&[i64], &[f32])> = BTreeMap::new();
+    for (idx, ((stage_id, flat), desc)) in stage_slices.iter().zip(pipeline.stages()).enumerate() {
+        ensure!(
+            usize::from(*stage_id) == idx && desc.id == *stage_id,
+            "out-of-order frozen stage"
+        );
+        let mut sorted_params: Vec<_> = desc.parameters.iter().collect();
+        sorted_params.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut cursor = 0usize;
+        for p in sorted_params {
+            let n = p.numel()?;
+            ensure!(
+                cursor + n <= flat.len(),
+                "frozen slice truncated for {}",
+                p.name
+            );
+            ensure!(
+                named
+                    .insert(
+                        p.name.clone(),
+                        (p.shape.as_slice(), &flat[cursor..cursor + n])
+                    )
+                    .is_none(),
+                "duplicate frozen parameter {}",
+                p.name
+            );
+            cursor += n;
+        }
+        ensure!(cursor == flat.len(), "extra elements in frozen stage {idx}");
+    }
+    ensure!(!named.is_empty(), "empty frozen checkpoint");
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::Builder::new()
+        .suffix(".safetensors")
+        .tempfile_in(dir)?;
+    let path = dir.join(format!(
+        "{prefix}-{}.safetensors",
+        temp.path()
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches('.')
+    ));
+
+    let mut header_map = serde_json::Map::new();
+    let mut offset = 0u64;
+    for (name, (shape, vals)) in &named {
+        let shape_u: Vec<usize> = shape
+            .iter()
+            .copied()
+            .map(usize::try_from)
+            .collect::<std::result::Result<_, _>>()?;
+        let byte_len = u64::try_from(vals.len())?
+            .checked_mul(4)
+            .context("safetensors byte length overflow")?;
+        let end = offset
+            .checked_add(byte_len)
+            .context("safetensors offset overflow")?;
+        let mut info = serde_json::Map::new();
+        info.insert("dtype".into(), serde_json::Value::String("F32".into()));
+        info.insert(
+            "shape".into(),
+            serde_json::Value::Array(shape_u.into_iter().map(|d| d.into()).collect()),
+        );
+        info.insert(
+            "data_offsets".into(),
+            serde_json::Value::Array(vec![offset.into(), end.into()]),
+        );
+        header_map.insert(name.clone(), serde_json::Value::Object(info));
+        offset = end;
+    }
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+    let rem = header_bytes.len() % 8;
+    if rem != 0 {
+        header_bytes.resize(header_bytes.len() + (8 - rem), b' ');
+    }
+    let f = temp.as_file_mut();
+    f.write_all(&u64::try_from(header_bytes.len())?.to_le_bytes())?;
+    f.write_all(&header_bytes)?;
+    for (name, (_, vals)) in &named {
+        for chunk in vals.chunks(STREAM_CHUNK_ELEMS) {
+            ensure!(
+                chunk.iter().all(|v| v.is_finite()),
+                "non-finite FP32 weight while writing frozen {name}"
+            );
+            f.write_all(bytemuck::cast_slice(chunk))?;
+        }
+    }
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+
+    // Reopen and verify header + every FP32 byte before atomic no-clobber publication.
+    let mut reopen = File::open(temp.path())?;
+    let mut hasher = Sha256::new();
+    let header = parse_header(&mut reopen, &mut hasher)?;
+    ensure!(
+        header.metadata.is_empty() && header.entries.len() == named.len(),
+        "reopened frozen checkpoint schema mismatch"
+    );
+    reopen.seek(SeekFrom::Start(header.data_start))?;
+    let mut raw = Vec::new();
+    for entry in &header.entries {
+        ensure!(entry.dtype == Dtype::F32, "reopened frozen tensor not F32");
+        let (exp_shape, exp_vals) = named
+            .get(&entry.name)
+            .with_context(|| format!("unexpected reopened tensor {}", entry.name))?;
+        ensure!(
+            entry.shape.as_slice() == *exp_shape && entry.numel == exp_vals.len(),
+            "reopened frozen tensor {} shape mismatch",
+            entry.name
+        );
+        let mut at = 0usize;
+        while at < entry.numel {
+            let count = STREAM_CHUNK_ELEMS.min(entry.numel - at);
+            raw.resize(count * 4, 0);
+            reopen.read_exact(&mut raw)?;
+            ensure!(
+                raw.as_slice() == bytemuck::cast_slice::<f32, u8>(&exp_vals[at..at + count]),
+                "reopened frozen FP32 bits differ for {}",
+                entry.name
+            );
+            at += count;
+        }
+    }
+    temp.persist_noclobber(&path)?;
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("published {}, directory durability unknown", path.display()))?;
+    Ok(path)
+}
+
 fn publish_raw_store(
     store: &nn::VarStore,
     dir: &Path,

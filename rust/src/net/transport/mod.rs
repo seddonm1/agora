@@ -1,6 +1,8 @@
 //! One process-wide Iroh router. Stages own independent discovery, generation
 //! fencing, and round leases.
+pub(crate) mod boundary;
 pub(crate) mod budget;
+pub(crate) mod follow;
 mod gossip;
 pub mod io;
 mod org_doc;
@@ -9,32 +11,94 @@ pub(crate) mod streams;
 pub mod test_hooks;
 
 use crate::{
+    models::spec::{Digest, LoadScope},
     net::protocol::{
         AveragingMode, GroupId, PeerId, RunId,
         all_reduce::Evidence,
+        boundary::{
+            BOUNDARY_ALPN, BoundaryRequest, RequestBody, sign_request, verify_request_proof,
+        },
         ledger::{PeerLedgerStats, ReceiptAttestation, WorkLedger, WorkReceipt},
         matchmaking::{GroupInfo, JoinGroupReq, RoundLimits},
+        observer::{DocOrder, ObserverDirectory, ObserverFact, ObserverRecordV1},
         progress::{LocalProgress, ProgressTable},
         scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
         sentinel::{Accusation, BanTable, BanUpdate, SentinelConfig, SentinelGate, SentinelMode},
     },
-    tch::{Snapshot, Sparta, WireCodec},
+    tch::{ApplyKind, Snapshot, Sparta, WireCodec},
 };
 use anyhow::{Context, Result, ensure};
+pub use boundary::{
+    ArtifactPermit, BoundaryCatalog, BoundaryLimits, BoundaryService, ExpectedBoundary,
+    FrozenArtifact, SelectedSnapshot, SharedCatalog, StageBlob, VerifiedDownload, VerifiedFull,
+    shared_catalog,
+};
+
+pub(crate) fn transport_boundary_build(
+    expected: &ExpectedBoundary,
+    stamp: crate::models::spec::ImageStamp,
+    stage_values: &[(crate::models::spec::StageId, &[f32])],
+    permit: ArtifactPermit,
+) -> Result<Arc<FrozenArtifact>> {
+    boundary::build_frozen_artifact(expected, stamp, stage_values, permit)
+}
+
+/// Typed classification of boundary fetch attempt errors for bootstrap retry policy (P1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchRetryKind {
+    /// Server reported `Stale`: wait for a strictly newer `DocOrder` before retrying.
+    Stale,
+    /// `Busy` or transient transport error: retry with bounded backoff.
+    Retryable,
+    /// Protocol, integrity, ban, or incompatibility error: fail immediately.
+    Terminal,
+}
+
+pub(crate) fn transport_fetch_error_kind(
+    err: boundary::FetchAttemptError,
+) -> (FetchRetryKind, anyhow::Error) {
+    match err {
+        boundary::FetchAttemptError::Busy => (
+            FetchRetryKind::Retryable,
+            anyhow::anyhow!("boundary server busy"),
+        ),
+        boundary::FetchAttemptError::Stale => (
+            FetchRetryKind::Stale,
+            anyhow::anyhow!("boundary snapshot stale"),
+        ),
+        boundary::FetchAttemptError::Transient(e) => (FetchRetryKind::Retryable, e),
+        boundary::FetchAttemptError::Terminal(e) => (FetchRetryKind::Terminal, e),
+    }
+}
+
+pub(crate) async fn transport_backoff_sleep(
+    delay: &mut Duration,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> bool {
+    boundary::backoff_sleep(delay, deadline, stop).await
+}
 pub use gossip::Invite;
 use io::{
-    CpuExecutor, IrohRecv, IrohSend, Membership, Organization, PeerNet, SpartaNet, StreamTransport,
+    CpuExecutor, IrohRecv, IrohSend, Membership, ObserverOrg, Organization, PeerNet, SpartaNet,
+    StreamTransport,
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, QuicTransportConfig, VarInt, presets},
-    protocol::Router,
+    protocol::{AcceptError, ProtocolHandler, Router},
 };
-use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
-use iroh_docs::protocol::Docs;
+use iroh_blobs::{
+    BlobsProtocol,
+    store::{
+        GcConfig,
+        mem::{MemStore, Options as MemStoreOptions},
+    },
+};
+use iroh_docs::{engine::ProtectCallbackHandler, protocol::Docs};
 use iroh_gossip::Gossip;
-use org_doc::OrgFact;
+use org_doc::{OrgFact, OrgWrite};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
@@ -47,7 +111,7 @@ use std::{
 use streams::{Reservation, SpartaDispatcher, SpartaProtocol};
 pub use streams::{SPARTA_ALPN, TransferStats};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -57,6 +121,34 @@ const ERR_BANNED: VarInt = VarInt::from_u32(2);
 const MAX_ORG_ENVELOPES: usize = 512;
 
 pub(crate) type StageKey = (RunId, u16);
+
+/// Health state of a live [`StageSession`] subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageHealth {
+    /// Initial gossip topic subscription in flight.
+    Starting,
+    /// Subscribed and exchanging signed progress records.
+    Live,
+    /// Re-subscribing after transient gossip failure.
+    Retrying,
+    /// Exhausted retries; terminal failure.
+    Failed,
+    /// Closed cleanly.
+    Closed,
+}
+
+/// Typed recoverable error returned when a matched [`GroupOffer`] expired,
+/// was superseded, or became ineligible before owner acceptance (P0.8).
+#[derive(Clone, Debug)]
+pub struct OfferStaleError(pub String);
+
+impl std::fmt::Display for OfferStaleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OfferStaleError {}
 
 /// Endpoint networking and SENTINEL options for [`Transport`].
 #[derive(Clone, Debug, Default)]
@@ -71,6 +163,8 @@ pub struct TransportOptions {
     pub serve_relay: Option<SocketAddr>,
     /// Immutable SENTINEL gating and organization ban-voting configuration.
     pub sentinel: SentinelConfig,
+    /// Advertised upload capacity in Mbps (0.0 uses default boundary egress cap).
+    pub bandwidth_mbps: f32,
 }
 
 /// Shared network service for one endpoint.
@@ -87,9 +181,11 @@ type Shutdown = watch::Receiver<Option<Result<(), String>>>;
 struct ActiveStage {
     generation: u64,
     control: StageControl,
+    /// Per-generation commit lock isolating tensor scatter from sibling stage maintenance (P1.5).
+    commit_lock: Arc<Mutex<()>>,
 }
 
-struct TransportInner {
+pub(super) struct TransportInner {
     /// All shutdown callers share a single result, including after cancellation.
     shutdown: OnceLock<Shutdown>,
     /// Stage subscriptions registered before the endpoint stopped admission.
@@ -97,13 +193,24 @@ struct TransportInner {
     router: Router,
     gossip: Gossip,
     lookup: MemoryLookup,
-    dispatcher: Arc<SpartaDispatcher<IrohSend, IrohRecv>>,
-    /// Cached outbound connections for `open_bi` (closed atomically on ban, P0.7).
+    pub(super) dispatcher: Arc<SpartaDispatcher<IrohSend, IrohRecv>>,
+    /// Cached outbound connections for SPARTA `open_bi` (closed atomically on ban, P0.7).
     outbound_conns: Mutex<HashMap<PeerId, Connection>>,
-    /// Accepted inbound connections tracked for atomic ban teardown (P0.7).
+    /// Single-flight per-peer dial locks preventing duplicate concurrent dials across stages (P1.6).
+    dialing: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Accepted inbound SPARTA connections tracked for atomic ban teardown (P0.7).
     inbound_conns: Arc<Mutex<HashMap<PeerId, Vec<Connection>>>>,
+    /// Inbound and outbound `agora/boundary/2` connections tracked for atomic ban teardown (P0.3).
+    boundary_conns: Arc<Mutex<HashMap<PeerId, Vec<Connection>>>>,
+    /// Generation-tracked registered boundary service (P1.7).
+    boundary_service: Arc<Mutex<Option<Arc<boundary::RegisteredBoundaryService>>>>,
+    next_boundary_id: AtomicU64,
+    /// Process-wide non-queuing bulk boundary admission shared via `ByteBudget` (P0.15).
+    boundary_admission: Arc<boundary::BulkAdmission>,
+    /// Boundary operational deadlines and egress limits.
+    boundary_limits: BoundaryLimits,
     invite: Invite,
-    internet: bool,
+    pub(super) internet: bool,
     origin: Instant,
     incarnation: u64,
     seeds: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
@@ -118,16 +225,19 @@ struct TransportInner {
     /// Pure Sans-I/O organization state fed by local writes and `iroh-docs` sync.
     org: Mutex<OrgState>,
     bans_tx: watch::Sender<BTreeSet<PeerId>>,
-    org_writes_tx: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
+    dir_tx: watch::Sender<u64>,
+    org_writes_tx: mpsc::Sender<OrgWrite>,
     org_sync_tx: watch::Sender<u64>,
     org_task: Mutex<Option<JoinHandle<()>>>,
     relay_server: Mutex<Option<crate::net::RelayServer>>,
-    root: CancellationToken,
+    pub(super) root: CancellationToken,
 }
 
 struct OrgState {
     bans: BanTable,
     ledger: WorkLedger,
+    observers: ObserverDirectory,
+    pinned_observer: Option<PeerId>,
 }
 
 impl OrgState {
@@ -135,6 +245,8 @@ impl OrgState {
         Self {
             bans: BanTable::new(local, quorum),
             ledger: WorkLedger::new(),
+            observers: ObserverDirectory::default(),
+            pinned_observer: None,
         }
     }
 }
@@ -192,8 +304,8 @@ impl TransportInner {
     }
 
     /// Applies one author-verified [`OrgFact`] from `iroh-docs` or local emission
-    /// into the pure Sans-I/O `BanTable` / `WorkLedger` state machines.
-    pub(super) fn apply_org_fact(&self, fact: OrgFact) {
+    /// into the pure Sans-I/O `BanTable` / `WorkLedger` / `ObserverDirectory`.
+    fn apply_org_fact(&self, fact: OrgFact) {
         match fact {
             OrgFact::Ban(acc) => {
                 let newly_banned = self.org.lock().unwrap().bans.observe(&acc).newly_banned;
@@ -207,12 +319,33 @@ impl TransportInner {
             OrgFact::Attestation(att) => {
                 self.org.lock().unwrap().ledger.observe_attestation(att);
             }
+            OrgFact::Observer(obs) => {
+                let mono_us = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let changed = self
+                    .org
+                    .lock()
+                    .unwrap()
+                    .observers
+                    .observe_at(*obs, Some(mono_us));
+                if changed {
+                    self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
+                }
+            }
         }
     }
 
+    pub(super) fn pinned_observer(&self) -> Option<PeerId> {
+        self.org.lock().unwrap().pinned_observer
+    }
+
     fn enforce_ban(&self, target: PeerId) {
-        // Synchronized ban enforcement across dispatcher, active connections, seeds, and lookup (P0.7).
+        // Synchronized ban enforcement across dispatcher, active SPARTA & boundary connections,
+        // directory revocation counter, seeds, and lookup (P0.2, P0.3, P0.7).
         self.dispatcher.ban(target);
+        {
+            self.org.lock().unwrap().observers.bump_revocation(target);
+        }
+        self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Some(conn) = self.outbound_conns.lock().unwrap().remove(&target) {
             conn.close(ERR_BANNED, b"banned");
         }
@@ -225,9 +358,19 @@ impl TransportInner {
         for conn in to_close {
             conn.close(ERR_BANNED, b"banned");
         }
+        let b_close = self
+            .boundary_conns
+            .lock()
+            .unwrap()
+            .remove(&target)
+            .unwrap_or_default();
+        for conn in b_close {
+            conn.close(ERR_BANNED, b"banned");
+        }
         self.bans_tx.send_modify(|set| {
             set.insert(target);
         });
+        self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Ok(eid) = EndpointId::from_bytes(&target) {
             self.seeds.lock().unwrap().remove(&eid);
             self.routes.lock().unwrap().retain(|(_, id), _| *id != eid);
@@ -242,22 +385,25 @@ impl TransportInner {
     }
 
     fn address(&self, stage: StageKey, id: EndpointId, addr: Option<EndpointAddr>) {
-        let mut routes = self.routes.lock().unwrap();
         if addr.is_some() && self.is_banned(id.as_bytes()) {
             return;
         }
         if let Some(a) = addr {
+            let mut routes = self.routes.lock().unwrap();
+            let changed = routes.get(&(stage, id)) != Some(&a);
             routes.insert((stage, id), a.clone());
-            self.lookup.set_endpoint_info(a);
-            self.org_sync_tx.send_modify(|v| *v = v.wrapping_add(1));
+            drop(routes);
+            if changed {
+                self.lookup.set_endpoint_info(a);
+                self.org_sync_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
         } else {
+            let mut routes = self.routes.lock().unwrap();
             routes.remove(&(stage, id));
-            let spare = routes
-                .values()
-                .find(|a| a.id == id)
-                .cloned()
-                .or_else(|| self.seeds.lock().unwrap().get(&id).cloned());
-            if let Some(a) = spare {
+            let spare = routes.values().find(|a| a.id == id).cloned();
+            drop(routes);
+            let fallback = spare.or_else(|| self.seeds.lock().unwrap().get(&id).cloned());
+            if let Some(a) = fallback {
                 self.lookup.set_endpoint_info(a);
             } else {
                 self.lookup.remove_endpoint_info(id);
@@ -296,6 +442,7 @@ impl Transport {
             relay: None,
             serve_relay: None,
             sentinel,
+            bandwidth_mbps: 0.0,
         })
         .await
     }
@@ -323,6 +470,7 @@ impl Transport {
                 relay: None,
                 serve_relay: None,
                 sentinel,
+                bandwidth_mbps: 0.0,
             },
         )
         .await
@@ -348,6 +496,7 @@ impl Transport {
                 relay: None,
                 serve_relay: None,
                 sentinel,
+                bandwidth_mbps: 0.0,
             },
             Invite { key, seeds: vec![] },
         )
@@ -364,9 +513,32 @@ impl Transport {
             .map(|r| r.url().clone())
     }
 
-    /// Current endpoint address for the private bootstrap pipe.
+    /// Current endpoint address for the private bootstrap pipe or directory ticket.
     pub fn address(&self) -> EndpointAddr {
         self.inner.router.endpoint().addr()
+    }
+
+    /// Process incarnation ID shared by stage gossip and `observer/<peer>` records.
+    pub fn incarnation(&self) -> u64 {
+        self.inner.incarnation
+    }
+
+    /// Canonical ASCII `EndpointTicket` for advertising this endpoint in `observer/<peer>`.
+    pub fn endpoint_ticket_bytes(&self) -> Vec<u8> {
+        use iroh_tickets::endpoint::EndpointTicket;
+        EndpointTicket::new(self.address()).to_string().into_bytes()
+    }
+
+    /// Test-only helper constructing a content-addressed [`FrozenArtifact`] from CPU slices.
+    #[cfg(feature = "test-hooks")]
+    pub fn build_frozen_artifact_for_test(
+        &self,
+        expected: &ExpectedBoundary,
+        stamp: crate::models::spec::ImageStamp,
+        stage_slices: &[(u16, &[f32])],
+        permit: ArtifactPermit,
+    ) -> Result<Arc<FrozenArtifact>> {
+        boundary::build_frozen_artifact(expected, stamp, stage_slices, permit)
     }
 
     /// Installs a local cohort independently of public ticket size limits.
@@ -410,8 +582,12 @@ impl Transport {
             relay,
             serve_relay,
             sentinel: sentinel_cfg,
+            bandwidth_mbps,
         } = opts;
         sentinel_cfg.validate()?;
+        if let Some(bind_addr) = serve_relay {
+            crate::net::relay::validate_relay_advertisement(bind_addr, relay.as_ref())?;
+        }
         let (bans_tx, bans_rx) = watch::channel(BTreeSet::new());
         let relay_server = match serve_relay {
             Some(bind_addr) => Some(
@@ -453,14 +629,37 @@ impl Transport {
                 .await
                 .context("Iroh relay unavailable")?;
         }
-        let blobs = MemStore::default();
+
+        // Enable obsolete blob GC protected by live iroh-docs references.
+        let (protect_handler, protect_cb) = ProtectCallbackHandler::new();
+        let blobs = MemStore::new_with_opts(MemStoreOptions {
+            gc_config: Some(GcConfig {
+                interval: Duration::from_secs(60),
+                add_protected: Some(protect_cb),
+            }),
+        });
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let docs = Docs::memory()
+            .protect_handler(protect_handler)
             .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
             .await?;
         budget::verify_workspace()?;
         let dispatcher = Arc::new(SpartaDispatcher::default());
         let inbound_conns = Arc::new(Mutex::new(HashMap::new()));
+        let boundary_conns = Arc::new(Mutex::new(HashMap::new()));
+        let boundary_service = Arc::new(Mutex::new(None));
+        let boundary_admission = dispatcher.budget.bulk_admission().clone();
+        let boundary_limits = BoundaryLimits::for_bandwidth(bandwidth_mbps);
+
+        let weak_slot: Arc<OnceLock<std::sync::Weak<TransportInner>>> = Arc::new(OnceLock::new());
+        let boundary_proto = DeferredBoundaryProtocol {
+            weak_slot: weak_slot.clone(),
+            service_slot: boundary_service.clone(),
+            admission: boundary_admission.clone(),
+            connections: boundary_conns.clone(),
+            limits: boundary_limits,
+        };
+
         let router = Router::builder(endpoint)
             .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None))
             .accept(iroh_gossip::ALPN, gossip.clone())
@@ -472,14 +671,25 @@ impl Transport {
                     connections: inbound_conns.clone(),
                 },
             )
+            .accept(BOUNDARY_ALPN, boundary_proto)
             .spawn();
-        let (doc, author_id, events) = org_doc::open_org_doc(
+        let open_res = org_doc::open_org_doc(
             &docs,
             &router.endpoint().secret_key().to_bytes(),
             &invite.key,
             invite.seeds.clone(),
         )
-        .await?;
+        .await;
+        let (doc, author_id, events) = match open_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = router.shutdown().await;
+                if let Some(srv) = relay_server {
+                    let _ = srv.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
         let incarnation =
             u64::from_le_bytes(iroh::SecretKey::generate().to_bytes()[..8].try_into()?);
         let seeds = Mutex::new(invite.seeds.iter().map(|a| (a.id, a.clone())).collect());
@@ -487,6 +697,7 @@ impl Transport {
         let org = Mutex::new(OrgState::new(local_id, sentinel_cfg.ban_quorum));
         let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
         let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
+        let (dir_tx, _) = watch::channel(0u64);
         let inner = Arc::new(TransportInner {
             shutdown: OnceLock::new(),
             subscriptions: TaskTracker::new(),
@@ -495,7 +706,13 @@ impl Transport {
             lookup,
             dispatcher,
             outbound_conns: Mutex::default(),
+            dialing: Mutex::default(),
             inbound_conns,
+            boundary_conns,
+            boundary_service,
+            next_boundary_id: AtomicU64::new(1),
+            boundary_admission,
+            boundary_limits,
             invite,
             internet: allow_relay,
             origin: Instant::now(),
@@ -508,12 +725,14 @@ impl Transport {
             sentinel_cfg,
             org,
             bans_tx,
+            dir_tx,
             org_writes_tx,
             org_sync_tx,
             org_task: Mutex::default(),
             relay_server: Mutex::new(relay_server),
             root: CancellationToken::new(),
         });
+        let _ = weak_slot.set(Arc::downgrade(&inner));
         // Weak reference so dropping the last Transport does not leak TransportInner (P1.13).
         let weak = Arc::downgrade(&inner);
         let org_stop = inner.root.child_token();
@@ -542,6 +761,264 @@ impl Transport {
         self.inner.is_banned(peer)
     }
 
+    /// Returns a watch firing whenever the organization ban set updates.
+    pub fn ban_watch(&self) -> watch::Receiver<BTreeSet<PeerId>> {
+        self.inner.bans_tx.subscribe()
+    }
+
+    /// Returns a watch firing whenever the `observer/<peer>` directory or ban set updates.
+    pub fn directory_watch(&self) -> watch::Receiver<u64> {
+        self.inner.dir_tx.subscribe()
+    }
+
+    /// Returns all currently retained verified `observer/<peer>` directory entries.
+    pub fn observer_directory(&self) -> Vec<ObserverFact> {
+        self.inner
+            .org
+            .lock()
+            .unwrap()
+            .observers
+            .all()
+            .cloned()
+            .collect()
+    }
+
+    /// Looks up the latest verified [`ObserverFact`] for `peer`.
+    pub fn observer(&self, peer: PeerId) -> Option<ObserverFact> {
+        self.inner.org.lock().unwrap().observers.get(&peer).cloned()
+    }
+
+    /// Publishes an `observer/<local>` record into `iroh-docs` with local write acknowledgement.
+    pub async fn publish_observer(&self, row: ObserverRecordV1) -> Result<DocOrder> {
+        ensure!(!self.inner.root.is_cancelled(), "transport shut down");
+        ensure!(row.peer == self.peer_id(), "observer peer mismatch");
+        org_doc::validate_observer_ticket(&row, self.inner.internet)?;
+        let (key, value) = org_doc::encode_observer_entry(&row)?;
+        let (reply, rx) = oneshot::channel();
+        self.inner
+            .org_writes_tx
+            .send(OrgWrite::Observer { key, value, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("org driver stopped"))?;
+        rx.await.context("observer publication cancelled")?
+    }
+
+    /// Pins an operator-configured Observer peer so it is retained across the
+    /// directory's 512-entry projection bound (P1.3).
+    pub fn pin_observer(&self, peer: Option<PeerId>) {
+        let mut org = self.inner.org.lock().unwrap();
+        org.pinned_observer = peer;
+        org.observers.set_pinned_peer(peer);
+    }
+
+    /// Returns the current directory revocation generation for `peer` (P0.2).
+    pub(crate) fn revocation_gen(&self, peer: &PeerId) -> u64 {
+        self.inner
+            .org
+            .lock()
+            .unwrap()
+            .observers
+            .revocation_gen(peer)
+    }
+
+    /// Reserves a bounded `Lane::BoundaryBuild` permit for frozen artifact creation (P0.4).
+    pub(crate) async fn reserve_boundary_build(
+        &self,
+        deadline: Instant,
+        stop: &CancellationToken,
+    ) -> Result<budget::Lease> {
+        self.inner
+            .dispatcher
+            .budget
+            .reserve_bounded(
+                budget::Lane::BoundaryBuild,
+                boundary::BOUNDARY_BLOCK_BYTES,
+                deadline,
+                stop,
+            )
+            .await
+    }
+
+    /// Atomically verifies ban status, serving status, incarnation, revocation generation,
+    /// run binding, and wall+monotonic freshness under the `org` mutex while executing the
+    /// infallible host swap closure `commit` (P0.2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_bootstrap_under_org_lock<T>(
+        &self,
+        source: PeerId,
+        expected_run: RunId,
+        pin_incarnation: u64,
+        pin_revocation_gen: u64,
+        deadline: Instant,
+        stop: &CancellationToken,
+        commit: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let now_unix_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono_us = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let org = self.inner.org.lock().unwrap();
+        ensure!(
+            !stop.is_cancelled() && !self.inner.root.is_cancelled() && Instant::now() < deadline,
+            "bootstrap deadline or stop reached before commit"
+        );
+        ensure!(
+            !org.bans.is_banned(&source),
+            "observer banned before commit"
+        );
+        let latest = org
+            .observers
+            .get(&source)
+            .context("observer disappeared before commit")?;
+        ensure!(
+            latest.record.serving
+                && latest.record.run_id == expected_run
+                && latest.record.incarnation == pin_incarnation
+                && org.observers.revocation_gen(&source) == pin_revocation_gen
+                && org
+                    .observers
+                    .is_fresh_at(&source, now_unix_us, Some(now_mono_us)),
+            "observer withdrew, expired, or restarted before commit"
+        );
+        Ok(commit())
+    }
+
+    /// Selects and validates a live, serving, fresh, non-banned Observer snapshot for `run`.
+    pub fn select_snapshot(
+        &self,
+        peer: PeerId,
+        run: RunId,
+        snapshot_pin: Option<Digest>,
+    ) -> Result<SelectedSnapshot> {
+        ensure!(peer != self.peer_id(), "cannot bootstrap from self");
+        let now_unix_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono_us = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let fact = {
+            let org = self.inner.org.lock().unwrap();
+            ensure!(!org.bans.is_banned(&peer), "selected observer is banned");
+            ensure!(
+                org.observers
+                    .is_fresh_at(&peer, now_unix_us, Some(now_mono_us)),
+                "observer directory entry is missing or stale"
+            );
+            org.observers
+                .get(&peer)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("observer not yet discovered in directory"))?
+        };
+        ensure!(
+            fact.record.run_id == run && fact.record.serving,
+            "observer is not serving this run"
+        );
+        let snap = fact
+            .record
+            .snapshot
+            .as_ref()
+            .context("serving observer missing snapshot summary")?;
+        if let Some(pin) = snapshot_pin {
+            ensure!(
+                snap.snapshot_id == pin,
+                "observer snapshot_id differs from operator pin"
+            );
+        }
+        let addr = org_doc::validate_observer_ticket(&fact.record, self.inner.internet)?;
+        Ok(SelectedSnapshot {
+            snapshot_id: snap.snapshot_id,
+            fact,
+            addr,
+        })
+    }
+
+    /// Registers `catalog` to serve immutable checkpoints over `agora/boundary/2`.
+    pub fn serve_boundaries(&self, catalog: SharedCatalog) -> Result<BoundaryService> {
+        ensure!(!self.inner.root.is_cancelled(), "transport shut down");
+        let mut slot = self.inner.boundary_service.lock().unwrap();
+        ensure!(slot.is_none(), "boundary service already registered");
+        let id = self.inner.next_boundary_id.fetch_add(1, Ordering::Relaxed);
+        let stop = self.inner.root.child_token();
+        let tasks = TaskTracker::new();
+        *slot = Some(Arc::new(boundary::RegisteredBoundaryService {
+            id,
+            catalog,
+            stop: stop.clone(),
+            tasks: tasks.clone(),
+        }));
+        Ok(BoundaryService {
+            id,
+            service_slot: self.inner.boundary_service.clone(),
+            stop,
+            tasks,
+        })
+    }
+
+    /// Fetches and cryptographically verifies a checkpoint from `pin` over `agora/boundary/2`.
+    pub async fn fetch_boundary(
+        &self,
+        expected: Arc<ExpectedBoundary>,
+        pin: SelectedSnapshot,
+        scope: LoadScope,
+        deadline: Instant,
+    ) -> Result<VerifiedDownload> {
+        let stop = self.inner.root.child_token();
+        match self
+            .fetch_boundary_attempt(expected, &pin, scope, deadline, stop)
+            .await
+        {
+            Ok(download) => Ok(download),
+            Err(boundary::FetchAttemptError::Busy) => anyhow::bail!("boundary server busy"),
+            Err(boundary::FetchAttemptError::Stale) => anyhow::bail!("boundary snapshot stale"),
+            Err(boundary::FetchAttemptError::Transient(e))
+            | Err(boundary::FetchAttemptError::Terminal(e)) => Err(e),
+        }
+    }
+
+    /// Internal single-attempt fetch exposing retryable [`boundary::FetchAttemptError`]
+    /// and caller-controlled cancellation token (P0.3).
+    pub(crate) async fn fetch_boundary_attempt(
+        &self,
+        expected: Arc<ExpectedBoundary>,
+        pin: &SelectedSnapshot,
+        scope: LoadScope,
+        deadline: Instant,
+        stop: CancellationToken,
+    ) -> std::result::Result<VerifiedDownload, boundary::FetchAttemptError> {
+        let mut net = IrohBoundaryNet::new(
+            self.inner.clone(),
+            self.inner.boundary_admission.clone(),
+            self.inner.boundary_limits,
+        );
+        let linked = self.inner.root.child_token();
+        let linked_c = linked.clone();
+        let stop_watch = tokio::spawn(async move {
+            stop.cancelled().await;
+            linked_c.cancel();
+        });
+        net.set_stop(linked);
+        if let Some(addr) = pin.addr.clone() {
+            net.set_target_addr(addr);
+        }
+        let io = boundary::TokioBoundaryIo(self.inner.dispatcher.budget.clone());
+        let res = boundary::fetch(&net, &io, expected, pin, scope, deadline).await;
+        stop_watch.abort();
+        res
+    }
+
     /// Returns the number of distinct accusations currently recorded for `target`.
     pub fn ban_votes(&self, target: &PeerId) -> usize {
         self.inner.org.lock().unwrap().bans.vote_count(target)
@@ -563,9 +1040,12 @@ impl Transport {
         if !should_send {
             return;
         }
-        if let Ok(kv) = org_doc::encode_ban(&acc) {
+        if let Ok((k, v)) = org_doc::encode_ban(&acc) {
             self.inner.apply_org_fact(OrgFact::Ban(acc));
-            let _ = self.inner.org_writes_tx.try_send(kv);
+            let _ = self
+                .inner
+                .org_writes_tx
+                .try_send(OrgWrite::FireAndForget(k, v));
         }
     }
 
@@ -575,9 +1055,12 @@ impl Transport {
         {
             return;
         }
-        if let Ok(kv) = org_doc::encode_receipt(&receipt) {
+        if let Ok((k, v)) = org_doc::encode_receipt(&receipt) {
             self.inner.apply_org_fact(OrgFact::Receipt(receipt));
-            let _ = self.inner.org_writes_tx.try_send(kv);
+            let _ = self
+                .inner
+                .org_writes_tx
+                .try_send(OrgWrite::FireAndForget(k, v));
         }
     }
 
@@ -589,9 +1072,12 @@ impl Transport {
         {
             return;
         }
-        if let Ok(kv) = org_doc::encode_attestation(&attestation) {
+        if let Ok((k, v)) = org_doc::encode_attestation(&attestation) {
             self.inner.apply_org_fact(OrgFact::Attestation(attestation));
-            let _ = self.inner.org_writes_tx.try_send(kv);
+            let _ = self
+                .inner
+                .org_writes_tx
+                .try_send(OrgWrite::FireAndForget(k, v));
         }
     }
 
@@ -630,6 +1116,7 @@ impl Transport {
         stage_id: u16,
         mut initial: LocalProgress,
     ) -> Result<StageSession> {
+        initial.validate()?;
         let stage = (run_id, stage_id);
         // Serialize registration through task submission with shutdown and
         // retirement of the previous generation. No await under this lock.
@@ -665,7 +1152,7 @@ impl Transport {
         let (tx, table_rx) = watch::channel(table);
         let (publisher, mut local) = watch::channel(initial.clone());
         let control = StageControl::new(initial, publisher);
-        let (health, status) = watch::channel(true);
+        let (health_tx, health_rx) = watch::channel(StageHealth::Starting);
         let (rev_tx, rev_rx) = watch::channel(0u64);
         let inner = self.inner.clone();
         let cancel = inner.root.child_token();
@@ -677,27 +1164,34 @@ impl Transport {
             ActiveStage {
                 generation,
                 control: control.clone(),
+                commit_lock: Arc::new(Mutex::new(())),
             },
         );
         let task = self.inner.subscriptions.spawn(async move {
             tokio::select! {
                 biased;
-                _ = stop.cancelled() => Ok(()),
+                _ = stop.cancelled() => {
+                    health_tx.send_replace(StageHealth::Closed);
+                    rev_task.send_modify(|v| *v = v.wrapping_add(1));
+                    Ok(())
+                }
                 res = async {
                     for retry in 0..=3 {
                         if retry > 0 {
+                            health_tx.send_replace(StageHealth::Retrying);
+                            rev_task.send_modify(|v| *v = v.wrapping_add(1));
                             sleep(Duration::from_millis(250 << (retry - 1))).await;
                         }
                         let seeds = inner.seeds.lock().unwrap().keys().copied().collect::<Vec<_>>();
                         let result = async {
                             let topic = inner.gossip.subscribe(inner.invite.stage_topic(stage_id), seeds).await?;
-                            health.send_replace(true);
+                            health_tx.send_replace(StageHealth::Live);
                             rev_task.send_modify(|v| *v = v.wrapping_add(1));
                             gossip::announce(&inner, topic, stage, generation, &mut local, &tx, &rev_task).await
                         }.await;
-                        health.send_replace(false);
-                        rev_task.send_modify(|v| *v = v.wrapping_add(1));
                         if retry == 3 {
+                            health_tx.send_replace(StageHealth::Failed);
+                            rev_task.send_modify(|v| *v = v.wrapping_add(1));
                             return result.context("stage discovery failed after three retries");
                         }
                     }
@@ -712,7 +1206,7 @@ impl Transport {
             generation,
             table_rx,
             rev_rx,
-            status,
+            health_rx,
             control,
             sentinel,
             task: Some(task),
@@ -720,32 +1214,40 @@ impl Transport {
         })
     }
 
-    /// Cancels admission once. All callers wait for the same cleanup task and
-    /// outcome, even if an earlier waiter was cancelled or exceeded its timeout.
-    pub async fn shutdown(&self) -> Result<()> {
-        let mut done = self
-            .inner
+    fn start_shutdown(&self) -> Shutdown {
+        self.inner
             .shutdown
             .get_or_init(|| {
                 let inner = self.inner.clone();
-                {
+                let boundary_svc = {
                     let active = inner.active_generations.lock().unwrap();
                     inner.root.cancel();
                     inner.subscriptions.close();
                     inner.dispatcher.stop.cancel();
+                    inner.dispatcher.cancel_followers(None);
                     inner.dispatcher.budget.stop_admission();
                     for stage in active.values() {
                         stage.control.cancel_pending(inner.origin.elapsed());
                     }
+                    inner.boundary_service.lock().unwrap().take()
+                };
+                if let Some(ref svc) = boundary_svc {
+                    svc.stop.cancel();
+                    svc.tasks.close();
                 }
                 let org = inner.org_task.lock().unwrap().take();
                 let relay_server = inner.relay_server.lock().unwrap().take();
                 let (tx, rx) = watch::channel(None);
                 tokio::spawn(async move {
-                    let (router, _, _, worker) = tokio::join!(
+                    let (router, _, _, _, worker) = tokio::join!(
                         inner.router.shutdown(),
                         inner.subscriptions.wait(),
                         inner.dispatcher.budget.close(),
+                        async {
+                            if let Some(svc) = boundary_svc {
+                                svc.tasks.wait().await;
+                            }
+                        },
                         async {
                             if let Some(h) = org {
                                 h.await?;
@@ -765,7 +1267,13 @@ impl Transport {
                 });
                 rx
             })
-            .clone();
+            .clone()
+    }
+
+    /// Cancels admission once. All callers wait for the same cleanup task and
+    /// outcome, even if an earlier waiter was cancelled or exceeded its timeout.
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut done = self.start_shutdown();
         let outcome = timeout(Duration::from_secs(5), done.wait_for(Option::is_some))
             .await
             .context("network cleanup timed out")?
@@ -773,6 +1281,214 @@ impl Transport {
             .clone()
             .unwrap();
         outcome.map_err(anyhow::Error::msg)
+    }
+
+    /// Awaits durable completion of the shared shutdown task without returning early (P1.8).
+    pub(crate) async fn wait_closed(&self) -> Result<()> {
+        let mut done = self.start_shutdown();
+        let outcome = done
+            .wait_for(Option::is_some)
+            .await
+            .context("network cleanup task terminated")?
+            .clone()
+            .unwrap();
+        outcome.map_err(anyhow::Error::msg)
+    }
+}
+
+#[derive(Clone)]
+struct DeferredBoundaryProtocol {
+    weak_slot: Arc<OnceLock<std::sync::Weak<TransportInner>>>,
+    service_slot: Arc<Mutex<Option<Arc<boundary::RegisteredBoundaryService>>>>,
+    admission: Arc<boundary::BulkAdmission>,
+    connections: Arc<Mutex<HashMap<PeerId, Vec<Connection>>>>,
+    limits: BoundaryLimits,
+}
+
+impl std::fmt::Debug for DeferredBoundaryProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoundaryProtocol")
+    }
+}
+
+impl ProtocolHandler for DeferredBoundaryProtocol {
+    async fn accept(&self, c: Connection) -> Result<(), AcceptError> {
+        let Some(weak) = self.weak_slot.get() else {
+            return Ok(());
+        };
+        let proto = boundary::BoundaryProtocol {
+            weak: weak.clone(),
+            service_slot: self.service_slot.clone(),
+            admission: self.admission.clone(),
+            connections: self.connections.clone(),
+            limits: self.limits,
+        };
+        proto.accept(c).await
+    }
+}
+
+/// Endpoint-scoped `BoundaryNet` adapter over Iroh QUIC (`BOUNDARY_ALPN`).
+#[derive(Clone)]
+pub(super) struct IrohBoundaryNet {
+    inner: Arc<TransportInner>,
+    admission: Arc<boundary::BulkAdmission>,
+    limits: BoundaryLimits,
+    stop: CancellationToken,
+    target_addr: Option<EndpointAddr>,
+}
+
+impl IrohBoundaryNet {
+    pub(super) fn new(
+        inner: Arc<TransportInner>,
+        admission: Arc<boundary::BulkAdmission>,
+        limits: BoundaryLimits,
+    ) -> Self {
+        let stop = inner.root.clone();
+        Self {
+            inner,
+            admission,
+            limits,
+            stop,
+            target_addr: None,
+        }
+    }
+
+    pub(super) fn set_stop(&mut self, stop: CancellationToken) {
+        self.stop = stop;
+    }
+
+    fn set_target_addr(&mut self, addr: EndpointAddr) {
+        self.target_addr = Some(addr);
+    }
+}
+
+impl StreamTransport for IrohBoundaryNet {
+    type Send = IrohSend;
+    type Recv = IrohRecv;
+
+    fn peer_id(&self) -> PeerId {
+        *self.inner.router.endpoint().id().as_bytes()
+    }
+
+    async fn open_bi(&self, peer: PeerId) -> Result<(IrohSend, IrohRecv)> {
+        ensure!(
+            !self.stop.is_cancelled()
+                && !self.inner.root.is_cancelled()
+                && !self.inner.is_banned(&peer),
+            "transport stopped or peer banned"
+        );
+        let addr = if let Some(addr) = self
+            .target_addr
+            .as_ref()
+            .filter(|a| *a.id.as_bytes() == peer)
+        {
+            addr.clone()
+        } else {
+            let fact = self
+                .observer(peer)
+                .ok_or_else(|| anyhow::anyhow!("missing observer address for boundary dial"))?;
+            org_doc::validate_observer_ticket(&fact.record, self.inner.internet)?
+                .ok_or_else(|| anyhow::anyhow!("observer not serving"))?
+        };
+        let conn = self
+            .inner
+            .router
+            .endpoint()
+            .connect(addr, BOUNDARY_ALPN)
+            .await?;
+        // Register outbound boundary connection so `enforce_ban` terminates it immediately (P0.3).
+        {
+            let mut conns = self.inner.boundary_conns.lock().unwrap();
+            if self.stop.is_cancelled()
+                || self.inner.root.is_cancelled()
+                || self.inner.is_banned(&peer)
+            {
+                conn.close(ERR_BANNED, b"ineligible");
+                anyhow::bail!("transport stopped or peer banned during boundary connect");
+            }
+            let list = conns.entry(peer).or_default();
+            list.retain(|existing| existing.close_reason().is_none());
+            list.push(conn.clone());
+        }
+        let (tx, rx) = conn.open_bi().await?;
+        Ok((IrohSend(tx), IrohRecv(rx)))
+    }
+}
+
+impl Organization for IrohBoundaryNet {
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        self.inner.is_banned(peer)
+    }
+
+    fn accuse(&self, acc: Accusation) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .accuse(acc);
+    }
+
+    fn record_work_receipt(&self, receipt: WorkReceipt) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .record_work_receipt(receipt);
+    }
+
+    fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .attest_work_receipt(attestation);
+    }
+}
+
+impl ObserverOrg for IrohBoundaryNet {
+    type DirWatch = watch::Receiver<u64>;
+
+    fn directory_watch(&self) -> Self::DirWatch {
+        self.inner.dir_tx.subscribe()
+    }
+
+    fn observer(&self, peer: PeerId) -> Option<ObserverFact> {
+        self.inner.org.lock().unwrap().observers.get(&peer).cloned()
+    }
+
+    async fn publish_observer(&self, row: ObserverRecordV1) -> Result<DocOrder> {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .publish_observer(row)
+        .await
+    }
+}
+
+impl boundary::BoundaryNet for IrohBoundaryNet {
+    fn boundary_limits(&self) -> &BoundaryLimits {
+        &self.limits
+    }
+
+    fn boundary_stop(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
+    fn ban_watch(&self) -> watch::Receiver<BTreeSet<PeerId>> {
+        self.inner.bans_tx.subscribe()
+    }
+
+    fn budget(&self) -> &budget::ByteBudget {
+        &self.inner.dispatcher.budget
+    }
+
+    fn bulk_admission(&self) -> &Arc<boundary::BulkAdmission> {
+        &self.admission
+    }
+
+    fn make_request(&self, body: RequestBody) -> Result<BoundaryRequest> {
+        sign_request(&self.inner.invite.key, body)
+    }
+
+    fn verify_request(&self, remote: PeerId, req: &BoundaryRequest) -> Result<Digest> {
+        verify_request_proof(&self.inner.invite.key, remote, self.peer_id(), req)
     }
 }
 
@@ -783,7 +1499,7 @@ pub struct StageSession {
     generation: u64,
     table_rx: watch::Receiver<ProgressTable<EndpointAddr>>,
     rev_rx: watch::Receiver<u64>,
-    status: watch::Receiver<bool>,
+    health_rx: watch::Receiver<StageHealth>,
     control: StageControl,
     sentinel: Arc<Mutex<SentinelGate>>,
     task: Option<JoinHandle<Result<()>>>,
@@ -837,21 +1553,63 @@ impl StageSession {
         self.transport.peer_id()
     }
 
+    /// Pipeline stage identifier (`0..stage_count`).
+    pub fn stage_id(&self) -> u16 {
+        self.stage.1
+    }
+
     /// Independent publisher held by the model owner.
     pub fn control(&self) -> StageControl {
         self.control.clone()
     }
 
+    /// Current subscription health state.
+    pub fn health(&self) -> StageHealth {
+        if self.cancel.is_cancelled() {
+            return StageHealth::Closed;
+        }
+        *self.health_rx.borrow()
+    }
+
     /// Discovery failed or is being restarted.
     pub fn degraded(&self) -> bool {
-        self.cancel.is_cancelled()
-            || !*self.status.borrow()
-            || self.task.as_ref().is_none_or(|t| t.is_finished())
+        matches!(
+            self.health(),
+            StageHealth::Retrying | StageHealth::Failed | StageHealth::Closed
+        ) || self.task.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Waits until the gossip topic subscription reaches [`StageHealth::Live`] or fails.
+    pub async fn wait_ready(&self, wait: Duration) -> Result<()> {
+        let mut rx = self.health_rx.clone();
+        timeout(wait, async {
+            loop {
+                let state = *rx.borrow_and_update();
+                match state {
+                    StageHealth::Live => return Ok(()),
+                    StageHealth::Failed | StageHealth::Closed => {
+                        anyhow::bail!("stage {} failed during startup ({state:?})", self.stage.1)
+                    }
+                    StageHealth::Starting | StageHealth::Retrying => {
+                        if rx.changed().await.is_err() {
+                            anyhow::bail!("stage {} health channel closed", self.stage.1);
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("stage {} subscription timed out", self.stage.1))?
+    }
+
+    /// Clones a watch firing on every membership, health, or ban update.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.rev_rx.clone()
     }
 
     /// Current live, eligible, non-banned remote identities and totals.
     pub fn remotes(&self) -> Remotes {
-        if self.degraded() {
+        if self.health() != StageHealth::Live {
             return Remotes::default();
         }
         Remotes::from_table(&self.table_rx.borrow(), self.transport.elapsed(), |p| {
@@ -893,6 +1651,9 @@ impl StageSession {
 
     /// Returns a due successor, bypassing singleton and stale triggers.
     pub fn due(&self, threshold: u64, interval: Duration, drain: bool) -> Result<Option<u64>> {
+        if self.health() != StageHealth::Live {
+            return Ok(None);
+        }
         let remote = self.remotes();
         self.control.change(|s| {
             s.should_seek_round(self.transport.elapsed(), remote, threshold, interval, drain)
@@ -909,7 +1670,13 @@ impl StageSession {
         limits: RoundLimits,
     ) -> Result<Option<GroupOffer>> {
         let p = self.control.progress();
-        if self.live_remote_trainers() == 0 || p.ghost {
+        let remotes = self.remotes();
+        let has_partner = match p.mode {
+            AveragingMode::Normal => !remotes.ids.is_empty() || !remotes.observers.is_empty(),
+            AveragingMode::Client => !remotes.ids.is_empty(),
+            AveragingMode::Observer => remotes.seeks.iter().any(|(_, r)| *r == round),
+        };
+        if !has_partner || p.ghost {
             return Ok(None);
         }
         let req = JoinGroupReq {
@@ -948,6 +1715,7 @@ impl StageSession {
             net,
             stage: self.stage,
             generation: self.generation,
+            mode: p.mode,
             sentinel: self.sentinel.clone(),
             cancel: self.cancel.child_token(),
         }))
@@ -959,16 +1727,26 @@ impl StageSession {
             transport: self.transport.clone(),
             table_rx: self.table_rx.clone(),
             rev_rx: self.rev_rx.clone(),
-            status: self.status.clone(),
+            health_rx: self.health_rx.clone(),
             control: self.control.clone(),
         }
     }
 
-    /// Serialize invalidation with token freeze and model application.
+    /// Serialize invalidation with token freeze and per-stage model application (P1.5).
     fn invalidate(&self) {
         let inner = &self.transport.inner;
-        let _active = inner.active_generations.lock().unwrap();
-        self.cancel.cancel();
+        let commit_lock = {
+            let active = inner.active_generations.lock().unwrap();
+            self.cancel.cancel();
+            inner.dispatcher.cancel_followers(Some(self.stage));
+            active
+                .get(&self.stage)
+                .filter(|s| s.generation == self.generation)
+                .map(|s| s.commit_lock.clone())
+        };
+        if let Some(lock) = commit_lock {
+            let _guard = lock.lock().unwrap();
+        }
         self.control.cancel_pending(inner.origin.elapsed());
     }
 
@@ -988,7 +1766,7 @@ struct IrohNet {
     transport: Transport,
     table_rx: watch::Receiver<ProgressTable<EndpointAddr>>,
     rev_rx: watch::Receiver<u64>,
-    status: watch::Receiver<bool>,
+    health_rx: watch::Receiver<StageHealth>,
     control: StageControl,
 }
 
@@ -1016,41 +1794,80 @@ impl StreamTransport for IrohNet {
         let conn = if let Some(c) = cached {
             c
         } else {
-            let mut table = self.table_rx.clone();
-            let target = loop {
-                ensure!(
-                    self.is_active() && !inner.is_banned(&id),
-                    "stage closed or peer banned"
-                );
-                if let Some(a) = table
-                    .borrow_and_update()
-                    .address(self.transport.elapsed(), &id)
-                    .cloned()
-                {
-                    break a;
+            // Single-flight per-peer dial lock so concurrent stages reuse one QUIC connection (P1.6).
+            let dial_lock = {
+                let mut map = inner.dialing.lock().unwrap();
+                if map.len() >= 512 {
+                    map.retain(|_, v| Arc::strong_count(v) > 1);
                 }
-                table.changed().await?;
+                map.entry(id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
             };
-            let conn = inner.router.endpoint().connect(target, SPARTA_ALPN).await?;
-            // Synchronized post-dial ban check + outbound connection registration (P0.7).
-            let mut conns = inner.outbound_conns.lock().unwrap();
-            if !self.is_active() || inner.is_banned(&id) {
-                conn.close(ERR_BANNED, b"ineligible");
-                anyhow::bail!("stage closed or peer banned during connect");
-            }
-            conns.retain(|_, c| c.close_reason().is_none());
-            if let Some(existing) = conns.get(&id) {
-                if conn.stable_id() != existing.stable_id() {
-                    conn.close(VarInt::from_u32(0), b"redundant");
-                }
-                existing.clone()
+            let _dial_guard = dial_lock.lock().await;
+            if let Some(existing) = inner
+                .outbound_conns
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|c| c.close_reason().is_none())
+                .cloned()
+            {
+                existing
             } else {
-                if conns.len() >= 256 {
-                    conn.close(VarInt::from_u32(1), b"at capacity");
-                    anyhow::bail!("outbound connection limit");
+                let mut table = self.table_rx.clone();
+                let eid = EndpointId::from_bytes(&id).ok();
+                let target = loop {
+                    ensure!(
+                        self.is_active() && !inner.is_banned(&id),
+                        "stage closed or peer banned"
+                    );
+                    // Resolve deterministically: current stage -> sibling stage routes -> seeds (P1.6).
+                    if let Some(a) = table
+                        .borrow_and_update()
+                        .address(self.transport.elapsed(), &id)
+                        .cloned()
+                    {
+                        break a;
+                    }
+                    if let Some(eid) = eid {
+                        if let Some(a) = inner
+                            .routes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|((_, pid), _)| *pid == eid)
+                            .min_by_key(|((sk, _), _)| *sk)
+                            .map(|(_, a)| a.clone())
+                        {
+                            break a;
+                        }
+                        if let Some(a) = inner.seeds.lock().unwrap().get(&eid).cloned() {
+                            break a;
+                        }
+                    }
+                    table.changed().await?;
+                };
+                let conn = inner.router.endpoint().connect(target, SPARTA_ALPN).await?;
+                let mut conns = inner.outbound_conns.lock().unwrap();
+                if !self.is_active() || inner.is_banned(&id) {
+                    conn.close(ERR_BANNED, b"ineligible");
+                    anyhow::bail!("stage closed or peer banned during connect");
                 }
-                conns.insert(id, conn.clone());
-                conn
+                conns.retain(|_, c| c.close_reason().is_none());
+                if let Some(existing) = conns.get(&id) {
+                    if conn.stable_id() != existing.stable_id() {
+                        conn.close(VarInt::from_u32(0), b"redundant");
+                    }
+                    existing.clone()
+                } else {
+                    if conns.len() >= 256 {
+                        conn.close(VarInt::from_u32(1), b"at capacity");
+                        anyhow::bail!("outbound connection limit");
+                    }
+                    conns.insert(id, conn.clone());
+                    conn
+                }
             }
         };
         let (tx, rx) = conn.open_bi().await?;
@@ -1070,7 +1887,7 @@ impl Membership for IrohNet {
     }
 
     fn remotes(&self) -> Remotes {
-        if !self.is_active() || !*self.status.borrow() {
+        if !self.is_active() || *self.health_rx.borrow() != StageHealth::Live {
             return Remotes::default();
         }
         Remotes::from_table(&self.table_rx.borrow(), self.transport.elapsed(), |p| {
@@ -1084,11 +1901,19 @@ impl Membership for IrohNet {
 
     fn local_cohort(&self, round: u64) -> Option<BTreeSet<PeerId>> {
         if round == 1 && self.transport.inner.invite.seeds.is_empty() {
-            let seeds = self.transport.inner.seeds.lock().unwrap();
+            let seed_ids: Vec<PeerId> = self
+                .transport
+                .inner
+                .seeds
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| *id.as_bytes())
+                .collect();
             let live = self.remotes().ids;
-            (!seeds.is_empty()
-                && seeds.len() == live.len()
-                && seeds.keys().all(|id| live.contains(id.as_bytes())))
+            (!seed_ids.is_empty()
+                && seed_ids.len() == live.len()
+                && seed_ids.iter().all(|id| live.contains(id)))
             .then_some(live)
         } else {
             None
@@ -1157,6 +1982,7 @@ pub struct GroupOffer {
     net: IrohNet,
     stage: StageKey,
     generation: u64,
+    mode: AveragingMode,
     sentinel: Arc<Mutex<SentinelGate>>,
     cancel: CancellationToken,
 }
@@ -1167,6 +1993,11 @@ impl GroupOffer {
         &self.reservation.group
     }
 
+    /// Local averaging mode of this peer for this offer.
+    pub fn mode(&self) -> AveragingMode {
+        self.mode
+    }
+
     /// Freezes tokens and captures the selected values at a single owner boundary.
     pub fn accept(mut self, sparta: &mut Sparta) -> Result<(AcceptedRound, Arc<Snapshot>)> {
         let key = self.group().key();
@@ -1174,25 +2005,32 @@ impl GroupOffer {
         let control = self.guard.control().clone();
         let weight = {
             let active = inner.active_generations.lock().unwrap();
-            ensure!(
-                !self.cancel.is_cancelled()
-                    && Instant::now() < self.reservation.clock.deadline
-                    && active.get(&self.stage).map(|s| s.generation) == Some(self.generation)
-                    && self
-                        .group()
-                        .ordered_peers
-                        .iter()
-                        .all(|(p, _)| !inner.is_banned(p)),
-                "expired, banned or stale stage offer"
-            );
+            if self.cancel.is_cancelled()
+                || Instant::now() >= self.reservation.clock.deadline
+                || active.get(&self.stage).map(|s| s.generation) != Some(self.generation)
+                || self
+                    .group()
+                    .ordered_peers
+                    .iter()
+                    .any(|(p, _)| inner.is_banned(p))
+            {
+                return Err(OfferStaleError("expired, banned or stale stage offer".into()).into());
+            }
             let weight = control.change(|s| s.accept(key))?;
             inner.record_accepted_round(self.stage, key.round);
             weight
         };
+        if self.mode == AveragingMode::Observer {
+            ensure!(weight == 0, "observer accepted nonzero weight");
+        }
         self.guard.disarm();
         let t_clock = self.net.transport.clone();
         let lease = RoundLease::new(control, Arc::new(move || t_clock.elapsed()), None, key);
-        let snapshot = sparta.snapshot(self.group().snapshot_key())?;
+        let snapshot = if self.mode == AveragingMode::Observer {
+            sparta.snapshot_receive_only(self.group().snapshot_key())?
+        } else {
+            sparta.snapshot(self.group().snapshot_key())?
+        };
         Ok((
             AcceptedRound {
                 offer: self,
@@ -1239,6 +2077,7 @@ impl AcceptedRound {
             transport: self.offer.net.transport.clone(),
             stage: self.offer.stage,
             generation: self.offer.generation,
+            mode: self.offer.mode,
             group: self.offer.reservation.group.clone(),
             snapshot,
             weight: self.weight,
@@ -1256,6 +2095,7 @@ pub struct AllReduceOutput {
     transport: Transport,
     stage: StageKey,
     generation: u64,
+    mode: AveragingMode,
     group: Arc<GroupInfo>,
     snapshot: Arc<Snapshot>,
     weight: u64,
@@ -1268,6 +2108,16 @@ impl AllReduceOutput {
     /// Frozen local weight.
     pub fn weight(&self) -> u64 {
         self.weight
+    }
+
+    /// Local averaging mode (`Normal`, `Client`, or `Observer`).
+    pub fn mode(&self) -> AveragingMode {
+        self.mode
+    }
+
+    /// Bound snapshot handle (used by incremental Observer freezes to preserve preimages before apply).
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
 
     /// Agreed roster and ranges.
@@ -1295,14 +2145,31 @@ impl AllReduceOutput {
     /// Rejects stale outputs whose stage subscription has already closed or been
     /// replaced by a newer generation without mutating `sparta` (P0.5).
     pub fn apply(mut self, sparta: &mut Sparta) -> Result<usize> {
-        // Keep the generation pinned until both model and credit have committed.
-        let active = self.transport.inner.active_generations.lock().unwrap();
-        ensure!(
-            !self.cancel.is_cancelled()
-                && active.get(&self.stage).map(|s| s.generation) == Some(self.generation),
-            "stale stage generation"
-        );
-        let n = sparta.apply_chunks(&self.snapshot, self.group.snapshot_key(), &self.means)?;
+        // Locate this generation's dedicated commit lock under `active_generations`,
+        // then drop the global map mutex BEFORE scattering tensors so sibling stage
+        // gossip and shutdown are never blocked by device apply (P1.5).
+        let commit_lock = {
+            let active = self.transport.inner.active_generations.lock().unwrap();
+            let entry = active
+                .get(&self.stage)
+                .filter(|s| s.generation == self.generation)
+                .ok_or_else(|| anyhow::anyhow!("stale stage generation"))?;
+            ensure!(!self.cancel.is_cancelled(), "stale stage generation");
+            entry.commit_lock.clone()
+        };
+        let _commit_guard = commit_lock.lock().unwrap();
+        ensure!(!self.cancel.is_cancelled(), "stale stage generation");
+        let kind = if self.mode == AveragingMode::Observer {
+            ApplyKind::ReplaceSelected
+        } else {
+            ApplyKind::DelayedCorrection
+        };
+        let n = sparta.apply_chunks_with(
+            &self.snapshot,
+            self.group.snapshot_key(),
+            &self.means,
+            kind,
+        )?;
         self.lease.finish(n > 0)?;
         Ok(n)
     }

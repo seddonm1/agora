@@ -136,6 +136,11 @@ fn inspect_shard(path: PathBuf) -> Result<(Shard, usize, blake3::Hash)> {
     Ok((shard, rows, digest.finalize()))
 }
 impl CorpusIndex {
+    /// Returns the content-addressed 32-byte corpus digest.
+    pub fn corpus_id(&self) -> [u8; 32] {
+        *self.id.as_bytes()
+    }
+
     /// Validates schema and row counts before any model access.
     pub fn inspect(path: &Path) -> Result<Self> {
         let paths = discover_parquet_files(path)?;

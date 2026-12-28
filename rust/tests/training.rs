@@ -241,10 +241,10 @@ fn stream_parquet_and_train_local_pair() -> Result<()> {
         #[cfg(feature = "test-hooks")]
         {
             let other = rounds.iter().find(|r| r["peer"] != peer).unwrap();
-            let pre = |id: &str| fs::read(dir.path().join(format!("{id}-1.pre")));
+            let pre = |id: &str| fs::read(dir.path().join(format!("{id}-s0-1.pre")));
             let a = pre(&peer)?;
             let b = pre(&other["peer"])?;
-            let post = fs::read(dir.path().join(format!("{peer}-1.post")))?;
+            let post = fs::read(dir.path().join(format!("{peer}-s0-1.post")))?;
             assert_eq!(
                 blake3::hash(bytemuck::cast_slice(snapshot.values()))
                     .as_bytes()
@@ -395,6 +395,125 @@ fn retirement_drains_before_report() -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Fast CI multi-stage (`pipeline_stages: 2`) local pair test using `ToyCausalLm`
+/// (zero 275M weight download required) plus offline `agora-server plan` verification.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_two_stage_local_pair_and_offline_plan() -> Result<()> {
+    use agora_server::{core::RunPlanV1, models::toy::ToyCausalLm};
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120)
+        .map(|i| {
+            Some(format!(
+                "abcd efgh ijkl mnop {}",
+                (b'a' + (i % 15) as u8) as char
+            ))
+        })
+        .collect();
+    support::parquet(
+        &parquet,
+        "toy",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )?;
+
+    let cfg_path = dir.path().join("toy_s2.json");
+    let out_dir = dir.path().join("out");
+    let plan_path = dir.path().join("run_plan.json");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "steps": 2,
+                "sync_every": 1,
+                "batch": 1,
+                "context": 4,
+                "threads": 2,
+                "device": "cpu",
+                "wire_precision": "fp32",
+                "startup_timeout_secs": 60
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+
+    // 1. Offline `agora-server plan` generates a valid RunPlanV1 without networking.
+    let plan_out = watchdog::run(
+        Command::new(BINARY)
+            .args(["plan", "--config"])
+            .arg(&cfg_path)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&plan_path),
+        Duration::from_secs(30),
+    )?;
+    ensure!(
+        plan_out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan = RunPlanV1::from_json_bytes(&fs::read(&plan_path)?)?;
+    assert_eq!(plan.split, Split::Balanced { stages: 2 });
+    let verified = agora_server::core::server::descriptor::verify_plan(&toy, plan)?;
+    assert_eq!(verified.pipeline.stage_count(), 2);
+
+    // 2. `agora-server train --local 2` completes S=2 exchanges on BOTH stages 0 and 1.
+    let res = watchdog::run(
+        Command::new(BINARY)
+            .args(["train", "--local", "2", "--config"])
+            .arg(&cfg_path)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&out_dir),
+        Duration::from_secs(60),
+    )?;
+    let log = String::from_utf8(res.stdout)?;
+    let err = String::from_utf8(res.stderr)?;
+    assert!(!log.contains("invite=") && !err.contains("invite="));
+    ensure!(res.status.success(), "toy S=2 local failed:\n{err}\n{log}");
+
+    // Verify both stage 0 and stage 1 completed Full exchanges on both peers.
+    let s0_full = log
+        .lines()
+        .filter(|l| l.starts_with("round=") && l.contains("stage=0 ") && l.contains("outcome=Full"))
+        .count();
+    let s1_full = log
+        .lines()
+        .filter(|l| l.starts_with("round=") && l.contains("stage=1 ") && l.contains("outcome=Full"))
+        .count();
+    assert!(s0_full >= 2, "expected stage 0 Full exchanges:\n{log}");
+    assert!(s1_full >= 2, "expected stage 1 Full exchanges:\n{log}");
+
+    // Verify both peers saved canonical checkpoints reloadable as S=1.
+    let saved = fs::read_dir(&out_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(saved.len(), 2);
+    let p1 = toy.pipeline(&Split::Balanced { stages: 1 })?;
+    let assets = toy.verify_assets(&model_dir)?;
+    for entry in saved {
+        let loaded = toy.load(
+            &assets,
+            &p1,
+            LoadScope::Full,
+            CheckpointSource::Full(&entry.path()),
+            Device::Cpu,
+        )?;
+        assert_eq!(loaded.stages.len(), 1);
     }
     Ok(())
 }

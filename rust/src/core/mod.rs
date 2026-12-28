@@ -1,18 +1,27 @@
-//! Train a local model, optionally exchanging sparse updates with peers.
+//! Train a local model, optionally exchanging sparse updates with peers across
+//! one or more pipeline stages, or observe a cluster on CPU and serve immutable
+//! streaming checkpoints.
 //!
-//! Run a [`TrainingConfig`] with a callback to observe [`Progress`]. The
-//! caller supplies an invite directly and decides how to share its own.
+//! Run a [`TrainingConfig`] or [`ObserverConfig`] with a callback to observe
+//! [`Progress`]. The caller supplies an invite directly and decides how to share
+//! its own.
 
 mod progress;
 pub use progress::{Progress, RoundOutcome};
-pub use server::runtime::{Participation, TrainingConfig};
+pub use server::{
+    bootstrap::BootstrapFromObserver,
+    descriptor::{RunIdentity, RunInputs, RunPlanV1},
+    observer::ObserverConfig,
+    runtime::{Participation, TrainOptions, TrainingConfig},
+};
 
 pub mod all_reduce {
     //! Application packet framing above the partitioned reduction.
     pub mod partition;
 }
 pub mod averaging {
-    //! Asynchronous snapshot exchange.
+    //! Asynchronous multi-stage snapshot exchange.
+    pub(crate) mod coordinator;
     pub mod state_averager_sparta;
 }
 pub mod optimization {
@@ -20,9 +29,12 @@ pub mod optimization {
     pub mod optimizer_sparta_async_nstep;
 }
 pub mod server {
-    //! Each participant runs the same peer runtime.
+    //! Each participant runs a peer trainer or CPU Full Observer runtime.
+    pub mod bootstrap;
     pub mod descriptor;
     pub mod device;
+    pub mod observer;
     pub(crate) mod owner;
     pub mod runtime;
+    pub(crate) mod snapshot;
 }

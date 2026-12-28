@@ -1,10 +1,16 @@
 # Agora server for Rust
 
-Each trainer runs one FP32 [OLMicro 275M](https://huggingface.co/allenai/olmicro-275m-base)
-model, one AdamW optimizer and an independent producer of token windows.
-Trainers can exchange sparse corrections while they continue taking local
-steps. Stage 0 uses a process-wide Iroh endpoint, signed gossip and ephemeral
-groups of trusted invite holders. Rust and Python use different protocols.
+Each trainer runs an FP32 causal language model (default
+[OLMicro 275M](https://huggingface.co/allenai/olmicro-275m-base)) partitioned
+into `S >= 1` independent pipeline stages, one AdamW optimizer per stage, and
+an independent producer of token windows. Trainers exchange sparse corrections
+concurrently across all stages while continuing local steps. Optional CPU-only
+**Full Observers** (`agora-server observe`) follow all stages via zero-weight
+`FollowOpen` pull streams, publish `observer/<peer>` watermarks to `iroh-docs`,
+serve streaming `agora/boundary/2` checkpoints for late joiners, and write
+canonical FP32 safetensors checkpoints. Each node shares one process-wide Iroh
+endpoint, signed per-stage gossip, an `iroh-docs` organization replica, and an
+optional embedded relay. Rust and Python use different protocols.
 
 ## A two-worker smoke run
 
@@ -56,17 +62,29 @@ SPARTA metadata construction took 3 ms per worker and the first masks took
 | `--data PATH` | Parquet file or directory, default `data` |
 | `--out DIR` | Publication directory, default `runs/olmicro` |
 | `--config FILE` | Strict JSON up to 1 MiB |
+| `--write-run-plan FILE` | Write verified `RunPlanV1` JSON atomically before publishing invite |
 | `--join INVITE` | An `agora4` ticket or `@path`, at most 16,384 bytes before trimming |
 | `--local N` | Launch 2 through 256 loopback processes |
 | `--solo` | Run without an endpoint |
 | `--internet` | Allow public discovery and relays for direct create or join |
 
+Additional top-level commands:
+
+- `agora-server plan --config FILE --data PATH --out RUN_PLAN.json` — computes
+  and writes a verified `RunPlanV1` offline without opening sockets or loading
+  training tensors.
+- `agora-server observe --run-plan RUN_PLAN.json [--config FILE] [--join INVITE] [--out DIR] [--internet]` —
+  runs a CPU-only Full Observer following all `S` pipeline stages, serving
+  streaming `agora/boundary/2` checkpoints, and saving canonical safetensors on
+  schedule and graceful `Ctrl-C`/`SIGTERM` shutdown.
+
 Choose at most one of join, local and solo. Omitting all three creates a
 private group. Direct trainers print a secret ticket. Share it privately with
 trusted participants. In loopback mode every seed needs a loopback IP and
-relays are forbidden. An invite provides discovery only. Each peer loads its
-own initial checkpoint. A late joiner receives no copy of the current masters,
-optimizer or sample position.
+relays are forbidden. An invite provides discovery only. Late joiners load
+their own initial checkpoint unless they explicitly configure a trusted
+`bootstrap_from_observer` peer pin in JSON config to fetch a verified live
+checkpoint over `agora/boundary/2` before joining stages.
 
 CLI paths take precedence. Every JSON field is optional and unknown keys fail.
 The defaults are
@@ -100,13 +118,14 @@ The defaults are
 }
 ```
 
-Any publicly reachable node (such as a hosted VM trainer or future Full
-Observer) can host an in-process `iroh-relay` server by setting
-`"serve_relay": "0.0.0.0:3340"` (and optionally `"relay": "https://relay.example.com"`
-if fronted by TLS) in its JSON `--config`. Quorum-banned peers are automatically
-denied by the in-process relay, and other nodes behind firewalls/NATs connect
-through it by setting `"relay": "https://relay.example.com"` (or
-`"http://<vm-ip>:3340"` on a private network) in their `--config`.
+Any publicly reachable node (such as a hosted VM trainer or Full Observer) can
+host an in-process `iroh-relay` server by setting `"serve_relay"` in its JSON
+`--config` (binding to a wildcard like `"0.0.0.0:3340"` requires an explicit
+public `"relay": "https://relay.example.com"` URL so nodes never advertise an
+unspecified address). Quorum-banned peers are automatically denied by the
+in-process relay, and other nodes behind firewalls/NATs connect through it by
+setting `"relay": "https://relay.example.com"` (or `"http://<vm-ip>:3340"` on a
+private network) in their `--config`.
 
 Both timeouts accept 1 through 86,400 seconds. `bandwidth_mbps` is finite
 and nonnegative. All unspecified capacities get equal shares. With positive

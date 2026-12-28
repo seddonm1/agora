@@ -4,7 +4,7 @@
 use super::*;
 use crate::models::{
     pipeline::{Pipeline, StageDescriptor},
-    spec::{Digest, ModelSpec, StageId},
+    spec::{Digest, ImageStamp, ModelSpec, StageId, StageStamp},
     stage::StageContext,
 };
 use serde::Serialize;
@@ -14,6 +14,8 @@ use std::{
     sync::Arc,
 };
 const MAX_MANIFEST: usize = 1 << 20;
+const MAX_FULL_MANIFEST: usize = 8 << 20;
+const RAW_STREAM_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Trusted metadata identifying an expected stage boundary stream without
 /// needing a live `VarStore` or `Sparta` instance on the receiving side.
@@ -46,7 +48,7 @@ pub struct FullBoundaryManifest {
 
 impl FullBoundaryManifest {
     /// Constructs canonical receiving expectations for every stage `0..S` of `pipeline`
-    /// purely from metadata without allocating destination stores first.
+    /// using a uniform [`BoundaryIdentity`] across all stages.
     pub fn expected(
         pipeline: &Pipeline,
         identity: &BoundaryIdentity,
@@ -70,20 +72,87 @@ impl FullBoundaryManifest {
             stages,
         })
     }
+
+    /// Constructs canonical receiving expectations for every stage `0..S` of `pipeline`
+    /// with independent per-stage applied rounds and parameter versions from `stamp`.
+    pub fn expected_per_stage(
+        pipeline: &Pipeline,
+        run_id: Digest,
+        initial_weights_sha256: Digest,
+        partition_seed: u64,
+        stamp: &ImageStamp,
+        codec: WireCodec,
+        chunk_elems: usize,
+    ) -> Result<Self> {
+        stamp.validate(pipeline.stage_count())?;
+        let mut stages = Vec::with_capacity(usize::from(pipeline.stage_count()));
+        for (desc, st) in pipeline.stages().iter().zip(&stamp.stages) {
+            ensure!(desc.id == st.stage_id, "stage stamp id mismatch");
+            let identity = BoundaryIdentity {
+                run_id,
+                model_digest: initial_weights_sha256,
+                stage_round: st.stage_round,
+                param_version: st.param_version,
+                partition_seed,
+            };
+            stages.push(BoundaryManifestV2::expected(
+                desc,
+                &identity,
+                codec,
+                chunk_elems,
+            )?);
+        }
+        Ok(Self {
+            run_id,
+            pipeline_digest: pipeline.digest(),
+            owner_version: stamp.owner_version,
+            stages,
+        })
+    }
+
+    /// Canonical postcard encoding of this full multi-stage manifest (`<= 8 MiB`).
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        let bytes = postcard::to_allocvec(self)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_FULL_MANIFEST,
+            "oversize full boundary manifest"
+        );
+        Ok(bytes)
+    }
+
+    /// Extracts the coherent [`ImageStamp`] represented by this full manifest.
+    pub fn image_stamp(&self) -> ImageStamp {
+        ImageStamp {
+            owner_version: self.owner_version,
+            stages: self
+                .stages
+                .iter()
+                .map(|m| StageStamp {
+                    stage_id: m.stage_id,
+                    stage_round: m.stage_round,
+                    param_version: m.param_version,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Complete, validated multi-stage set of private staging spools ready for
 /// all-or-nothing installation. Dropping removes every private spool.
 pub struct ValidatedBoundarySet {
     pipeline_digest: Digest,
-    owner_version: u64,
-    stages: Vec<(StageId, ValidatedBoundary)>,
+    stamp: ImageStamp,
+    stages: Vec<(StageStamp, ValidatedBoundary)>,
 }
 
 /// One privately installed replacement stage ready for atomic bundle swap.
 pub struct InstalledStage<T, O> {
     /// Stage identifier (`0..S`).
     pub stage_id: StageId,
+    /// Installed applied SPARTA round watermark for this stage.
+    pub stage_round: u64,
+    /// Installed local parameter version for this stage.
+    pub param_version: u64,
     /// Fresh FP32 `VarStore` populated from the validated boundary stream.
     pub store: nn::VarStore,
     /// Freshly constructed stage module bound to `store`.
@@ -97,7 +166,12 @@ pub struct InstalledStage<T, O> {
 impl ValidatedBoundarySet {
     /// Owner version carried by the validated multi-stage boundary set.
     pub fn owner_version(&self) -> u64 {
-        self.owner_version
+        self.stamp.owner_version
+    }
+
+    /// Complete per-stage stamp carried by the validated multi-stage boundary set.
+    pub fn stamp(&self) -> &ImageStamp {
+        &self.stamp
     }
 
     /// Privately builds, populates, and validates every stage `0..S` (including fresh
@@ -117,6 +191,7 @@ impl ValidatedBoundarySet {
             pipeline.digest() == self.pipeline_digest,
             "boundary set pipeline digest mismatch"
         );
+        self.stamp.validate(pipeline.stage_count())?;
         ensure!(
             self.stages.len() == usize::from(pipeline.stage_count()),
             "boundary set stage count {} != pipeline {}",
@@ -125,12 +200,13 @@ impl ValidatedBoundarySet {
         );
         let meta = model.metadata()?;
         let mut installed = Vec::with_capacity(self.stages.len());
-        for (expected_idx, (stage_id, vb)) in self.stages.into_iter().enumerate() {
+        for (expected_idx, (st, vb)) in self.stages.into_iter().enumerate() {
             ensure!(
-                usize::from(stage_id) == expected_idx,
-                "out-of-order boundary stage {stage_id} at index {expected_idx}"
+                usize::from(st.stage_id) == expected_idx,
+                "out-of-order boundary stage {} at index {expected_idx}",
+                st.stage_id
             );
-            let descriptor = pipeline.stage(stage_id)?.clone();
+            let descriptor = pipeline.stage(st.stage_id)?.clone();
             let ctx = Arc::new(StageContext {
                 descriptor: descriptor.clone(),
                 stage_count: pipeline.stage_count(),
@@ -141,9 +217,11 @@ impl ValidatedBoundarySet {
             let (store, module, sparta) =
                 vb.try_install(device, |root| model.build_stage(root, ctx))?;
             descriptor.validate_store(&store, device)?;
-            let optimizer = build_optimizer(stage_id, &store)?;
+            let optimizer = build_optimizer(st.stage_id, &store)?;
             installed.push(InstalledStage {
-                stage_id,
+                stage_id: st.stage_id,
+                stage_round: st.stage_round,
+                param_version: st.param_version,
                 store,
                 module,
                 sparta,
@@ -291,6 +369,22 @@ impl BoundaryManifestV2 {
     pub fn frame_count(&self) -> u32 {
         self.frame_count
     }
+    /// Canonical postcard bytes of this stage manifest (`<= 1 MiB`).
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        self.bytes()
+    }
+    /// Stage identifier bound into this manifest.
+    pub fn stage_id(&self) -> StageId {
+        self.stage_id
+    }
+    /// Total scalar FP32 element count bound into this manifest.
+    pub fn total_elems(&self) -> u64 {
+        self.total_elems
+    }
+    /// Chunk size bound into this manifest.
+    pub fn chunk_elems(&self) -> usize {
+        self.chunk_elems as usize
+    }
     fn bytes(&self) -> Result<Vec<u8>> {
         let bytes = postcard::to_allocvec(self)?;
         ensure!(bytes.len() <= MAX_MANIFEST, "oversize manifest");
@@ -313,6 +407,88 @@ fn digest(head: &[u8], body: &[u8]) -> blake3::Hash {
 /// Streaming encoder with scratch proportional to the negotiated chunk length.
 pub struct BoundaryWriter;
 impl BoundaryWriter {
+    /// Streams a canonical stage boundary from an owned CPU FP32 slice in bounded
+    /// 64 KiB blocks (used for immutable [`Raw(Fp32)`](WireCodec::Raw) artifacts).
+    pub fn write_from_slice(
+        m: &BoundaryManifestV2,
+        values: &[f32],
+        mut out: impl Write,
+    ) -> Result<()> {
+        ensure!(
+            values.len() as u64 == m.total_elems,
+            "frozen slice length {} != manifest total_elems {}",
+            values.len(),
+            m.total_elems
+        );
+        let bytes = m.bytes()?;
+        out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&bytes)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(&bytes);
+        if m.codec == WireCodec::Raw(WirePrecision::Fp32) {
+            let block_elems = (RAW_STREAM_BLOCK_BYTES / 4).max(1);
+            let mut raw = vec![0u8; block_elems * 4];
+            for i in 0..m.frame_count {
+                let start = (u64::from(i) * u64::from(m.chunk_elems)) as usize;
+                let (_, count) = m.record(i, 0);
+                let encoded_len = 9u32
+                    .checked_add(u32::try_from(count * 4)?)
+                    .context("raw frame length overflow")?;
+                let (head, _) = m.record(i, encoded_len);
+                let mut codec_hdr = [0u8; 9];
+                codec_hdr[0] = 0x06;
+                codec_hdr[1..5].copy_from_slice(&(count as u32).to_le_bytes());
+                codec_hdr[5..9].copy_from_slice(&0u32.to_le_bytes());
+
+                let mut frame_hash = blake3::Hasher::new();
+                frame_hash.update(&head);
+                frame_hash.update(&codec_hdr);
+                out.write_all(&head)?;
+                out.write_all(&codec_hdr)?;
+                hash.update(&head);
+                hash.update(&codec_hdr);
+
+                let slice = &values[start..start + count];
+                for chunk in slice.chunks(block_elems) {
+                    ensure!(
+                        chunk.iter().all(|v| v.is_finite()),
+                        "non-finite FP32 value in frozen stage {}",
+                        m.stage_id
+                    );
+                    let byte_len = chunk.len() * 4;
+                    for (j, &v) in chunk.iter().enumerate() {
+                        raw[j * 4..(j + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    let buf = &raw[..byte_len];
+                    frame_hash.update(buf);
+                    hash.update(buf);
+                    out.write_all(buf)?;
+                }
+                let tag = frame_hash.finalize();
+                out.write_all(tag.as_bytes())?;
+                hash.update(tag.as_bytes());
+            }
+            out.write_all(hash.finalize().as_bytes())?;
+            out.flush()?;
+            return Ok(());
+        }
+        let mut frame = Vec::new();
+        for i in 0..m.frame_count {
+            let start = (u64::from(i) * u64::from(m.chunk_elems)) as usize;
+            let (_, count) = m.record(i, 0);
+            codec::encode_into(&values[start..start + count], m.codec, &mut frame)?;
+            let (head, _) = m.record(i, u32::try_from(frame.len())?);
+            let tag = digest(&head, &frame);
+            for part in [&head[..], &frame, tag.as_bytes()] {
+                out.write_all(part)?;
+                hash.update(part);
+            }
+        }
+        out.write_all(hash.finalize().as_bytes())?;
+        out.flush()?;
+        Ok(())
+    }
+
     /// Writes canonical sorted values, frame digests and a whole-stream trailer.
     pub fn write_to(boundary: &Boundary<'_>, mut out: impl Write) -> Result<()> {
         let _ng = tch::no_grad_guard();
@@ -367,19 +543,33 @@ impl BoundaryReader {
         manifest: &FullBoundaryManifest,
         readers: impl IntoIterator<Item = R>,
     ) -> Result<ValidatedBoundarySet> {
+        ensure!(!manifest.stages.is_empty(), "empty full boundary manifest");
+        let first = &manifest.stages[0];
+        let stamp = manifest.image_stamp();
+        stamp.validate(u16::try_from(manifest.stages.len())?)?;
         let mut iter = readers.into_iter();
         let mut stages = Vec::with_capacity(manifest.stages.len());
         for (idx, stage_manifest) in manifest.stages.iter().enumerate() {
             ensure!(
-                usize::from(stage_manifest.stage_id) == idx,
-                "full boundary manifest stage_id {} != index {idx}",
-                stage_manifest.stage_id
+                usize::from(stage_manifest.stage_id) == idx
+                    && stage_manifest.run_id == manifest.run_id
+                    && stage_manifest.model_digest == first.model_digest
+                    && stage_manifest.partition_seed == first.partition_seed
+                    && stage_manifest.codec == first.codec,
+                "full boundary manifest stage {idx} inconsistent with run/lineage/seed/codec"
             );
             let reader = iter
                 .next()
                 .with_context(|| format!("missing boundary stream for stage {idx}"))?;
             let validated = Self::read_from(stage_manifest, reader)?;
-            stages.push((stage_manifest.stage_id, validated));
+            stages.push((
+                StageStamp {
+                    stage_id: stage_manifest.stage_id,
+                    stage_round: stage_manifest.stage_round,
+                    param_version: stage_manifest.param_version,
+                },
+                validated,
+            ));
         }
         ensure!(
             iter.next().is_none(),
@@ -387,7 +577,7 @@ impl BoundaryReader {
         );
         Ok(ValidatedBoundarySet {
             pipeline_digest: manifest.pipeline_digest,
-            owner_version: manifest.owner_version,
+            stamp,
             stages,
         })
     }
@@ -407,6 +597,64 @@ impl BoundaryReader {
         let mut hash = blake3::Hasher::new();
         hash.update(&manifest);
         let mut spool = tempfile::tempfile()?;
+        if m.codec == WireCodec::Raw(WirePrecision::Fp32) {
+            let mut block = vec![0u8; RAW_STREAM_BLOCK_BYTES];
+            for i in 0..m.frame_count {
+                let mut head = [0; 20];
+                input.read_exact(&mut head)?;
+                let size = u32::from_le_bytes(head[16..].try_into()?);
+                let (expected_head, n) = m.record(i, size);
+                let expected_size = 9u32
+                    .checked_add(u32::try_from(n * 4)?)
+                    .context("raw frame size overflow")?;
+                ensure!(
+                    head == expected_head && size == expected_size,
+                    "invalid raw boundary record"
+                );
+                let mut codec_hdr = [0u8; 9];
+                input.read_exact(&mut codec_hdr)?;
+                codec::validate_header(&codec_hdr, size as usize, n, m.codec)?;
+                let mut frame_hash = blake3::Hasher::new();
+                frame_hash.update(&head);
+                frame_hash.update(&codec_hdr);
+                hash.update(&head);
+                hash.update(&codec_hdr);
+                let mut rem = n * 4;
+                while rem > 0 {
+                    let take = rem.min(RAW_STREAM_BLOCK_BYTES);
+                    let buf = &mut block[..take];
+                    input.read_exact(buf)?;
+                    frame_hash.update(buf);
+                    hash.update(buf);
+                    // Validate finiteness in-place inside the single 64 KiB block without
+                    // allocating a second 64 KiB conversion Vec (P0.4).
+                    for chunk in buf.as_chunks_mut::<4>().0 {
+                        let v = f32::from_le_bytes(*chunk);
+                        ensure!(v.is_finite(), "non-finite FP32 in boundary stream");
+                        *chunk = v.to_ne_bytes();
+                    }
+                    spool.write_all(buf)?;
+                    rem -= take;
+                }
+                let mut tag = [0; 32];
+                input.read_exact(&mut tag)?;
+                ensure!(&tag == frame_hash.finalize().as_bytes(), "bad frame digest");
+                hash.update(&tag);
+            }
+            let mut tag = [0; 32];
+            input.read_exact(&mut tag)?;
+            ensure!(
+                &tag == hash.finalize().as_bytes() && input.read(&mut [0])? == 0,
+                "bad trailer or trailing bytes"
+            );
+            spool.rewind()?;
+            return Ok(ValidatedBoundary {
+                spool,
+                seed: m.partition_seed,
+                layout: m.layout_digest,
+                chunk: m.chunk_elems as usize,
+            });
+        }
         let mut frame = Vec::new();
         let mut values = Vec::new();
         for i in 0..m.frame_count {

@@ -1,4 +1,6 @@
 //! Production Iroh endpoints, signed discovery, cancellation and real QUIC transfers.
+#[cfg(feature = "test-hooks")]
+mod support;
 use agora_server::{
     net::{
         AcceptedRound, AllReduceOutput, GroupOffer, StageSession, Transport,
@@ -1019,6 +1021,7 @@ async fn embedded_iroh_relay_connects_trainers_end_to_end() -> Result<()> {
         relay: None,
         serve_relay: Some("127.0.0.1:0".parse()?),
         sentinel: Default::default(),
+        ..Default::default()
     })
     .await?;
     let relay_url = t0
@@ -1042,6 +1045,7 @@ async fn embedded_iroh_relay_connects_trainers_end_to_end() -> Result<()> {
             relay: Some(relay_url.clone()),
             serve_relay: None,
             sentinel: Default::default(),
+            ..Default::default()
         },
     )
     .await?;
@@ -1113,5 +1117,517 @@ async fn embedded_iroh_relay_connects_trainers_end_to_end() -> Result<()> {
 
     close(p).await?;
     drop((store0, store1));
+    Ok(())
+}
+
+/// End-to-end live Iroh Slice 2C test using `ToyCausalLm` (`S=2`) on four real transports:
+/// 1. Starts CPU Full Observer first as invite seed from a verified `RunPlanV1`.
+/// 2. Joins 2 Full Trainers that train and exchange concurrently on stages 0 and 1.
+/// 3. Verifies Observer follows both stages with zero weight and publishes a post-round
+///    frozen snapshot to `iroh-docs` (`observer/<peer>`).
+/// 4. Joins a 4th late trainer with `BootstrapFromObserver` pinned to that Observer + snapshot,
+///    verifying transactional `agora/boundary/2` bootstrap before stage join.
+/// 5. Gracefully stops the Observer via `CancellationToken` and reloads its canonical
+///    safetensors checkpoint as both `S=1` and `S=2`.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
+    use agora_server::{
+        core::{
+            BootstrapFromObserver, ObserverConfig, Participation, Progress, TrainOptions,
+            TrainingConfig,
+            server::descriptor::{RunInputs, build_run_identity},
+        },
+        data::CorpusIndex,
+        models::{
+            checkpoint::CheckpointSource,
+            pipeline::PipelineSpec,
+            spec::{LoadScope, ModelSpec, Split},
+            toy::ToyCausalLm,
+        },
+        net::{Invite, protocol::sentinel::SentinelConfig},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+
+    let parquet_path = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120)
+        .map(|i| {
+            Some(format!(
+                "abcd efgh ijkl mnop {}",
+                (b'a' + (i % 15) as u8) as char
+            ))
+        })
+        .collect();
+    support::parquet(
+        &parquet_path,
+        "toy",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )?;
+
+    let base_train = TrainingConfig {
+        device: "cpu".parse()?,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: parquet_path.clone(),
+        out: dir.path().join("trainer-out"),
+        steps: 3,
+        sync_every: 1,
+        batch: 1,
+        context: 4,
+        threads: 2,
+        lr: 1e-3,
+        timeout: Duration::from_secs(30),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 1337,
+        sentinel: SentinelConfig::default(),
+    };
+    let corpus_idx = CorpusIndex::inspect(&parquet_path)?;
+    let identity = build_run_identity(
+        &toy,
+        &base_train.split,
+        RunInputs::from_training(&base_train)?,
+        corpus_idx.corpus_id(),
+        assets.metadata().base_weights_sha256,
+        base_train.timeout,
+    )?;
+
+    let obs_stop = CancellationToken::new();
+    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<Progress>();
+    let obs_cfg = ObserverConfig {
+        plan: identity.plan.clone(),
+        model_dir: model_dir.clone(),
+        weights: None,
+        out: dir.path().join("observer-out"),
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        sentinel: SentinelConfig::default(),
+        threads: 2,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        bootstrap_from_observer: None,
+        snapshot_interval: Duration::from_secs(1),
+        save_interval: None,
+        serve_checkpoints: true,
+    };
+    let obs_toy = toy.clone();
+    let obs_stop_clone = obs_stop.clone();
+    let obs_task = tokio::spawn(async move {
+        obs_cfg
+            .run(obs_toy, obs_stop_clone, move |ev| {
+                let _ = obs_tx.send(ev);
+            })
+            .await
+    });
+
+    // Wait for Observer invite + peer ID.
+    let mut ticket = None;
+    let mut obs_peer = None;
+    timeout(Duration::from_secs(20), async {
+        while ticket.is_none() || obs_peer.is_none() {
+            let ev = obs_rx
+                .recv()
+                .await
+                .context("observer channel closed early")?;
+            match ev {
+                Progress::Invite { ticket: t, .. } => ticket = Some(t),
+                Progress::ObserverStarted { peer, .. } => obs_peer = Some(peer),
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let invite = Invite::parse(ticket.as_deref().unwrap())?;
+    let obs_peer = obs_peer.unwrap();
+
+    // Launch 2 Full Trainers joining the Observer's invite.
+    let mut t1_cfg = base_train.clone();
+    t1_cfg.participation = Participation::Join(invite.clone());
+    t1_cfg.out = dir.path().join("t1-out");
+    let mut t2_cfg = base_train.clone();
+    t2_cfg.participation = Participation::Join(invite.clone());
+    t2_cfg.out = dir.path().join("t2-out");
+    t2_cfg.bandwidth_mbps = 50.0;
+
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel::<Progress>();
+    let (t2_tx, mut t2_rx) = mpsc::unbounded_channel::<Progress>();
+    let toy1 = toy.clone();
+    let toy2 = toy.clone();
+    let t1_task = tokio::spawn(async move {
+        t1_cfg
+            .run(toy1, move |ev| {
+                let _ = t1_tx.send(ev);
+            })
+            .await
+    });
+    let t2_task = tokio::spawn(async move {
+        t2_cfg
+            .run(toy2, move |ev| {
+                let _ = t2_tx.send(ev);
+            })
+            .await
+    });
+
+    // Wait for both trainers to finish cleanly.
+    timeout(Duration::from_secs(60), async {
+        t1_task.await??;
+        t2_task.await??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("waiting for t1 and t2 to finish")??;
+
+    // Confirm BOTH trainers completed Full rounds on BOTH stage 0 and stage 1 (P1.17).
+    for (label, rx) in [("t1", &mut t1_rx), ("t2", &mut t2_rx)] {
+        let mut s0_done = 0usize;
+        let mut s1_done = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if let Progress::RoundCompleted {
+                stage,
+                remote_elems,
+                ..
+            } = ev
+                && remote_elems > 0
+            {
+                if stage == 0 {
+                    s0_done += 1;
+                } else if stage == 1 {
+                    s1_done += 1;
+                }
+            }
+        }
+        assert!(
+            s0_done >= 1 && s1_done >= 1,
+            "{label}: s0={s0_done} s1={s1_done}"
+        );
+    }
+
+    // Wait for Observer to publish a post-round frozen snapshot with BOTH stages advanced (min_round >= 1).
+    let (pub_snap_id, pub_stamp) = timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = obs_rx
+                .recv()
+                .await
+                .context("observer closed before SnapshotPublished")?;
+            if let Progress::SnapshotPublished {
+                snapshot_id, stamp, ..
+            } = ev
+                && stamp.min_round() >= 1
+            {
+                return Ok::<_, anyhow::Error>((snapshot_id, stamp));
+            }
+        }
+    })
+    .await
+    .context("waiting for Observer SnapshotPublished with min_round >= 1")??;
+    assert!(pub_stamp.min_round() >= 1);
+
+    // Join a 4th late peer with explicit BootstrapFromObserver pinned to (obs_peer, pub_snap_id).
+    let mut late_cfg = base_train.clone();
+    late_cfg.participation = Participation::Join(invite);
+    late_cfg.steps = 1;
+    late_cfg.timeout = Duration::from_secs(5);
+    late_cfg.out = dir.path().join("late-out");
+    let late_opts = TrainOptions {
+        write_run_plan: None,
+        bootstrap_from_observer: Some(BootstrapFromObserver {
+            peer: obs_peer,
+            snapshot_id: Some(pub_snap_id),
+            timeout: Duration::from_secs(20),
+            min_stage_rounds: None,
+        }),
+    };
+    let (late_tx, mut late_rx) = mpsc::unbounded_channel::<Progress>();
+    timeout(
+        Duration::from_secs(30),
+        late_cfg.run_with_options(toy.clone(), late_opts, move |ev| {
+            let _ = late_tx.send(ev);
+        }),
+    )
+    .await
+    .context("waiting for late peer bootstrap + train")??;
+    let mut saw_bootstrap = false;
+    while let Ok(ev) = late_rx.try_recv() {
+        if let Progress::Bootstrapped {
+            source,
+            snapshot_id,
+            stamp,
+        } = ev
+        {
+            assert_eq!(source, obs_peer);
+            assert_eq!(snapshot_id, pub_snap_id);
+            assert_eq!(stamp, pub_stamp);
+            saw_bootstrap = true;
+        }
+    }
+    assert!(
+        saw_bootstrap,
+        "late peer did not emit Progress::Bootstrapped"
+    );
+
+    // Gracefully shut down Observer and reload its saved canonical safetensors as both S=1 and S=2.
+    obs_stop.cancel();
+    timeout(Duration::from_secs(20), obs_task).await???;
+    let mut obs_saved = None;
+    while let Ok(ev) = obs_rx.try_recv() {
+        if let Progress::Saved(path, _) = ev {
+            obs_saved = Some(path);
+        }
+    }
+    let obs_ckpt = obs_saved.context("observer did not emit Progress::Saved on shutdown")?;
+    assert!(obs_ckpt.is_file());
+    let p1 = toy.pipeline(&Split::Balanced { stages: 1 })?;
+    let p2 = toy.pipeline(&Split::Balanced { stages: 2 })?;
+    let as_s1 = toy.load(
+        &assets,
+        &p1,
+        LoadScope::Full,
+        CheckpointSource::Full(&obs_ckpt),
+        Device::Cpu,
+    )?;
+    let as_s2 = toy.load(
+        &assets,
+        &p2,
+        LoadScope::Full,
+        CheckpointSource::Full(&obs_ckpt),
+        Device::Cpu,
+    )?;
+    let ref_s1 = as_s1.stages[0].store.variables();
+    for st in &as_s2.stages {
+        for (name, t) in st.store.variables() {
+            assert_eq!(
+                Vec::<f32>::try_from(t.view([-1]))?,
+                Vec::<f32>::try_from(ref_s1[&name].view([-1]))?,
+                "reloaded S=2 vs S=1 mismatch on {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies multi-stage (`S=2`) SPARTA + `agora/boundary/2` streaming checkpoint fetch
+/// over an in-process embedded `iroh-relay` (`127.0.0.1:0`), plus clean relay teardown
+/// and port reuse on shutdown.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_two_stage_embedded_relay_and_boundary() -> Result<()> {
+    use agora_server::{
+        models::{
+            pipeline::PipelineSpec,
+            spec::{ImageStamp, LoadScope, Split, StageStamp},
+            toy::ToyCausalLm,
+        },
+        net::{
+            ExpectedBoundary, Invite, TransportOptions, VerifiedDownload,
+            protocol::observer::{ObserverRecordV1, SnapshotSummary},
+            shared_catalog,
+        },
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (toy, assets) = ToyCausalLm::create_fixture(&dir.path().join("toy"))?;
+    let pipeline = toy.pipeline(&Split::Balanced { stages: 2 })?;
+    let run_id = [0x55; 32];
+    let meta = assets.metadata();
+
+    let t_obs = Transport::create_with_options(TransportOptions {
+        internet: false,
+        relay: None,
+        serve_relay: Some("127.0.0.1:0".parse()?),
+        sentinel: Default::default(),
+        ..Default::default()
+    })
+    .await?;
+    let relay_url = t_obs
+        .served_relay_url()
+        .context("observer missing embedded relay URL")?;
+    let relay_port = relay_url.port().context("relay URL missing port")?;
+
+    let s0_obs = t_obs
+        .join_stage(run_id, 0, LocalProgress::observer(100.0))
+        .await?;
+    let s1_obs = t_obs
+        .join_stage(run_id, 1, LocalProgress::observer(100.0))
+        .await?;
+    let invite = Invite::parse(&s0_obs.invite())?;
+
+    // Serve a Toy S=2 FrozenArtifact over `agora/boundary/2` and advertise on `iroh-docs`.
+    let expected = Arc::new(ExpectedBoundary {
+        run_id,
+        pipeline: pipeline.clone(),
+        metadata_digest: meta.digest(),
+        initial_weights_sha256: meta.base_weights_sha256,
+        partition_seed: 1337,
+    });
+    let stamp = ImageStamp {
+        owner_version: 5,
+        stages: vec![
+            StageStamp {
+                stage_id: 0,
+                stage_round: 2,
+                param_version: 3,
+            },
+            StageStamp {
+                stage_id: 1,
+                stage_round: 1,
+                param_version: 2,
+            },
+        ],
+    };
+    let s0_elems: usize = pipeline
+        .stage(0)?
+        .parameters
+        .iter()
+        .map(|p| p.numel().unwrap())
+        .sum();
+    let s1_elems: usize = pipeline
+        .stage(1)?
+        .parameters
+        .iter()
+        .map(|p| p.numel().unwrap())
+        .sum();
+    let s0_vals = vec![0.25f32; s0_elems];
+    let s1_vals = vec![-0.5f32; s1_elems];
+    let catalog = shared_catalog();
+    let permit = catalog.lock().unwrap().try_reserve_generation().unwrap();
+    let art = t_obs.build_frozen_artifact_for_test(
+        &expected,
+        stamp.clone(),
+        &[(0, s0_vals.as_slice()), (1, s1_vals.as_slice())],
+        permit,
+    )?;
+    catalog.lock().unwrap().promote(art.clone());
+    let svc = t_obs.serve_boundaries(catalog.clone())?;
+    t_obs
+        .publish_observer(ObserverRecordV1 {
+            version: 1,
+            peer: t_obs.peer_id(),
+            incarnation: t_obs.incarnation(),
+            sequence: 1,
+            run_id,
+            metadata_digest: meta.digest(),
+            initial_weights_sha256: meta.base_weights_sha256,
+            pipeline_digest: pipeline.digest(),
+            stage_count: 2,
+            serving: true,
+            address: t_obs.endpoint_ticket_bytes(),
+            snapshot: Some(SnapshotSummary {
+                snapshot_id: art.snapshot_id,
+                owner_version: stamp.owner_version,
+                min_round: stamp.min_round(),
+                max_round: stamp.max_round(),
+                stamp_digest: stamp.digest()?,
+                inline: stamp.stages.clone(),
+            }),
+        })
+        .await?;
+
+    // Joiner connects through the embedded relay and fetches both Full and Stage(1) over agora/boundary/2.
+    let t_join = Transport::join_with_options(
+        invite,
+        TransportOptions {
+            internet: false,
+            relay: Some(relay_url),
+            serve_relay: None,
+            sentinel: Default::default(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let pin = timeout(WAIT, async {
+        loop {
+            if let Ok(sel) = t_join.select_snapshot(t_obs.peer_id(), run_id, Some(art.snapshot_id))
+            {
+                return Ok::<_, anyhow::Error>(sel);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    let dl = t_join
+        .fetch_boundary(
+            expected.clone(),
+            pin.clone(),
+            LoadScope::Full,
+            tokio::time::Instant::now() + Duration::from_secs(15),
+        )
+        .await?;
+    let VerifiedDownload::Full(verified) = dl else {
+        anyhow::bail!("expected Full download")
+    };
+    assert_eq!(verified.stamp, stamp);
+    let installed = verified
+        .set
+        .try_install_all(&toy, &pipeline, Device::Cpu, |_, _| Ok(()))?;
+    let mut got0 = vec![0.0f32; s0_elems];
+    let mut got1 = vec![0.0f32; s1_elems];
+    installed[0].sparta.read_canonical_slice(0, &mut got0)?;
+    installed[1].sparta.read_canonical_slice(0, &mut got1)?;
+    assert_eq!(got0, s0_vals);
+    assert_eq!(got1, s1_vals);
+
+    // Also fetch single-stage `LoadScope::Stage(1)` over the same embedded relay (P1.17).
+    let dl_s1 = t_join
+        .fetch_boundary(
+            expected.clone(),
+            pin,
+            LoadScope::Stage(1),
+            tokio::time::Instant::now() + Duration::from_secs(15),
+        )
+        .await?;
+    let VerifiedDownload::Stage {
+        stamp: s1_stamp,
+        stage: s1_validated,
+        ..
+    } = dl_s1
+    else {
+        anyhow::bail!("expected Stage(1) download")
+    };
+    assert_eq!(s1_stamp, stamp.stages[1]);
+    let ctx1 = Arc::new(agora_server::models::stage::StageContext {
+        descriptor: pipeline.stage(1)?.clone(),
+        stage_count: 2,
+        device: Device::Cpu,
+        tokens: meta.tokens.clone(),
+        pipeline_digest: pipeline.digest(),
+    });
+    let (_st1, _mod1, sp1) = s1_validated.try_install(Device::Cpu, |root| {
+        agora_server::models::spec::ModelSpec::build_stage(&toy, root, ctx1)
+    })?;
+    let mut only1 = vec![0.0f32; s1_elems];
+    sp1.read_canonical_slice(0, &mut only1)?;
+    assert_eq!(only1, s1_vals);
+
+    // Tear down everything and confirm the embedded relay TCP port is released cleanly!
+    svc.close().await?;
+    s0_obs.close().await?;
+    s1_obs.close().await?;
+    t_join.shutdown().await?;
+    t_obs.shutdown().await?;
+    assert_eq!(t_obs.budget_metrics().0, 0);
+    assert_eq!(t_join.budget_metrics().0, 0);
+
+    // Rebinding the exact relay port succeeds after shutdown.
+    let rebound = std::net::TcpListener::bind(("127.0.0.1", relay_port))?;
+    drop(rebound);
     Ok(())
 }

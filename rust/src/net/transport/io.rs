@@ -16,6 +16,7 @@ use super::streams::SpartaDispatcher;
 use crate::net::protocol::{
     AveragingMode, GroupId, PeerId,
     ledger::{ReceiptAttestation, WorkReceipt},
+    observer::{DocOrder, ObserverFact, ObserverRecordV1},
     scheduling::Remotes,
     sentinel::Accusation,
 };
@@ -131,6 +132,11 @@ pub trait Membership: Clone + Send + Sync + 'static {
     /// Snapshot of currently live, eligible, non-banned remote trainers and seeks.
     fn remotes(&self) -> Remotes;
 
+    /// Live compatible non-banned Observer receiver peer IDs.
+    fn live_observers(&self) -> BTreeSet<PeerId> {
+        self.remotes().observers
+    }
+
     /// Clones a watch handle that wakes whenever `remotes()` changes.
     fn membership_watch(&self) -> Self::Watch;
 
@@ -167,6 +173,33 @@ pub trait Organization: Clone + Send + Sync + 'static {
 
     /// Publishes a receiver-signed [`ReceiptAttestation`] after receiver-side SENTINEL acceptance.
     fn attest_work_receipt(&self, attestation: ReceiptAttestation);
+}
+
+/// Capability for observing and publishing `observer/<peer>` directory records.
+pub trait ObserverOrg: Organization {
+    /// Watch handle waking whenever the Observer directory or ban table changes.
+    type DirWatch: MembershipWatch;
+
+    /// Clones a directory change watch.
+    fn directory_watch(&self) -> Self::DirWatch;
+
+    /// Looks up the latest verified [`ObserverFact`] for `peer`.
+    fn observer(&self, peer: PeerId) -> Option<ObserverFact>;
+
+    /// Publishes an `observer/<peer>` record with local acknowledgement of its [`DocOrder`].
+    fn publish_observer(
+        &self,
+        row: ObserverRecordV1,
+    ) -> impl Future<Output = Result<DocOrder>> + Send;
+}
+
+/// Capability for bounded synchronous file I/O off Tokio async workers (or inline in DST).
+pub trait BoundaryIo: Clone + Send + Sync + 'static {
+    /// Executes a bounded blocking file operation.
+    fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + Send;
 }
 
 /// Composite stage-scoped network handle driving SPARTA matchmaking and AllReduce.

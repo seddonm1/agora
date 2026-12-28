@@ -3,11 +3,12 @@ use super::{catalog::ModelId, output};
 use agora_server::{
     core::{
         Participation, Progress, TrainingConfig,
-        server::runtime::{Gate, LocalWorker, Startup},
+        server::runtime::{Gate, LocalWorker, Startup, compute_local_cohort_digest},
     },
+    models::spec::Digest,
     net::{
         Transport,
-        protocol::{GroupId, PeerId},
+        protocol::{AveragingMode, GroupId, PeerId, RunId},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,7 +27,10 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
+
 const LIMIT: usize = 1 << 20;
+
 #[derive(Serialize, Deserialize)]
 enum ParentMsg {
     Init {
@@ -39,15 +43,24 @@ enum ParentMsg {
     Bootstrap(Vec<EndpointAddr>),
     Gate(Gate),
 }
+
 #[derive(Serialize, Deserialize)]
 enum WorkerMsg {
     Bound(EndpointAddr, u64),
-    Ready(Vec<PeerId>),
-    Primed(u64),
+    Ready {
+        ids: Vec<PeerId>,
+        stage_count: u16,
+        cohort_digest: Digest,
+    },
+    Primed {
+        tokens: u64,
+        by_stage: Vec<u64>,
+    },
     Progress(Box<Progress>),
     Failed(String),
     Done,
 }
+
 fn frame<T: Serialize>(message: &T) -> Result<Vec<u8>> {
     let body = postcard::to_allocvec(message)?;
     ensure!(body.len() <= LIMIT, "private frame too large");
@@ -55,6 +68,7 @@ fn frame<T: Serialize>(message: &T) -> Result<Vec<u8>> {
     buf.extend(body);
     Ok(buf)
 }
+
 async fn read<T: DeserializeOwned>(input: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let n = input.read_u32_le().await? as usize;
     ensure!((1..=LIMIT).contains(&n), "invalid private frame length");
@@ -64,6 +78,7 @@ async fn read<T: DeserializeOwned>(input: &mut (impl AsyncRead + Unpin)) -> Resu
     ensure!(trailing.is_empty(), "trailing private frame");
     Ok(value)
 }
+
 fn send(msg: WorkerMsg) -> Result<()> {
     let data = frame(&msg)?;
     let mut out = io::stdout().lock();
@@ -71,6 +86,7 @@ fn send(msg: WorkerMsg) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+
 pub(super) async fn worker() -> Result<()> {
     let mut input = tokio::io::stdin();
     let ParentMsg::Init {
@@ -87,7 +103,9 @@ pub(super) async fn worker() -> Result<()> {
         (2..=256).contains(&count)
             && index < count
             && !cfg.internet
-            && matches!(cfg.participation,Participation::Create(n) if n==count),
+            && cfg.relay.is_none()
+            && cfg.serve_relay.is_none()
+            && matches!(cfg.participation, Participation::Create(n) if n == count),
         "invalid worker initialization"
     );
     model.validate(&cfg)?;
@@ -138,8 +156,16 @@ pub(super) async fn worker() -> Result<()> {
     let responses = async {
         while let Some(msg) = events.recv().await {
             send(match msg {
-                Startup::Ready(ids) => WorkerMsg::Ready(ids),
-                Startup::Primed(tokens) => WorkerMsg::Primed(tokens),
+                Startup::Ready {
+                    ids,
+                    stage_count,
+                    cohort_digest,
+                } => WorkerMsg::Ready {
+                    ids,
+                    stage_count,
+                    cohort_digest,
+                },
+                Startup::Primed { tokens, by_stage } => WorkerMsg::Primed { tokens, by_stage },
             })?;
         }
         std::future::pending::<Result<()>>().await
@@ -190,43 +216,68 @@ pub(super) async fn worker() -> Result<()> {
         }
     });
     tokio::select! {
-        result=training=>{
-            if let Err(err)=result{
-                // An outstanding stdin read can outlive the runtime future.
-                // Notify the supervisor before it starts waiting on our exit.
+        result = training => {
+            if let Err(err) = result {
                 send(WorkerMsg::Failed(format!("{err:#}")))?;
                 return Err(err);
             }
             send(WorkerMsg::Done)
         }
-        result=commands=>result,
-        result=responses=>result
+        result = commands => result,
+        result = responses => result,
     }
 }
+
+type WorkerIdentity = (RunId, Digest, Vec<[u8; 32]>);
+type ExchangeKey = (RunId, u16, u64, GroupId);
+
+struct CanonicalAgreement {
+    roster: Vec<PeerId>,
+    modes: Vec<AveragingMode>,
+    participants: HashSet<PeerId>,
+}
+
 struct Worker {
     child: Child,
     input: ChildStdin,
     addr: Option<EndpointAddr>,
-    identity: Option<([u8; 32], [u8; 32])>,
+    identity: Option<WorkerIdentity>,
     ready: bool,
     primed: bool,
-    exchanged: bool,
+    verified_exchanges: HashSet<ExchangeKey>,
+    reported_exchanges: usize,
     reported: bool,
     saved: bool,
     done: bool,
 }
+
 impl Worker {
     async fn write(&mut self, msg: &ParentMsg) -> Result<()> {
         self.input.write_all(&frame(msg)?).await?;
         Ok(())
     }
 }
-pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) -> Result<()> {
+
+pub(super) async fn launch(
+    model: ModelId,
+    count: usize,
+    cfg: TrainingConfig,
+    stop: CancellationToken,
+) -> Result<()> {
+    ensure!(
+        !cfg.internet && cfg.relay.is_none() && cfg.serve_relay.is_none(),
+        "local supervisor cannot enable internet or relay settings"
+    );
     let deadline = Instant::now() + cfg.startup_timeout;
     let mut workers = Vec::with_capacity(count);
     let mut readers = JoinSet::new();
     let (tx, mut rx) = mpsc::channel(2 * count);
     let mut phase = "bind";
+    // Independently derive expected `(run_id, pipeline_digest, layouts)` in the parent
+    // BEFORE accepting worker `Started` events (deferred until after `bind` so local bind
+    // fault tests fail during `local bind` as expected when data dir is empty).
+    let mut expected_identity: Option<WorkerIdentity> = None;
+
     let result = async {
         let key = iroh::SecretKey::generate().to_bytes();
         for i in 0..count {
@@ -247,7 +298,8 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
                 identity: None,
                 ready: false,
                 primed: false,
-                exchanged: false,
+                verified_exchanges: HashSet::new(),
+                reported_exchanges: 0,
                 reported: false,
                 saved: false,
                 done: false,
@@ -279,15 +331,20 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
         }
         drop(tx);
         let mut ids = BTreeSet::new();
-        let mut identity = None;
-        let mut groups: HashMap<GroupId, HashSet<PeerId>> = HashMap::new();
+        let mut agreements: HashMap<ExchangeKey, CanonicalAgreement> = HashMap::new();
         while !workers.iter().all(|w| w.done) {
-            let next = if phase == "training" {
-                rx.recv().await
-            } else {
-                timeout_at(deadline, rx.recv())
-                    .await
-                    .context("absolute startup deadline expired")?
+            let next = tokio::select! {
+                biased;
+                _ = stop.cancelled() => bail!("local supervisor interrupted by signal"),
+                msg = async {
+                    if phase == "training" {
+                        Ok(rx.recv().await)
+                    } else {
+                        timeout_at(deadline, rx.recv())
+                            .await
+                            .context("absolute startup deadline expired")
+                    }
+                } => msg?,
             };
             let (i, event) = next.context("all worker pipes closed")?;
             let w = &mut workers[i];
@@ -300,19 +357,36 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
                     println!("worker={i} bind_ms={ms}");
                     w.addr = Some(addr);
                 }
-                WorkerMsg::Ready(live) => {
+                WorkerMsg::Ready {
+                    ids: live,
+                    stage_count,
+                    cohort_digest,
+                } => {
+                    let (run, pipeline_digest, layouts) = w
+                        .identity
+                        .as_ref()
+                        .context("worker Ready before Started")?;
+                    let expected_digest =
+                        compute_local_cohort_digest(*run, *pipeline_digest, layouts, &ids)?;
                     ensure!(
                         phase == "discovery"
-                            && w.identity.is_some()
                             && !w.ready
-                            && live == ids.iter().copied().collect::<Vec<_>>(),
+                            && usize::from(stage_count) == layouts.len()
+                            && live == ids.iter().copied().collect::<Vec<_>>()
+                            && cohort_digest == expected_digest,
                         "worker {i} cohort mismatch"
                     );
                     w.ready = true;
                 }
-                WorkerMsg::Primed(n) => {
+                WorkerMsg::Primed { tokens, by_stage } => {
+                    let expected_tokens = (cfg.batch * cfg.context) as u64;
+                    let stage_count = w.identity.as_ref().map(|(_, _, l)| l.len()).unwrap_or(0);
                     ensure!(
-                        phase == "prime" && !w.primed && n == (cfg.batch * cfg.context) as u64,
+                        phase == "prime"
+                            && !w.primed
+                            && tokens == expected_tokens
+                            && by_stage.len() == stage_count
+                            && by_stage.iter().all(|&t| t == expected_tokens),
                         "worker {i} invalid first step"
                     );
                     w.primed = true;
@@ -331,53 +405,100 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
                         }
                         Progress::Started {
                             run,
+                            pipeline_digest,
                             layout,
+                            layouts,
+                            stages,
                             name,
                             peers,
+                            trainers_by_stage,
                             ..
                         } => {
+                            let expected = expected_identity
+                                .as_ref()
+                                .context("missing parent expected identity")?;
                             ensure!(
-                                w.identity.is_none()
+                                phase == "discovery"
+                                    && w.identity.is_none()
                                     && *peers == count
+                                    && usize::from(*stages) == layouts.len()
+                                    && !layouts.is_empty()
+                                    && layouts[0] == *layout
+                                    && trainers_by_stage.len() == layouts.len()
+                                    && trainers_by_stage.iter().all(|&n| n == count)
                                     && *name == blake3::Hash::from_bytes(id).to_string(),
                                 "worker {i} startup mismatch"
                             );
-                            let pair = (*run, *layout);
+                            let tuple = (*run, *pipeline_digest, layouts.clone());
                             ensure!(
-                                *identity.get_or_insert(pair) == pair,
-                                "incompatible local workers"
+                                tuple == *expected,
+                                "worker {i} reported identity disagrees with parent plan"
                             );
-                            w.identity = Some(pair);
+                            w.identity = Some(tuple);
                         }
                         Progress::RoundCompleted {
                             peer,
+                            stage,
+                            mode,
+                            round,
                             group: Some(g),
                             roster,
+                            roster_modes,
+                            updated_elems,
                             remote_elems,
                             stats,
                             ..
                         } if *remote_elems > 0 => {
+                            let (run, _, layouts) = w
+                                .identity
+                                .as_ref()
+                                .context("round completed before Started")?;
+                            // Strict canonical roster, mode, phase, and coverage verification (P0.14).
+                            let sorted_unique =
+                                roster.windows(2).all(|pair| pair[0] < pair[1]);
                             ensure!(
-                                *peer == id
+                                phase == "training"
+                                    && *peer == id
+                                    && *mode == AveragingMode::Normal
+                                    && usize::from(*stage) < layouts.len()
+                                    && *updated_elems > 0
+                                    && stats.payload_bytes > 0
+                                    && sorted_unique
+                                    && roster.len() >= 2
+                                    && roster.len() == roster_modes.len()
                                     && roster.contains(&id)
-                                    && roster.iter().all(|id| ids.contains(id))
-                                    && stats.payload_bytes > 0,
-                                "invalid local exchange"
+                                    && roster.iter().all(|p| ids.contains(p))
+                                    && roster_modes.iter().all(|m| *m == AveragingMode::Normal),
+                                "invalid local exchange on stage {stage}"
                             );
-                            groups.entry(*g).or_default().insert(id);
+                            let key = (*run, *stage, *round, *g);
+                            let entry = agreements.entry(key).or_insert_with(|| CanonicalAgreement {
+                                roster: roster.clone(),
+                                modes: roster_modes.clone(),
+                                participants: HashSet::new(),
+                            });
+                            ensure!(
+                                entry.roster == *roster && entry.modes == *roster_modes,
+                                "conflicting local agreement roster on stage {stage} round {round}"
+                            );
+                            entry.participants.insert(id);
+                            w.verified_exchanges.insert(key);
                         }
                         Progress::Report {
                             exchanges,
                             final_report: true,
                             ..
                         } => {
-                            ensure!(!w.reported, "duplicate final report");
+                            ensure!(
+                                phase == "training" && !w.reported,
+                                "duplicate or early final report"
+                            );
                             w.reported = true;
-                            w.exchanged = *exchanges > 0;
+                            w.reported_exchanges = *exchanges;
                         }
                         Progress::Saved(path, _) => {
                             ensure!(
-                                w.reported && path.is_file(),
+                                phase == "training" && w.reported && !w.saved && path.is_file(),
                                 "worker {i} invalid saved report"
                             );
                             w.saved = true;
@@ -395,6 +516,8 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
             }
             let msg = match phase {
                 "bind" if ids.len() == count => {
+                    // Independently compile expected identity once all workers have bound (P0.14).
+                    expected_identity = Some(model.expected_identity(&cfg)?);
                     phase = "discovery";
                     Some(ParentMsg::Bootstrap(
                         workers.iter().map(|w| w.addr.clone().unwrap()).collect(),
@@ -416,17 +539,30 @@ pub(super) async fn launch(model: ModelId, count: usize, cfg: TrainingConfig) ->
                 }
             }
         }
+        let (run_id, _, layouts) = expected_identity.context("missing parent identity")?;
+        let stage_count = layouts.len() as u16;
         for (i, w) in workers.iter_mut().enumerate() {
             let status = w.child.wait().await?;
             ensure!(status.success(), "worker {i} exited with {status}");
             let id = w.addr.as_ref().unwrap().id;
             ensure!(
-                w.exchanged
-                    && groups
-                        .values()
-                        .any(|set| set.len() >= 2 && set.contains(id.as_bytes())),
-                "degraded local run: worker {i} has no verified shared exchange"
+                w.reported_exchanges > 0 && w.reported_exchanges == w.verified_exchanges.len(),
+                "degraded local run: worker {i} exchange count mismatch (reported={}, verified={})",
+                w.reported_exchanges,
+                w.verified_exchanges.len()
             );
+            for stage in 0..stage_count {
+                let stage_ok = agreements.iter().any(|((r, s, _, _), ag)| {
+                    *r == run_id
+                        && *s == stage
+                        && ag.participants.len() >= 2
+                        && ag.participants.contains(id.as_bytes())
+                });
+                ensure!(
+                    stage_ok,
+                    "degraded local run: worker {i} has no verified shared exchange on stage {stage}"
+                );
+            }
         }
         Ok::<_, anyhow::Error>(())
     }

@@ -1,23 +1,25 @@
-//! Production [`Organization`](super::io::Organization) adapter backed by `iroh-docs`
-//! and `iroh-blobs`.
+//! Production [`Organization`](super::io::Organization) and
+//! [`ObserverOrg`](super::io::ObserverOrg) adapter backed by `iroh-docs` and `iroh-blobs`.
 //!
 //! Uses `iroh-docs` range-based set reconciliation and per-author Ed25519 signatures
 //! over a shared namespace derived from [`Invite::key`](super::Invite::key), feeding
-//! validated entries into the pure Sans-I/O [`BanTable`](crate::net::protocol::sentinel::BanTable)
-//! and [`WorkLedger`](crate::net::protocol::ledger::WorkLedger) state machines.
+//! validated entries into the pure Sans-I/O [`BanTable`](crate::net::protocol::sentinel::BanTable),
+//! [`WorkLedger`](crate::net::protocol::ledger::WorkLedger), and
+//! [`ObserverDirectory`](crate::net::protocol::observer::ObserverDirectory) state machines.
 //!
 //! Key schema (each entry is cryptographically signed by its author `EndpointId`):
 //! - `ban/<hex(target)>` -> postcard [`Accusation`]
 //! - `receipt/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<start>-<end>` -> postcard [`WorkReceipt`]
 //! - `attest/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<hex(reducer)>` -> postcard [`ReceiptAttestation`]
+//! - `observer/<hex(peer)>` -> postcard [`ObserverRecordV1`]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Weak,
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use futures_util::StreamExt;
 use iroh::EndpointId;
 use iroh_blobs::Hash;
@@ -28,8 +30,10 @@ use iroh_docs::{
     protocol::Docs,
     store::{DownloadPolicy, FilterKind, Query},
 };
+use iroh_tickets::endpoint::EndpointTicket;
 use tokio::{
-    sync::{mpsc, watch},
+    io::AsyncReadExt,
+    sync::{mpsc, oneshot, watch},
     time::{self, Instant},
 };
 use tokio_util::bytes::Bytes;
@@ -38,12 +42,17 @@ use tokio_util::sync::CancellationToken;
 use crate::net::protocol::{
     PeerId,
     ledger::{ReceiptAttestation, WorkReceipt},
+    observer::{
+        DocOrder, MAX_DIRECTORY_ENTRIES, MAX_OBSERVER_ENTRY_BYTES, ObserverFact, ObserverRecordV1,
+        decode_observer, encode_observer, observer_key, parse_observer_key,
+    },
     sentinel::Accusation,
 };
 
 /// Maximum accepted blob size for any org-doc entry (guards against memory abuse).
-pub(super) const MAX_ORG_ENTRY_BYTES: u64 = 16 * 1024;
-const MAX_PENDING_HASHES: usize = 512;
+pub(super) const MAX_ORG_ENTRY_BYTES: u64 = MAX_OBSERVER_ENTRY_BYTES as u64;
+const MAX_PENDING_ENTRIES: usize = 512;
+const MAX_DEDUP_ENTRIES: usize = 4096;
 
 /// Decoded, author- and key-verified organization fact ready for Sans-I/O ingestion.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +60,19 @@ pub(super) enum OrgFact {
     Ban(Accusation),
     Receipt(WorkReceipt),
     Attestation(ReceiptAttestation),
+    Observer(Box<ObserverFact>),
+}
+
+/// Outbound write command handled by [`run_org_doc`].
+pub(super) enum OrgWrite {
+    /// Best-effort write for ban/receipt/attestation keys.
+    FireAndForget(Vec<u8>, Vec<u8>),
+    /// Acknowledged latest-value publication for `observer/<local>` returning its [`DocOrder`].
+    Observer {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        reply: oneshot::Sender<Result<DocOrder>>,
+    },
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -110,9 +132,50 @@ pub(super) fn encode_attestation(att: &ReceiptAttestation) -> Result<(Vec<u8>, V
     Ok((attest_key(att), postcard::to_allocvec(att)?))
 }
 
+/// Encodes an [`ObserverRecordV1`] into `(key, value)` for `iroh-docs`.
+pub(super) fn encode_observer_entry(record: &ObserverRecordV1) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((observer_key(&record.peer), encode_observer(record)?))
+}
+
+/// Validates a serving observer's embedded `EndpointTicket` against its peer identity
+/// and the local endpoint's relay/loopback scope policy.
+pub(super) fn validate_observer_ticket(
+    record: &ObserverRecordV1,
+    allow_relay: bool,
+) -> Result<Option<iroh::EndpointAddr>> {
+    if !record.serving {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&record.address)?;
+    ensure!(!text.contains("agora4."), "observer ticket contains invite");
+    let ticket: EndpointTicket = text.parse()?;
+    let canonical = ticket.to_string();
+    ensure!(
+        canonical.as_bytes() == record.address.as_slice(),
+        "noncanonical observer EndpointTicket"
+    );
+    let addr = ticket.endpoint_addr().clone();
+    ensure!(
+        *addr.id.as_bytes() == record.peer,
+        "observer ticket EndpointId disagrees with record peer"
+    );
+    super::Invite {
+        key: [0; 32],
+        seeds: vec![addr.clone()],
+    }
+    .validate_scope(allow_relay)?;
+    Ok(Some(addr))
+}
+
 /// Pure decoder verifying size cap, key schema, trailing bytes, and cryptographic
 /// author binding (`entry.author() == payload author`) before Sans-I/O ingestion.
-pub(super) fn decode_org_entry(author: &PeerId, key: &[u8], value: &[u8]) -> Option<OrgFact> {
+pub(super) fn decode_org_entry_with_order(
+    author: &PeerId,
+    key: &[u8],
+    value: &[u8],
+    order: DocOrder,
+    allow_relay: bool,
+) -> Option<OrgFact> {
     if value.len() as u64 > MAX_ORG_ENTRY_BYTES {
         return None;
     }
@@ -143,9 +206,37 @@ pub(super) fn decode_org_entry(author: &PeerId, key: &[u8], value: &[u8]) -> Opt
             return None;
         }
         Some(OrgFact::Attestation(att))
+    } else if key.starts_with(b"observer/") {
+        let key_peer = parse_observer_key(key).ok()?;
+        if &key_peer != author {
+            return None;
+        }
+        let record = decode_observer(value).ok()?;
+        if &record.peer != author {
+            return None;
+        }
+        if validate_observer_ticket(&record, allow_relay).is_err() {
+            return None;
+        }
+        Some(OrgFact::Observer(Box::new(ObserverFact { order, record })))
     } else {
         None
     }
+}
+
+/// Convenience wrapper for unit tests that do not test `observer/` ordering.
+#[cfg(test)]
+pub(super) fn decode_org_entry(author: &PeerId, key: &[u8], value: &[u8]) -> Option<OrgFact> {
+    decode_org_entry_with_order(
+        author,
+        key,
+        value,
+        DocOrder {
+            timestamp_us: 0,
+            content_hash: [0; 32],
+        },
+        false,
+    )
 }
 
 /// Opens the shared org document namespace derived from `invite_key`, imports
@@ -172,6 +263,7 @@ pub(super) async fn open_org_doc(
         FilterKind::Prefix(Bytes::from_static(b"ban/")),
         FilterKind::Prefix(Bytes::from_static(b"receipt/")),
         FilterKind::Prefix(Bytes::from_static(b"attest/")),
+        FilterKind::Prefix(Bytes::from_static(b"observer/")),
     ]))
     .await?;
 
@@ -181,25 +273,105 @@ pub(super) async fn open_org_doc(
     Ok((doc, author_id, events))
 }
 
+fn entry_order(entry: &Entry) -> DocOrder {
+    DocOrder {
+        timestamp_us: entry.timestamp(),
+        content_hash: *entry.content_hash().as_bytes(),
+    }
+}
+
+async fn read_bounded_blob(
+    blobs: &iroh_blobs::api::Store,
+    hash: Hash,
+    expected_len: u64,
+) -> Option<Vec<u8>> {
+    if expected_len > MAX_ORG_ENTRY_BYTES {
+        return None;
+    }
+    // Stream at most MAX_ORG_ENTRY_BYTES + 1 bytes instead of unbounded get_bytes (P0.10).
+    let mut reader = blobs.blobs().reader(hash).take(MAX_ORG_ENTRY_BYTES + 1);
+    let mut bytes = Vec::with_capacity(expected_len as usize);
+    reader.read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() as u64 != expected_len || bytes.len() as u64 > MAX_ORG_ENTRY_BYTES {
+        return None;
+    }
+    if iroh_blobs::Hash::new(&bytes) != hash {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn record_observer_order(
+    observer_orders: &mut BTreeMap<PeerId, DocOrder>,
+    peer: PeerId,
+    order: DocOrder,
+    pinned: Option<PeerId>,
+) {
+    observer_orders.insert(peer, order);
+    let max_len = MAX_DIRECTORY_ENTRIES + usize::from(pinned.is_some());
+    while observer_orders.len() > max_len {
+        let victim = observer_orders
+            .keys()
+            .rev()
+            .find(|&&k| Some(k) != pinned)
+            .copied();
+        let Some(highest) = victim else { break };
+        observer_orders.remove(&highest);
+    }
+}
+
 async fn ingest_entry(
     inner: &super::TransportInner,
     blobs: &iroh_blobs::api::Store,
     ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
+    observer_orders: &mut BTreeMap<PeerId, DocOrder>,
     entry: &Entry,
 ) {
     if entry.content_len() > MAX_ORG_ENTRY_BYTES {
+        return;
+    }
+    let order = entry_order(entry);
+    if entry.key().starts_with(b"observer/") {
+        // Validate key and author binding BEFORE reading blob or updating order cache (P0.10).
+        let author = *entry.author().as_bytes();
+        if parse_observer_key(entry.key()).ok() != Some(author) {
+            return;
+        }
+        if observer_orders
+            .get(&author)
+            .is_some_and(|prev| *prev >= order)
+        {
+            return;
+        }
+        let Some(bytes) = read_bounded_blob(blobs, entry.content_hash(), entry.content_len()).await
+        else {
+            return;
+        };
+        // Advance order cache ONLY after complete payload & ticket validation succeeds (P0.10).
+        if let Some(fact) =
+            decode_org_entry_with_order(&author, entry.key(), &bytes, order, inner.internet)
+        {
+            record_observer_order(observer_orders, author, order, inner.pinned_observer());
+            inner.apply_org_fact(fact);
+        }
         return;
     }
     let dedup_key = (entry.author(), entry.key().to_vec(), entry.content_hash());
     if ingested.contains(&dedup_key) {
         return;
     }
-    let Ok(bytes) = blobs.blobs().get_bytes(entry.content_hash()).await else {
+    let Some(bytes) = read_bounded_blob(blobs, entry.content_hash(), entry.content_len()).await
+    else {
         return;
     };
+    if ingested.len() >= MAX_DEDUP_ENTRIES {
+        ingested.clear();
+    }
     ingested.insert(dedup_key);
     let author = *entry.author().as_bytes();
-    if let Some(fact) = decode_org_entry(&author, entry.key(), &bytes) {
+    if let Some(fact) =
+        decode_org_entry_with_order(&author, entry.key(), &bytes, order, inner.internet)
+    {
         inner.apply_org_fact(fact);
     }
 }
@@ -209,13 +381,14 @@ async fn scan_doc(
     doc: &Doc,
     blobs: &iroh_blobs::api::Store,
     ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
+    observer_orders: &mut BTreeMap<PeerId, DocOrder>,
 ) {
     let Ok(stream) = doc.get_many(Query::all()).await else {
         return;
     };
     tokio::pin!(stream);
     while let Some(Ok(entry)) = stream.next().await {
-        ingest_entry(inner, blobs, ingested, &entry).await;
+        ingest_entry(inner, blobs, ingested, observer_orders, &entry).await;
     }
 }
 
@@ -226,7 +399,7 @@ pub(super) struct OrgDocDriver<E> {
     pub(super) blobs: iroh_blobs::api::Store,
     pub(super) author_id: AuthorId,
     pub(super) events: E,
-    pub(super) writes_rx: mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
+    pub(super) writes_rx: mpsc::Receiver<OrgWrite>,
     pub(super) sync_wake_rx: watch::Receiver<u64>,
     pub(super) stop: CancellationToken,
 }
@@ -248,7 +421,9 @@ where
         stop,
     } = driver;
     let mut ingested: HashSet<(AuthorId, Vec<u8>, Hash)> = HashSet::new();
+    let mut observer_orders: BTreeMap<PeerId, DocOrder> = BTreeMap::new();
     let mut pending_hashes: HashMap<Hash, Vec<Entry>> = HashMap::new();
+    let mut pending_total: usize = 0;
     let mut known_peers: HashSet<EndpointId> = HashSet::new();
     let mut next_sync = Instant::now() + Duration::from_millis(500);
     let mut sync_cursor: usize = 0;
@@ -257,8 +432,44 @@ where
         loop {
             tokio::select! {
                 biased;
-                Some((key, value)) = writes_rx.recv() => {
-                    let _ = doc.set_bytes(author_id, key, value).await;
+                Some(write) = writes_rx.recv() => {
+                    match write {
+                        OrgWrite::FireAndForget(key, value) => {
+                            let _ = doc.set_bytes(author_id, key, value).await;
+                        }
+                        OrgWrite::Observer { key, value, reply } => {
+                            let res = async {
+                                let hash = doc.set_bytes(author_id, key.clone(), value.clone()).await?;
+                                let entry = doc
+                                    .get_exact(author_id, key.clone(), false)
+                                    .await?
+                                    .ok_or_else(|| anyhow::anyhow!("observer entry missing after write"))?;
+                                ensure!(entry.content_hash() == hash, "observer entry hash mismatch");
+                                let order = entry_order(&entry);
+                                if let Some(inner) = weak.upgrade() {
+                                    let author = *author_id.as_bytes();
+                                    if let Some(fact) = decode_org_entry_with_order(
+                                        &author,
+                                        &key,
+                                        &value,
+                                        order,
+                                        inner.internet,
+                                    ) {
+                                        record_observer_order(
+                                            &mut observer_orders,
+                                            author,
+                                            order,
+                                            inner.pinned_observer(),
+                                        );
+                                        inner.apply_org_fact(fact);
+                                    }
+                                }
+                                Ok(order)
+                            }
+                            .await;
+                            let _ = reply.send(res);
+                        }
+                    }
                 }
                 Ok(()) = sync_wake_rx.changed() => {
                     sync_wake_rx.borrow_and_update();
@@ -291,7 +502,7 @@ where
                     if !to_sync.is_empty() {
                         let _ = doc.start_sync(to_sync).await;
                     }
-                    scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                    scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
                     next_sync = Instant::now() + Duration::from_secs(1);
                 }
                 maybe = events.next() => {
@@ -308,8 +519,9 @@ where
                                 continue;
                             }
                             if content_status == ContentStatus::Complete {
-                                ingest_entry(&inner, &blobs, &mut ingested, &entry).await;
-                            } else if pending_hashes.len() < MAX_PENDING_HASHES {
+                                ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &entry).await;
+                            } else if pending_total < MAX_PENDING_ENTRIES {
+                                pending_total += 1;
                                 pending_hashes
                                     .entry(entry.content_hash())
                                     .or_default()
@@ -318,15 +530,16 @@ where
                         }
                         LiveEvent::ContentReady { hash } => {
                             if let Some(entries) = pending_hashes.remove(&hash) {
+                                pending_total = pending_total.saturating_sub(entries.len());
                                 for entry in entries {
-                                    ingest_entry(&inner, &blobs, &mut ingested, &entry).await;
+                                    ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &entry).await;
                                 }
                             } else {
-                                scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                                scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
                             }
                         }
                         LiveEvent::PendingContentReady | LiveEvent::SyncFinished(_) => {
-                            scan_doc(&inner, &doc, &blobs, &mut ingested).await;
+                            scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
                         }
                         LiveEvent::NeighborUp(_) | LiveEvent::NeighborDown(_) => {}
                     }

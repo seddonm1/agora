@@ -1,11 +1,13 @@
-//! Deterministic virtual-time simulation network for [`PeerNet`].
+//! Deterministic virtual-time simulation network for [`PeerNet`] and `agora/boundary/2`.
 //!
-//! Runs the exact production `SpartaDispatcher`, `elect`, `execute`,
-//! `ByteBudget`, [`ProgressTable`], [`StageSchedule`](crate::net::protocol::scheduling::StageSchedule),
-//! [`SentinelGate`], and [`BanTable`](crate::net::protocol::sentinel::BanTable) over in-memory QUIC-semantics byte pipes
-//! with domain-separated seeded PRNG streams, in-thread deterministic CPU
-//! execution under the workspace budget, configurable latency/jitter, gossip
-//! drops, live partitions, mid-stream cuts, and flow-control stalls.
+//! Runs the exact production `SpartaDispatcher`, `elect`, `execute`, `follow`,
+//! `boundary::serve`, `boundary::fetch`, `ByteBudget`, [`ProgressTable`],
+//! [`StageSchedule`](crate::net::protocol::scheduling::StageSchedule),
+//! [`ObserverDirectory`], [`SentinelGate`], and
+//! [`BanTable`](crate::net::protocol::sentinel::BanTable) over in-memory QUIC-semantics
+//! byte pipes with domain-separated seeded PRNG streams, multi-stage per-endpoint
+//! multiplexing, deterministic CPU execution, configurable latency/jitter, gossip
+//! drops, live partitions, mid-stream cuts, bit-flips, and flow-control stalls.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -22,37 +24,52 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
+use tokio_util::sync::CancellationToken;
 
+pub use crate::net::transport::budget::Lane;
 use crate::{
+    models::spec::{Digest, ImageStamp, LoadScope},
     net::{
         protocol::{
             AveragingMode, GroupId, PeerId, RunId,
             all_reduce::Evidence,
+            boundary::{BoundaryRequest, RequestBody},
             ledger::{
                 AttestationKey, PeerLedgerStats, ReceiptAttestation, ReceiptKey, WorkLedger,
                 WorkReceipt,
             },
             matchmaking::{GroupInfo, JoinGroupReq, RoundLimits},
+            observer::{
+                DocOrder, ObserverDirectory, ObserverFact, ObserverRecordV1, encode_observer,
+            },
             progress::{Event, LocalProgress, ProgressTable, StageProgress},
             scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
             sentinel::{Accusation, SentinelConfig, SentinelGate, SentinelMode},
         },
         transport::{
             OrgStore, TransferStats,
+            boundary::{
+                ArtifactPermit, BoundaryLimits, BoundaryNet, BulkAdmission, ExpectedBoundary,
+                FrozenArtifact, InlineBoundaryIo, SelectedSnapshot, SharedCatalog,
+                VerifiedDownload, build_frozen_artifact, fetch as boundary_fetch,
+                serve as boundary_serve,
+            },
             budget::ByteBudget,
             io::{
-                CpuExecutor, Membership, Organization, PeerNet, RecvHalf, SendHalf, SpartaNet,
-                StreamTransport,
+                CpuExecutor, Membership, ObserverOrg, Organization, PeerNet, RecvHalf, SendHalf,
+                SpartaNet, StreamTransport,
             },
             streams::{self, SpartaDispatcher},
         },
     },
-    tch::{Sparta, WireCodec},
+    tch::{ApplyKind, Sparta, WireCodec},
 };
 
 const DEFAULT_WINDOW: usize = 256 * 1024;
 /// Largest QUIC variable-length integer used for application error codes.
 const MAX_CODE: u64 = (1 << 62) - 1;
+/// Deterministic virtual Unix epoch base (microseconds) for directory freshness checks.
+const VIRTUAL_UNIX_BASE_US: u64 = 1_700_000_000_000_000;
 
 /// Deterministic SplitMix64 PRNG for reproducible simulation schedules and faults.
 #[derive(Clone, Debug)]
@@ -99,6 +116,40 @@ impl SimRng {
         let unit = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
         unit < prob
     }
+}
+
+/// Application protocol tag for simulated streams and targeted fault injection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SimProtocol {
+    /// `agora/sparta/2` matchmaking, reduction, and Observer follow streams.
+    Sparta,
+    /// `agora/boundary/2` checkpoint bootstrap streams.
+    Boundary,
+}
+
+/// Stream half direction for targeted fault injection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Direction {
+    /// Client/initiator -> server/responder stream half.
+    Request,
+    /// Server/responder -> client/initiator stream half.
+    Response,
+}
+
+/// Deterministic fault injected on matching `(proto, from, to, dir)` simulated stream halves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamFault {
+    /// Aborts the stream with reset code 1 once `bytes` have been written.
+    CutAt(usize),
+    /// XORs the byte at `offset` with `mask` as it traverses the stream.
+    FlipAt {
+        /// Zero-based byte offset in the stream half.
+        offset: usize,
+        /// Non-zero bitmask XORed onto the byte at `offset`.
+        mask: u8,
+    },
+    /// Stalls writes once `bytes` have been written until the fault is cleared or aborted.
+    StallAt(usize),
 }
 
 /// Fault-injection controls for [`SimNetwork`].
@@ -149,9 +200,10 @@ impl Default for FaultConfig {
 }
 
 struct PipeState {
+    proto: SimProtocol,
+    dir: Direction,
     from: PeerId,
     to: PeerId,
-    is_upload: bool,
     buf: VecDeque<u8>,
     window: usize,
     fin: bool,
@@ -222,17 +274,19 @@ impl Drop for SimRecv {
 
 fn pipe_pair(
     fabric: Arc<FabricState>,
+    proto: SimProtocol,
+    dir: Direction,
     from: PeerId,
     to: PeerId,
-    is_upload: bool,
     window: usize,
     delay: Option<Duration>,
 ) -> (SimSend, SimRecv) {
     let (notify, rx) = watch::channel(0u64);
     let state = Arc::new(Mutex::new(PipeState {
+        proto,
+        dir,
         from,
         to,
-        is_upload,
         buf: VecDeque::new(),
         window: window.max(1),
         fin: false,
@@ -275,16 +329,28 @@ impl SendHalf for SimSend {
                 ensure!(!s.fin, "sim write after finish");
                 self.rx.mark_unchanged();
                 let avail = s.window.saturating_sub(s.buf.len());
-                let limit = if s.is_upload {
+                let targeted = self.fabric.stream_fault(s.proto, s.from, s.to, s.dir);
+                let legacy_cut = if s.proto == SimProtocol::Sparta && s.dir == Direction::Request {
                     self.fabric.cut_upload(s.from)
                 } else {
                     None
                 };
-                if limit.is_some_and(|n| s.written_total >= n) {
+                let cut_limit = match (legacy_cut, targeted) {
+                    (Some(a), Some(StreamFault::CutAt(b))) => Some(a.min(b)),
+                    (Some(a), _) => Some(a),
+                    (None, Some(StreamFault::CutAt(b))) => Some(b),
+                    (None, _) => None,
+                };
+                if cut_limit.is_some_and(|n| s.written_total >= n) {
                     s.abort(1);
                     bail!("sim injected mid-stream cut");
                 }
-                if self.fabric.is_link_blocked(s.from, s.to) || avail == 0 {
+                let stall_limit = match targeted {
+                    Some(StreamFault::StallAt(n)) => Some(n),
+                    _ => None,
+                };
+                let stalled_now = stall_limit.is_some_and(|n| s.written_total >= n);
+                if self.fabric.is_link_blocked(s.from, s.to) || avail == 0 || stalled_now {
                     None
                 } else {
                     let at = match delivery {
@@ -299,11 +365,24 @@ impl SendHalf for SimSend {
                         }
                     };
                     if at <= Instant::now() {
-                        let n = data
-                            .len()
-                            .min(avail)
-                            .min(limit.unwrap_or(usize::MAX) - s.written_total);
-                        s.buf.extend(&data[..n]);
+                        let max_by_cut = cut_limit
+                            .map(|n| n.saturating_sub(s.written_total))
+                            .unwrap_or(usize::MAX);
+                        let max_by_stall = stall_limit
+                            .map(|n| n.saturating_sub(s.written_total))
+                            .unwrap_or(usize::MAX);
+                        let n = data.len().min(avail).min(max_by_cut).min(max_by_stall);
+                        let start_off = s.written_total;
+                        if let Some(StreamFault::FlipAt { offset, mask }) = targeted
+                            && offset >= start_off
+                            && offset < start_off + n
+                        {
+                            let mut chunk = data[..n].to_vec();
+                            chunk[offset - start_off] ^= mask;
+                            s.buf.extend(&chunk);
+                        } else {
+                            s.buf.extend(&data[..n]);
+                        }
                         s.written_total += n;
                         s.wake();
                         return Ok(n);
@@ -409,17 +488,78 @@ impl RecvHalf for SimRecv {
     }
 }
 
-struct NodeState {
-    id: PeerId,
-    dispatcher: Arc<SpartaDispatcher<SimSend, SimRecv>>,
+struct SimStageState {
+    stage_id: u16,
     table: Mutex<ProgressTable<PeerId>>,
     table_tx: watch::Sender<u64>,
     control: StageControl,
+    /// Per-stage SENTINEL gate matching production isolation (P1.15).
     sentinel: Arc<Mutex<SentinelGate>>,
-    org: Mutex<OrgStore<Accusation>>,
-    ledger: Mutex<SimLedgerStore>,
-    /// Start a single expiry worker when a Tokio runtime is available.
     expiry_started: AtomicBool,
+}
+
+impl SimStageState {
+    /// Expire stale progress independently for this stage on virtual time.
+    fn start_expiry(self: &Arc<Self>, endpoint: &Arc<SimEndpointState>, origin: Instant) {
+        if tokio::runtime::Handle::try_current().is_err() || self.expiry_started.swap(true, SeqCst)
+        {
+            return;
+        }
+        let weak_stage = Arc::downgrade(self);
+        let weak_ep = Arc::downgrade(endpoint);
+        let mut changes = self.table_tx.subscribe();
+        let mut tasks = endpoint.tasks.lock().unwrap();
+        if endpoint.closed.load(SeqCst) {
+            return;
+        }
+        tasks.spawn(async move {
+            loop {
+                changes.mark_unchanged();
+                let (Some(stage), Some(ep)) = (weak_stage.upgrade(), weak_ep.upgrade()) else {
+                    return;
+                };
+                if ep.closed.load(SeqCst) {
+                    return;
+                }
+                let next = stage.table.lock().unwrap().next_expiry(origin.elapsed());
+                drop((stage, ep));
+                tokio::select! {
+                    biased;
+                    changed = changes.changed() => if changed.is_err() { return; },
+                    _ = sleep_until(origin + next.unwrap_or_default()), if next.is_some() => {
+                        let (Some(stage), Some(ep)) = (weak_stage.upgrade(), weak_ep.upgrade()) else {
+                            return;
+                        };
+                        if ep.closed.load(SeqCst) {
+                            return;
+                        }
+                        let effects = stage.table.lock().unwrap().handle(origin.elapsed(), Event::Timer);
+                        if effects.table_changed {
+                            stage.table_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct SimEndpointState {
+    id: PeerId,
+    incarnation: u64,
+    dispatcher: Arc<SpartaDispatcher<SimSend, SimRecv>>,
+    stages: Mutex<BTreeMap<u16, Arc<SimStageState>>>,
+    sentinel_cfg: SentinelConfig,
+    org: Mutex<OrgStore<Accusation>>,
+    ban_tx: watch::Sender<BTreeSet<PeerId>>,
+    ledger: Mutex<SimLedgerStore>,
+    directory: Mutex<ObserverDirectory>,
+    directory_tx: watch::Sender<u64>,
+    directory_rows: Mutex<BTreeMap<PeerId, (DocOrder, ObserverRecordV1)>>,
+    local_doc_ts: Mutex<u64>,
+    boundary_catalog: Mutex<Option<SharedCatalog>>,
+    boundary_admission: Arc<BulkAdmission>,
+    boundary_limits: Mutex<BoundaryLimits>,
     tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
 }
@@ -453,51 +593,51 @@ impl SimLedgerStore {
     }
 }
 
-impl NodeState {
-    /// Expire stale progress independently of traffic. Heartbeat broadcasts in
-    /// the simulator remain explicit so a silent peer really can expire.
-    fn start_expiry(self: &Arc<Self>, origin: Instant) {
-        if tokio::runtime::Handle::try_current().is_err() || self.expiry_started.swap(true, SeqCst)
-        {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        let mut changes = self.table_tx.subscribe();
-        let mut tasks = self.tasks.lock().unwrap();
-        if self.closed.load(SeqCst) {
-            return;
-        }
-        tasks.spawn(async move {
-            loop {
-                changes.mark_unchanged();
-                let Some(state) = weak.upgrade() else { return };
-                let next = state.table.lock().unwrap().next_expiry(origin.elapsed());
-                drop(state);
-                tokio::select! {
-                    biased;
-                    changed = changes.changed() => if changed.is_err() { return; },
-                    _ = sleep_until(origin + next.unwrap_or_default()), if next.is_some() => {
-                        let Some(state) = weak.upgrade() else { return };
-                        let effects = state.table.lock().unwrap().handle(origin.elapsed(), Event::Timer);
-                        if effects.table_changed {
-                            state.table_tx.send_modify(|v| *v = v.wrapping_add(1));
-                        }
-                    }
-                }
-            }
-        });
-    }
-
+impl SimEndpointState {
     fn reap_tasks(&self) {
         let mut tasks = self.tasks.lock().unwrap();
         while tasks.try_join_next().is_some() {}
     }
+
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        self.org.lock().unwrap().bans.is_banned(peer)
+    }
+
+    fn next_doc_timestamp_us(&self, now_us: u64) -> u64 {
+        let mut ts = self.local_doc_ts.lock().unwrap();
+        let next = (*ts + 1).max(now_us);
+        *ts = next;
+        next
+    }
+
+    fn observe_directory_row(&self, order: DocOrder, rec: ObserverRecordV1, mono_us: u64) -> bool {
+        if rec.validate().is_err() {
+            return false;
+        }
+        let changed = self.directory.lock().unwrap().observe_at(
+            ObserverFact {
+                order,
+                record: rec.clone(),
+            },
+            Some(mono_us),
+        );
+        if changed {
+            self.directory_rows
+                .lock()
+                .unwrap()
+                .insert(rec.peer, (order, rec));
+            self.directory_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        changed
+    }
 }
+
+type StreamFaultKey = (SimProtocol, PeerId, PeerId, Direction);
 
 struct FabricState {
     origin: Instant,
     run_id: RunId,
-    stage_id: u16,
+    default_stage_id: u16,
     rng_groups: Mutex<SimRng>,
     rng_gossip: Mutex<SimRng>,
     rng_latency: Mutex<SimRng>,
@@ -506,13 +646,19 @@ struct FabricState {
     partitioned: Mutex<BTreeSet<(PeerId, PeerId)>>,
     stalled_peers: Mutex<BTreeSet<PeerId>>,
     cut_upload_bytes: Mutex<HashMap<PeerId, usize>>,
+    stream_faults: Mutex<HashMap<StreamFaultKey, StreamFault>>,
     pipes: Mutex<Vec<Weak<Mutex<PipeState>>>>,
-    nodes: Mutex<BTreeMap<PeerId, Arc<NodeState>>>,
+    endpoints: Mutex<BTreeMap<PeerId, Arc<SimEndpointState>>>,
 }
 
 impl FabricState {
     fn elapsed(&self) -> Duration {
         self.origin.elapsed()
+    }
+
+    fn unix_now_us(&self) -> u64 {
+        VIRTUAL_UNIX_BASE_US
+            .saturating_add(self.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)
     }
 
     fn link_key(a: PeerId, b: PeerId) -> (PeerId, PeerId) {
@@ -536,6 +682,20 @@ impl FabricState {
 
     fn cut_upload(&self, from: PeerId) -> Option<usize> {
         self.cut_upload_bytes.lock().unwrap().get(&from).copied()
+    }
+
+    fn stream_fault(
+        &self,
+        proto: SimProtocol,
+        from: PeerId,
+        to: PeerId,
+        dir: Direction,
+    ) -> Option<StreamFault> {
+        self.stream_faults
+            .lock()
+            .unwrap()
+            .get(&(proto, from, to, dir))
+            .copied()
     }
 
     fn register_pipe(&self, pipe: &Arc<Mutex<PipeState>>) {
@@ -581,8 +741,8 @@ impl FabricState {
 
     fn deliver_progress(&self, from: PeerId, record: StageProgress<PeerId>) {
         let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
-        let targets: Vec<Arc<NodeState>> = self
-            .nodes
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
             .lock()
             .unwrap()
             .values()
@@ -591,71 +751,30 @@ impl FabricState {
             .collect();
         let now = self.elapsed();
         for target in targets {
-            if self.is_partitioned(from, target.id) {
+            if self.is_partitioned(from, target.id) || target.is_banned(&from) {
                 continue;
             }
-            if target.org.lock().unwrap().bans.is_banned(&from) {
+            let Some(stage) = target.stages.lock().unwrap().get(&record.stage_id).cloned() else {
                 continue;
-            }
+            };
             if self.rng_gossip.lock().unwrap().chance(drop_rate) {
                 continue;
             }
-            let effects = target
+            let effects = stage
                 .table
                 .lock()
                 .unwrap()
                 .handle(now, Event::Received(record.clone()));
             if effects.table_changed {
-                target.table_tx.send_modify(|v| *v = v.wrapping_add(1));
+                stage.table_tx.send_modify(|v| *v = v.wrapping_add(1));
             }
         }
     }
 
     fn deliver_accusation(&self, from: PeerId, acc: Accusation) {
         let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
-        let targets: Vec<Arc<NodeState>> = self
-            .nodes
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|n| n.id != from && !n.closed.load(SeqCst))
-            .cloned()
-            .collect();
-        for target in targets {
-            if self.is_partitioned(from, target.id) {
-                continue;
-            }
-            if target.org.lock().unwrap().bans.is_banned(&from) {
-                continue;
-            }
-            if self.rng_gossip.lock().unwrap().chance(drop_rate) {
-                continue;
-            }
-            self.apply_accusation(&target, &acc);
-        }
-    }
-
-    fn apply_accusation(&self, node: &NodeState, acc: &Accusation) -> bool {
-        if !acc.is_valid() {
-            return false;
-        }
-        let update = node.org.lock().unwrap().observe(acc, acc.clone());
-        if let Some(banned) = update.newly_banned {
-            node.dispatcher.ban(banned);
-            let local_id = node.id;
-            self.abort_pipes_matching(2, |a, b| {
-                (a == local_id && b == banned) || (a == banned && b == local_id)
-            });
-            node.table.lock().unwrap().remove_peer(&banned);
-            node.table_tx.send_modify(|v| *v = v.wrapping_add(1));
-        }
-        update.newly_recorded
-    }
-
-    fn deliver_receipt(&self, from: PeerId, receipt: WorkReceipt) {
-        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
-        let targets: Vec<Arc<NodeState>> = self
-            .nodes
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
             .lock()
             .unwrap()
             .values()
@@ -664,7 +783,54 @@ impl FabricState {
             .collect();
         for target in targets {
             if self.is_partitioned(from, target.id)
-                || target.org.lock().unwrap().bans.is_banned(&from)
+                || target.is_banned(&from)
+                || self.rng_gossip.lock().unwrap().chance(drop_rate)
+            {
+                continue;
+            }
+            self.apply_accusation(&target, &acc);
+        }
+    }
+
+    fn apply_accusation(&self, node: &SimEndpointState, acc: &Accusation) -> bool {
+        if !acc.is_valid() {
+            return false;
+        }
+        let update = node.org.lock().unwrap().observe(acc, acc.clone());
+        if let Some(banned) = update.newly_banned {
+            node.dispatcher.ban(banned);
+            node.directory.lock().unwrap().bump_revocation(banned);
+            node.directory_tx.send_modify(|v| *v = v.wrapping_add(1));
+            node.ban_tx.send_modify(|set| {
+                set.insert(banned);
+            });
+            let local_id = node.id;
+            self.abort_pipes_matching(2, |a, b| {
+                (a == local_id && b == banned) || (a == banned && b == local_id)
+            });
+            let stages: Vec<Arc<SimStageState>> =
+                node.stages.lock().unwrap().values().cloned().collect();
+            for st in stages {
+                st.table.lock().unwrap().remove_peer(&banned);
+                st.table_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        }
+        update.newly_recorded
+    }
+
+    fn deliver_receipt(&self, from: PeerId, receipt: WorkReceipt) {
+        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.id != from && !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for target in targets {
+            if self.is_partitioned(from, target.id)
+                || target.is_banned(&from)
                 || self.rng_gossip.lock().unwrap().chance(drop_rate)
             {
                 continue;
@@ -679,8 +845,8 @@ impl FabricState {
 
     fn deliver_attestation(&self, from: PeerId, att: ReceiptAttestation) {
         let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
-        let targets: Vec<Arc<NodeState>> = self
-            .nodes
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
             .lock()
             .unwrap()
             .values()
@@ -689,7 +855,7 @@ impl FabricState {
             .collect();
         for target in targets {
             if self.is_partitioned(from, target.id)
-                || target.org.lock().unwrap().bans.is_banned(&from)
+                || target.is_banned(&from)
                 || self.rng_gossip.lock().unwrap().chance(drop_rate)
             {
                 continue;
@@ -702,13 +868,34 @@ impl FabricState {
         }
     }
 
-    /// Replays per-node organization accusation and work-ledger caches across reachable
-    /// live neighbors until a pass admits nothing. With gossip loss enabled,
-    /// subsequent ticks can deliver records missed during an earlier pass.
+    fn deliver_observer(&self, from: PeerId, order: DocOrder, rec: ObserverRecordV1) {
+        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.id != from && !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for target in targets {
+            if self.is_partitioned(from, target.id)
+                || target.is_banned(&from)
+                || self.rng_gossip.lock().unwrap().chance(drop_rate)
+            {
+                continue;
+            }
+            let mono_us = self.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            target.observe_directory_row(order, rec.clone(), mono_us);
+        }
+    }
+
+    /// Replays per-node organization accusation, work-ledger, and observer-directory caches
+    /// across reachable live neighbors until a pass admits nothing.
     fn replay_org_topic(&self) {
         let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
-        let nodes: Vec<Arc<NodeState>> = self
-            .nodes
+        let nodes: Vec<Arc<SimEndpointState>> = self
+            .endpoints
             .lock()
             .unwrap()
             .values()
@@ -733,13 +920,24 @@ impl FabricState {
                         store.attestations.values().cloned().collect::<Vec<_>>(),
                     )
                 };
-                if cached.is_empty() && receipts.is_empty() && attestations.is_empty() {
+                let obs_rows: Vec<(DocOrder, ObserverRecordV1)> = src
+                    .directory_rows
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                if cached.is_empty()
+                    && receipts.is_empty()
+                    && attestations.is_empty()
+                    && obs_rows.is_empty()
+                {
                     continue;
                 }
                 for dst in &nodes {
                     if src.id == dst.id
                         || self.is_partitioned(src.id, dst.id)
-                        || dst.org.lock().unwrap().bans.is_banned(&src.id)
+                        || dst.is_banned(&src.id)
                     {
                         continue;
                     }
@@ -764,6 +962,14 @@ impl FabricState {
                             changed = true;
                         }
                     }
+                    let mono_us = self.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    for (order, rec) in &obs_rows {
+                        if !self.rng_gossip.lock().unwrap().chance(drop_rate)
+                            && dst.observe_directory_row(*order, rec.clone(), mono_us)
+                        {
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {
@@ -772,28 +978,32 @@ impl FabricState {
         }
     }
 
-    fn broadcast_node_progress(self: &Arc<Self>, state: &NodeState) {
-        if state.closed.load(SeqCst) {
+    fn broadcast_stage_progress(
+        self: &Arc<Self>,
+        endpoint: &SimEndpointState,
+        stage: &SimStageState,
+    ) {
+        if endpoint.closed.load(SeqCst) {
             return;
         }
         let now = self.elapsed();
-        let progress = state.control.progress();
-        let effects = state
+        let progress = stage.control.progress();
+        let effects = stage
             .table
             .lock()
             .unwrap()
             .handle(now, Event::Update(progress));
         if effects.table_changed {
-            state.table_tx.send_modify(|v| *v = v.wrapping_add(1));
+            stage.table_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
         if let Some(b) = effects.broadcast {
             let record = StageProgress {
-                author: state.id,
+                author: endpoint.id,
                 incarnation: b.incarnation,
                 sequence: b.sequence,
-                address: state.id,
+                address: endpoint.id,
                 run_id: self.run_id,
-                stage_id: self.stage_id,
+                stage_id: stage.stage_id,
                 stage_round: b.progress.stage_round,
                 closed_round: b.progress.closed_round,
                 since_sync_tokens: b.progress.since_sync_tokens,
@@ -802,12 +1012,12 @@ impl FabricState {
                 looking_for_round: b.progress.looking_for_round,
                 ghost: b.progress.ghost,
             };
-            self.deliver_progress(state.id, record);
+            self.deliver_progress(endpoint.id, record);
         }
     }
 }
 
-/// A simulated process with seven byte lanes totaling 32 MiB. Nodes share
+/// A simulated process with twelve byte lanes totaling 32 MiB. Nodes share
 /// capacity and metrics, but each can shut down independently.
 #[derive(Clone)]
 pub struct SharedBudget(Arc<ByteBudget>);
@@ -827,6 +1037,11 @@ impl SharedBudget {
     /// Returns how many accumulator reservations encountered contention.
     pub fn accumulator_waits(&self) -> usize {
         self.0.accumulator_waits()
+    }
+
+    /// Returns the peak reserved bytes observed on `lane`.
+    pub fn lane_peak(&self, lane: Lane) -> usize {
+        self.0.lane_peak(lane)
     }
 }
 
@@ -850,7 +1065,7 @@ impl SimNetwork {
             fabric: Arc::new(FabricState {
                 origin: Instant::now(),
                 run_id,
-                stage_id,
+                default_stage_id: stage_id,
                 rng_groups: Mutex::new(SimRng::new(seed ^ 0x1111_2222_3333_4444)),
                 rng_gossip: Mutex::new(SimRng::new(seed ^ 0x5555_6666_7777_8888)),
                 rng_latency: Mutex::new(SimRng::new(seed ^ 0x9999_AAAA_BBBB_CCCC)),
@@ -859,10 +1074,16 @@ impl SimNetwork {
                 partitioned: Mutex::default(),
                 stalled_peers: Mutex::default(),
                 cut_upload_bytes: Mutex::default(),
+                stream_faults: Mutex::default(),
                 pipes: Mutex::default(),
-                nodes: Mutex::default(),
+                endpoints: Mutex::default(),
             }),
         }
+    }
+
+    /// Returns the current deterministic virtual Unix timestamp in microseconds.
+    pub fn unix_now_us(&self) -> u64 {
+        self.fabric.unix_now_us()
     }
 
     /// Updates fault-injection configuration dynamically mid-simulation.
@@ -918,7 +1139,7 @@ impl SimNetwork {
         self.fabric.wake_all_pipes();
     }
 
-    /// Injects a mid-stream reset on `peer`'s outbound upload streams after `bytes` written.
+    /// Injects a mid-stream reset on `peer`'s outbound SPARTA upload streams after `bytes` written.
     pub fn set_cut_upload(&self, peer: PeerId, bytes: Option<usize>) {
         let mut map = self.fabric.cut_upload_bytes.lock().unwrap();
         match bytes {
@@ -933,7 +1154,36 @@ impl SimNetwork {
         self.fabric.wake_all_pipes();
     }
 
-    /// Replays per-node organization-topic accusations across all reachable nodes.
+    /// Injects or clears a targeted stream fault on `(proto, from, to, dir)`.
+    pub fn set_stream_fault(
+        &self,
+        proto: SimProtocol,
+        from: PeerId,
+        to: PeerId,
+        dir: Direction,
+        fault: Option<StreamFault>,
+    ) {
+        let mut map = self.fabric.stream_faults.lock().unwrap();
+        match fault {
+            Some(f) => {
+                map.insert((proto, from, to, dir), f);
+            }
+            None => {
+                map.remove(&(proto, from, to, dir));
+            }
+        }
+        drop(map);
+        self.fabric.wake_all_pipes();
+    }
+
+    /// Clears all targeted stream faults and wakes stalled pipes.
+    pub fn clear_stream_faults(&self) {
+        self.fabric.stream_faults.lock().unwrap().clear();
+        self.fabric.wake_all_pipes();
+    }
+
+    /// Replays per-node organization accusations, work ledger, and observer directory
+    /// across all reachable nodes.
     pub fn sync_org_topic(&self) {
         self.fabric.replay_org_topic();
     }
@@ -942,11 +1192,18 @@ impl SimNetwork {
     /// for low-level pipe semantics testing (respects live faults & window).
     pub fn raw_pipe(&self, from: PeerId, to: PeerId, delay: Duration) -> (SimSend, SimRecv) {
         let window = self.fabric.faults.lock().unwrap().stream_window;
-        pipe_pair(self.fabric.clone(), from, to, true, window, Some(delay))
+        pipe_pair(
+            self.fabric.clone(),
+            SimProtocol::Sparta,
+            Direction::Request,
+            from,
+            to,
+            window,
+            Some(delay),
+        )
     }
 
-    /// Largest committed prefix on a live upload, including stream controls.
-    /// Useful for arming a fault after the first body fragment reaches the receiver.
+    /// Largest committed prefix on a live SPARTA upload, including stream controls.
     pub fn active_upload_bytes(&self, from: PeerId, to: PeerId) -> usize {
         self.fabric
             .pipes
@@ -958,7 +1215,8 @@ impl SimNetwork {
                 let s = p.lock().unwrap();
                 (s.from == from
                     && s.to == to
-                    && s.is_upload
+                    && s.proto == SimProtocol::Sparta
+                    && s.dir == Direction::Request
                     && !s.fin
                     && s.reset.is_none()
                     && s.stopped.is_none())
@@ -968,7 +1226,7 @@ impl SimNetwork {
             .unwrap_or_default()
     }
 
-    /// Adds a new peer node to the simulation fabric and replays reachable org accusations.
+    /// Adds a new peer node to the simulation fabric with its initial default stage.
     pub fn add_node(
         &self,
         id: PeerId,
@@ -986,69 +1244,116 @@ impl SimNetwork {
         sentinel: SentinelConfig,
         budget: &SharedBudget,
     ) -> Result<SimNode> {
+        initial.validate()?;
         let gate = SentinelGate::new(sentinel)?;
+        let incarnation = self.fabric.rng_incarnation.lock().unwrap().next_u64();
+        let stage_id = self.fabric.default_stage_id;
         let (publisher, _local_rx) = watch::channel(initial.clone());
         let control = StageControl::new(initial.clone(), publisher);
         let (table_tx, _) = watch::channel(0u64);
-        let table = ProgressTable::new(
-            id,
-            self.fabric.rng_incarnation.lock().unwrap().next_u64(),
-            self.fabric.run_id,
-            self.fabric.stage_id,
-            initial,
-        );
-        let state = Arc::new(NodeState {
-            id,
-            dispatcher: Arc::new(SpartaDispatcher::with_budget(budget.0.shared_endpoint())),
+        let table = ProgressTable::new(id, incarnation, self.fabric.run_id, stage_id, initial);
+        let stage_state = Arc::new(SimStageState {
+            stage_id,
             table: Mutex::new(table),
             table_tx,
             control,
             sentinel: Arc::new(Mutex::new(gate)),
-            org: Mutex::new(OrgStore::new(id, sentinel.ban_quorum)),
-            ledger: Mutex::default(),
             expiry_started: AtomicBool::new(false),
+        });
+        let mut stages = BTreeMap::new();
+        stages.insert(stage_id, stage_state.clone());
+        let (ban_tx, _) = watch::channel(BTreeSet::new());
+        let (directory_tx, _) = watch::channel(0u64);
+        let ep_budget = budget.0.shared_endpoint();
+        let boundary_admission = ep_budget.bulk_admission().clone();
+
+        let endpoint = Arc::new(SimEndpointState {
+            id,
+            incarnation,
+            dispatcher: Arc::new(SpartaDispatcher::with_budget(ep_budget)),
+            stages: Mutex::new(stages),
+            sentinel_cfg: sentinel,
+            org: Mutex::new(OrgStore::new(id, sentinel.ban_quorum)),
+            ban_tx,
+            ledger: Mutex::default(),
+            directory: Mutex::new(ObserverDirectory::default()),
+            directory_tx,
+            directory_rows: Mutex::default(),
+            local_doc_ts: Mutex::new(0),
+            boundary_catalog: Mutex::new(None),
+            boundary_admission,
+            boundary_limits: Mutex::new(BoundaryLimits::default()),
             tasks: Mutex::default(),
             closed: AtomicBool::new(false),
         });
         {
-            let mut nodes = self.fabric.nodes.lock().unwrap();
+            let mut nodes = self.fabric.endpoints.lock().unwrap();
             ensure!(!nodes.contains_key(&id), "duplicate sim peer");
-            nodes.insert(id, state.clone());
+            nodes.insert(id, endpoint.clone());
         }
-        state.start_expiry(self.fabric.origin);
-        // Reconcile existing reachable org accusations for late joiners (anti-entropy).
+        stage_state.start_expiry(&endpoint, self.fabric.origin);
         self.fabric.replay_org_topic();
+        let default_stage = SimStage {
+            fabric: self.fabric.clone(),
+            endpoint: endpoint.clone(),
+            stage: stage_state,
+        };
         let node = SimNode {
             fabric: self.fabric.clone(),
-            state,
+            endpoint,
+            default_stage,
         };
         node.broadcast_progress();
         Ok(node)
     }
 
-    /// Broadcasts every live node's current `StageProgress` (gossip heartbeat tick).
+    /// Broadcasts every live node's current `StageProgress` on every hosted stage
+    /// and reconciles org-topic state.
     pub fn tick_gossip(&self) {
-        let nodes: Vec<Arc<NodeState>> = self
+        let nodes: Vec<Arc<SimEndpointState>> = self
             .fabric
-            .nodes
+            .endpoints
             .lock()
             .unwrap()
             .values()
             .filter(|n| !n.closed.load(SeqCst))
             .cloned()
             .collect();
-        for node in nodes {
-            self.fabric.broadcast_node_progress(&node);
+        for ep in &nodes {
+            let stages: Vec<Arc<SimStageState>> =
+                ep.stages.lock().unwrap().values().cloned().collect();
+            for st in stages {
+                self.fabric.broadcast_stage_progress(ep, &st);
+            }
         }
         self.fabric.replay_org_topic();
     }
+
+    /// Broadcasts progress only for `stage_id` across all live nodes hosting that stage.
+    pub fn tick_stage_gossip(&self, stage_id: u16) {
+        let nodes: Vec<Arc<SimEndpointState>> = self
+            .fabric
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for ep in &nodes {
+            if let Some(st) = ep.stages.lock().unwrap().get(&stage_id).cloned() {
+                self.fabric.broadcast_stage_progress(ep, &st);
+            }
+        }
+    }
 }
 
-/// [`PeerNet`] implementation backed by [`SimNetwork`].
+/// [`PeerNet`] implementation backed by one stage on a [`SimNode`].
 #[derive(Clone)]
 pub struct SimPeerNet {
     fabric: Arc<FabricState>,
-    state: Arc<NodeState>,
+    endpoint: Arc<SimEndpointState>,
+    stage: Arc<SimStageState>,
 }
 
 impl StreamTransport for SimPeerNet {
@@ -1056,67 +1361,67 @@ impl StreamTransport for SimPeerNet {
     type Recv = SimRecv;
 
     fn peer_id(&self) -> PeerId {
-        self.state.id
+        self.endpoint.id
     }
 
     async fn open_bi(&self, peer: PeerId) -> Result<(SimSend, SimRecv)> {
-        ensure!(!self.state.closed.load(SeqCst), "local sim node closed");
+        ensure!(!self.endpoint.closed.load(SeqCst), "local sim node closed");
         ensure!(!self.is_banned(&peer), "remote sim peer is banned");
         ensure!(
-            !self.fabric.is_partitioned(self.state.id, peer),
+            !self.fabric.is_partitioned(self.endpoint.id, peer),
             "sim network partitioned"
         );
         let target = self
             .fabric
-            .nodes
+            .endpoints
             .lock()
             .unwrap()
             .get(&peer)
             .cloned()
             .context("unknown sim peer")?;
         ensure!(!target.closed.load(SeqCst), "remote sim node closed");
-        ensure!(
-            !target.org.lock().unwrap().bans.is_banned(&self.state.id),
-            "sim peer banned"
-        );
+        ensure!(!target.is_banned(&self.endpoint.id), "sim peer banned");
         let delay = self.fabric.sample_delay();
         if !delay.is_zero() {
             sleep(delay).await;
         }
-        // Re-check liveness, partition, and bans after dial latency.
-        ensure!(!self.state.closed.load(SeqCst), "local sim node closed");
+        ensure!(!self.endpoint.closed.load(SeqCst), "local sim node closed");
         ensure!(!target.closed.load(SeqCst), "remote sim node closed");
         ensure!(!self.is_banned(&peer), "remote sim peer is banned");
+        ensure!(!target.is_banned(&self.endpoint.id), "sim peer banned");
         ensure!(
-            !target.org.lock().unwrap().bans.is_banned(&self.state.id),
-            "sim peer banned"
-        );
-        ensure!(
-            !self.fabric.is_partitioned(self.state.id, peer),
+            !self.fabric.is_partitioned(self.endpoint.id, peer),
             "sim network partitioned"
         );
 
         target.reap_tasks();
         let mut tasks = target.tasks.lock().unwrap();
         let window = self.fabric.faults.lock().unwrap().stream_window;
-        let (a_tx, b_rx) = pipe_pair(self.fabric.clone(), self.state.id, peer, true, window, None);
-        let (b_tx, a_rx) = pipe_pair(
+        let (a_tx, b_rx) = pipe_pair(
             self.fabric.clone(),
+            SimProtocol::Sparta,
+            Direction::Request,
+            self.endpoint.id,
             peer,
-            self.state.id,
-            false,
             window,
             None,
         );
-        let from = self.state.id;
+        let (b_tx, a_rx) = pipe_pair(
+            self.fabric.clone(),
+            SimProtocol::Sparta,
+            Direction::Response,
+            peer,
+            self.endpoint.id,
+            window,
+            None,
+        );
+        let from = self.endpoint.id;
         let target_disp = target.dispatcher.clone();
-        // Pipes are now visible to shutdown/ban. Serialize the final check and
-        // task registration with draining the destination's JoinSet.
         ensure!(
-            !self.state.closed.load(SeqCst)
+            !self.endpoint.closed.load(SeqCst)
                 && !target.closed.load(SeqCst)
                 && !self.is_banned(&peer)
-                && !target.org.lock().unwrap().bans.is_banned(&from)
+                && !target.is_banned(&from)
                 && !self.fabric.is_partitioned(from, peer),
             "sim dial invalidated"
         );
@@ -1131,23 +1436,27 @@ impl Membership for SimPeerNet {
     type Watch = watch::Receiver<u64>;
 
     fn local_mode(&self) -> AveragingMode {
-        self.state.control.progress().mode
+        self.stage.control.progress().mode
     }
 
     fn remotes(&self) -> Remotes {
-        if self.state.closed.load(SeqCst) {
+        if self.endpoint.closed.load(SeqCst) {
             return Remotes::default();
         }
         Remotes::from_table(
-            &self.state.table.lock().unwrap(),
+            &self.stage.table.lock().unwrap(),
             self.fabric.elapsed(),
             |p| self.is_banned(p),
         )
     }
 
+    fn live_observers(&self) -> BTreeSet<PeerId> {
+        self.remotes().observers
+    }
+
     fn membership_watch(&self) -> Self::Watch {
-        self.state.start_expiry(self.fabric.origin);
-        self.state.table_tx.subscribe()
+        self.stage.start_expiry(&self.endpoint, self.fabric.origin);
+        self.stage.table_tx.subscribe()
     }
 }
 
@@ -1156,25 +1465,25 @@ impl CpuExecutor for SimPeerNet {
         &self,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.state.dispatcher.budget.cpu_inline(job).await
+        self.endpoint.dispatcher.budget.cpu_inline(job).await
     }
 }
 
 impl Organization for SimPeerNet {
     fn is_banned(&self, peer: &PeerId) -> bool {
-        self.state.org.lock().unwrap().bans.is_banned(peer)
+        self.endpoint.is_banned(peer)
     }
 
     fn accuse(&self, acc: Accusation) {
-        if self.state.closed.load(SeqCst)
+        if self.endpoint.closed.load(SeqCst)
             || !acc.is_valid()
-            || acc.accuser != self.state.id
-            || self.state.sentinel.lock().unwrap().config().mode != SentinelMode::Enforce
+            || acc.accuser != self.endpoint.id
+            || self.endpoint.sentinel_cfg.mode != SentinelMode::Enforce
         {
             return;
         }
         let should_send = self
-            .state
+            .endpoint
             .org
             .lock()
             .unwrap()
@@ -1183,42 +1492,45 @@ impl Organization for SimPeerNet {
         if !should_send {
             return;
         }
-        if self.fabric.apply_accusation(&self.state, &acc) {
-            self.fabric.deliver_accusation(self.state.id, acc);
+        if self.fabric.apply_accusation(&self.endpoint, &acc) {
+            self.fabric.deliver_accusation(self.endpoint.id, acc);
         }
     }
 
     fn record_work_receipt(&self, receipt: WorkReceipt) {
-        if self.state.closed.load(SeqCst) || !receipt.is_valid() || receipt.issuer != self.state.id
+        if self.endpoint.closed.load(SeqCst)
+            || !receipt.is_valid()
+            || receipt.issuer != self.endpoint.id
         {
             return;
         }
         if self
-            .state
+            .endpoint
             .ledger
             .lock()
             .unwrap()
             .observe_receipt(receipt.clone())
         {
-            self.fabric.deliver_receipt(self.state.id, receipt);
+            self.fabric.deliver_receipt(self.endpoint.id, receipt);
         }
     }
 
     fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
-        if self.state.closed.load(SeqCst)
+        if self.endpoint.closed.load(SeqCst)
             || !attestation.is_valid()
-            || attestation.attester != self.state.id
+            || attestation.attester != self.endpoint.id
         {
             return;
         }
         if self
-            .state
+            .endpoint
             .ledger
             .lock()
             .unwrap()
             .observe_attestation(attestation.clone())
         {
-            self.fabric.deliver_attestation(self.state.id, attestation);
+            self.fabric
+                .deliver_attestation(self.endpoint.id, attestation);
         }
     }
 }
@@ -1235,7 +1547,197 @@ impl PeerNet for SimPeerNet {
 
 impl SpartaNet for SimPeerNet {
     fn dispatcher(&self) -> &Arc<SpartaDispatcher<SimSend, SimRecv>> {
-        &self.state.dispatcher
+        &self.endpoint.dispatcher
+    }
+}
+
+/// Simulated `BoundaryNet` implementation backed by [`SimNetwork`] for deterministic
+/// `agora/boundary/2` checkpoint serving and fetching tests.
+#[derive(Clone)]
+pub struct SimBoundaryNet {
+    fabric: Arc<FabricState>,
+    endpoint: Arc<SimEndpointState>,
+    limits: BoundaryLimits,
+}
+
+fn sim_request_proof(peer: PeerId, canonical_body: &[u8]) -> ([u8; 32], Digest) {
+    let body_hash: Digest = *blake3::hash(canonical_body).as_bytes();
+    let mut h = blake3::Hasher::new();
+    h.update(b"agora-sim-boundary-proof-v2");
+    h.update(&peer);
+    h.update(&body_hash);
+    (*h.finalize().as_bytes(), body_hash)
+}
+
+impl StreamTransport for SimBoundaryNet {
+    type Send = SimSend;
+    type Recv = SimRecv;
+
+    fn peer_id(&self) -> PeerId {
+        self.endpoint.id
+    }
+
+    async fn open_bi(&self, peer: PeerId) -> Result<(SimSend, SimRecv)> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "local sim node closed");
+        ensure!(!self.is_banned(&peer), "remote sim peer is banned");
+        ensure!(
+            !self.fabric.is_partitioned(self.endpoint.id, peer),
+            "sim network partitioned"
+        );
+        let target = self
+            .fabric
+            .endpoints
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .cloned()
+            .context("unknown sim peer")?;
+        ensure!(!target.closed.load(SeqCst), "remote sim node closed");
+        ensure!(!target.is_banned(&self.endpoint.id), "sim peer banned");
+        let delay = self.fabric.sample_delay();
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
+        ensure!(!self.endpoint.closed.load(SeqCst), "local sim node closed");
+        ensure!(!target.closed.load(SeqCst), "remote sim node closed");
+        ensure!(!self.is_banned(&peer), "remote sim peer is banned");
+        ensure!(!target.is_banned(&self.endpoint.id), "sim peer banned");
+        ensure!(
+            !self.fabric.is_partitioned(self.endpoint.id, peer),
+            "sim network partitioned"
+        );
+        let catalog = target
+            .boundary_catalog
+            .lock()
+            .unwrap()
+            .clone()
+            .context("remote sim node is not serving boundaries")?;
+        let target_limits = *target.boundary_limits.lock().unwrap();
+        let target_net = SimBoundaryNet {
+            fabric: self.fabric.clone(),
+            endpoint: target.clone(),
+            limits: target_limits,
+        };
+
+        target.reap_tasks();
+        let mut tasks = target.tasks.lock().unwrap();
+        let window = self.fabric.faults.lock().unwrap().stream_window;
+        let (a_tx, b_rx) = pipe_pair(
+            self.fabric.clone(),
+            SimProtocol::Boundary,
+            Direction::Request,
+            self.endpoint.id,
+            peer,
+            window,
+            None,
+        );
+        let (b_tx, a_rx) = pipe_pair(
+            self.fabric.clone(),
+            SimProtocol::Boundary,
+            Direction::Response,
+            peer,
+            self.endpoint.id,
+            window,
+            None,
+        );
+        let from = self.endpoint.id;
+        ensure!(
+            !self.endpoint.closed.load(SeqCst)
+                && !target.closed.load(SeqCst)
+                && !self.is_banned(&peer)
+                && !target.is_banned(&from)
+                && !self.fabric.is_partitioned(from, peer),
+            "sim boundary dial invalidated"
+        );
+        tasks.spawn(async move {
+            let _ =
+                boundary_serve(&target_net, &InlineBoundaryIo, from, (b_tx, b_rx), &catalog).await;
+        });
+        Ok((a_tx, a_rx))
+    }
+}
+
+impl Organization for SimBoundaryNet {
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        self.endpoint.is_banned(peer)
+    }
+
+    fn accuse(&self, _acc: Accusation) {}
+    fn record_work_receipt(&self, _receipt: WorkReceipt) {}
+    fn attest_work_receipt(&self, _attestation: ReceiptAttestation) {}
+}
+
+impl ObserverOrg for SimBoundaryNet {
+    type DirWatch = watch::Receiver<u64>;
+
+    fn observer(&self, peer: PeerId) -> Option<ObserverFact> {
+        self.endpoint.directory.lock().unwrap().get(&peer).cloned()
+    }
+
+    fn directory_watch(&self) -> Self::DirWatch {
+        self.endpoint.directory_tx.subscribe()
+    }
+
+    async fn publish_observer(&self, rec: ObserverRecordV1) -> Result<DocOrder> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
+        ensure!(
+            rec.peer == self.endpoint.id,
+            "observer record peer mismatch"
+        );
+        let encoded = encode_observer(&rec)?;
+        let ts = self
+            .endpoint
+            .next_doc_timestamp_us(self.fabric.unix_now_us());
+        let order = DocOrder {
+            timestamp_us: ts,
+            content_hash: *blake3::hash(&encoded).as_bytes(),
+        };
+        let mono_us = self.fabric.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if self
+            .endpoint
+            .observe_directory_row(order, rec.clone(), mono_us)
+        {
+            self.fabric.deliver_observer(self.endpoint.id, order, rec);
+        }
+        Ok(order)
+    }
+}
+
+impl BoundaryNet for SimBoundaryNet {
+    fn boundary_limits(&self) -> &BoundaryLimits {
+        &self.limits
+    }
+
+    fn boundary_stop(&self) -> CancellationToken {
+        self.endpoint.dispatcher.stop.clone()
+    }
+
+    fn ban_watch(&self) -> watch::Receiver<BTreeSet<PeerId>> {
+        self.endpoint.ban_tx.subscribe()
+    }
+
+    fn budget(&self) -> &ByteBudget {
+        &self.endpoint.dispatcher.budget
+    }
+
+    fn bulk_admission(&self) -> &Arc<BulkAdmission> {
+        &self.endpoint.boundary_admission
+    }
+
+    fn make_request(&self, body: RequestBody) -> Result<BoundaryRequest> {
+        let raw = postcard::to_allocvec(&body)?;
+        let (proof, _) = sim_request_proof(self.endpoint.id, &raw);
+        Ok(BoundaryRequest { body, proof })
+    }
+
+    fn verify_request(&self, remote: PeerId, req: &BoundaryRequest) -> Result<Digest> {
+        let raw = postcard::to_allocvec(&req.body)?;
+        let (expected, hash) = sim_request_proof(remote, &raw);
+        ensure!(
+            req.proof == expected,
+            "invalid simulated boundary request proof"
+        );
+        Ok(hash)
     }
 }
 
@@ -1255,81 +1757,93 @@ pub struct SimRoundResult {
     pub stats: TransferStats,
 }
 
-/// Simulated peer node running the exact production protocol and transport loops.
-pub struct SimNode {
+/// Handle to one pipeline stage hosted on a [`SimNode`].
+#[derive(Clone)]
+pub struct SimStage {
     fabric: Arc<FabricState>,
-    state: Arc<NodeState>,
+    endpoint: Arc<SimEndpointState>,
+    stage: Arc<SimStageState>,
 }
 
-impl SimNode {
-    /// Returns this node's authenticated peer identity.
+impl SimStage {
+    /// Returns this stage's identifier (`0..S`).
+    pub fn stage_id(&self) -> u16 {
+        self.stage.stage_id
+    }
+
+    /// Returns the owning node's peer identifier.
     pub fn peer_id(&self) -> PeerId {
-        self.state.id
+        self.endpoint.id
     }
 
-    /// Returns the local [`StageControl`] handle.
+    /// Returns this stage's [`StageControl`] handle.
     pub fn control(&self) -> StageControl {
-        self.state.control.clone()
+        self.stage.control.clone()
     }
 
-    /// Returns `true` if `peer` is currently banned on this node.
-    pub fn is_banned(&self, peer: &PeerId) -> bool {
-        self.state.org.lock().unwrap().bans.is_banned(peer)
-    }
-
-    /// Returns the current number of distinct votes recorded against `target`.
-    pub fn ban_votes(&self, target: &PeerId) -> usize {
-        self.state.org.lock().unwrap().bans.vote_count(target)
-    }
-
-    /// Returns a deterministic snapshot of post-SENTINEL attested credits across all peers.
-    pub fn ledger_snapshot(&self) -> BTreeMap<PeerId, PeerLedgerStats> {
-        let org = self.state.org.lock().unwrap();
-        let ledger = self.state.ledger.lock().unwrap();
-        ledger.ledger.snapshot(|p| org.bans.is_banned(p))
-    }
-
-    /// Returns post-SENTINEL attested credits for a single `peer`.
-    pub fn peer_credits(&self, peer: &PeerId) -> PeerLedgerStats {
-        let org = self.state.org.lock().unwrap();
-        let ledger = self.state.ledger.lock().unwrap();
-        ledger.ledger.peer_stats(peer, |p| org.bans.is_banned(p))
-    }
-
-    /// Returns `(live_bytes, peak_bytes, peak_cpu_jobs)` for this node's possibly shared 32 MiB budget.
-    pub fn budget_metrics(&self) -> (usize, usize, usize) {
-        self.state.dispatcher.budget.metrics()
-    }
-
-    /// Returns `(active_match_routes, active_reducer_routes)` for leak assertions.
-    pub fn active_routes(&self) -> (usize, usize) {
-        self.state.dispatcher.active_routes()
-    }
-
-    /// Returns a [`SimPeerNet`] handle for this node.
+    /// Returns a [`SimPeerNet`] handle bound to this stage.
     pub fn net(&self) -> SimPeerNet {
         SimPeerNet {
             fabric: self.fabric.clone(),
-            state: self.state.clone(),
+            endpoint: self.endpoint.clone(),
+            stage: self.stage.clone(),
         }
     }
 
-    /// Records `tokens` from a local optimizer step and broadcasts updated progress.
+    /// Records `tokens` from a local optimizer step on this stage and broadcasts progress.
     pub fn record_step(&self, tokens: u64) -> Result<()> {
-        self.state.control.record_step(tokens)?;
+        self.stage.control.record_step(tokens)?;
         self.broadcast_progress();
         Ok(())
     }
 
-    /// Broadcasts this node's current `LocalProgress` through the simulated gossip fabric.
+    /// Broadcasts this stage's current `LocalProgress` through the simulated gossip fabric.
     pub fn broadcast_progress(&self) {
-        self.fabric.broadcast_node_progress(&self.state);
+        self.fabric
+            .broadcast_stage_progress(&self.endpoint, &self.stage);
+    }
+
+    /// Announces `looking_for_round = Some(round)` on this stage and broadcasts progress.
+    pub fn announce_seek(&self, round: u64) -> Result<()> {
+        self.stage.control.seeking(round)?;
+        self.broadcast_progress();
+        Ok(())
+    }
+
+    /// Cancels any pending seek or inflight round on this stage and broadcasts progress.
+    pub fn cancel_seek(&self) {
+        self.stage.control.cancel_pending(self.fabric.elapsed());
+        self.broadcast_progress();
+    }
+
+    /// Returns live non-banned remote membership on this stage.
+    pub fn remotes(&self) -> Remotes {
+        self.net().remotes()
+    }
+
+    /// Returns the elected matchmaker for `round` on this stage given current membership.
+    pub fn matchmaker_for(&self, round: u64) -> Option<PeerId> {
+        let now = self.fabric.elapsed();
+        let banned: Vec<PeerId> = self
+            .endpoint
+            .org
+            .lock()
+            .unwrap()
+            .bans
+            .banned_peers()
+            .copied()
+            .collect();
+        self.stage
+            .table
+            .lock()
+            .unwrap()
+            .matchmaker_for(now, round, &banned)
     }
 
     /// Checks whether a round is due according to [`StageSchedule::should_seek_round`](crate::net::protocol::scheduling::StageSchedule::should_seek_round).
     pub fn due(&self, threshold: u64, interval: Duration, drain: bool) -> Result<Option<u64>> {
         let remotes = self.net().remotes();
-        self.state.control.change(|s| {
+        self.stage.control.change(|s| {
             s.should_seek_round(self.fabric.elapsed(), remotes, threshold, interval, drain)
         })
     }
@@ -1341,15 +1855,31 @@ impl SimNode {
 
     fn broadcast_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
         let fabric = self.fabric.clone();
-        let state = self.state.clone();
-        Arc::new(move || fabric.broadcast_node_progress(&state))
+        let endpoint = self.endpoint.clone();
+        let stage = self.stage.clone();
+        Arc::new(move || fabric.broadcast_stage_progress(&endpoint, &stage))
+    }
+
+    /// Runs a round if [`Self::due`] returns `Some(round)`, otherwise returns `Ok(None)`.
+    pub async fn run_due(
+        &self,
+        threshold: u64,
+        interval: Duration,
+        drain: bool,
+        sparta: &mut Sparta,
+        codec: WireCodec,
+        limits: RoundLimits,
+    ) -> Result<Option<SimRoundResult>> {
+        let Some(round) = self.due(threshold, interval, drain)? else {
+            return Ok(None);
+        };
+        self.run_round(round, sparta, codec, limits).await
     }
 
     /// Runs one complete production `elect -> accept -> execute -> apply` round on `sparta`.
     ///
-    /// Uses the shared RAII `SeekingGuard` and `RoundLease` from `scheduling` so
-    /// cancelling the returned future at any `.await` cleanly rolls back seeking/inflight
-    /// state and tokens. Returns `Ok(None)` if matchmaking skipped (solo/timeout/no group).
+    /// Supports both `AveragingMode::Normal` (delayed correction) and
+    /// `AveragingMode::Observer` (`snapshot_receive_only` + `ApplyKind::ReplaceSelected`).
     pub async fn run_round(
         &self,
         round: u64,
@@ -1357,14 +1887,15 @@ impl SimNode {
         codec: WireCodec,
         limits: RoundLimits,
     ) -> Result<Option<SimRoundResult>> {
-        ensure!(!self.state.closed.load(SeqCst), "sim node closed");
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
         let net = self.net();
-        let p = self.state.control.progress();
+        let p = self.stage.control.progress();
+        let is_observer = p.mode == AveragingMode::Observer;
         let req = JoinGroupReq {
             run_id: self.fabric.run_id,
-            stage_id: self.fabric.stage_id,
+            stage_id: self.stage.stage_id,
             round,
-            peer_id: self.state.id,
+            peer_id: self.endpoint.id,
             bandwidth_mbps: p.bandwidth_mbps,
             mode: p.mode,
             layout_fingerprint: sparta.layout_fingerprint(),
@@ -1373,10 +1904,10 @@ impl SimNode {
             limits,
         };
         req.validate()?;
-        let mut route = self.state.dispatcher.match_route(&req)?;
-        self.state.control.seeking(round)?;
+        let mut route = self.endpoint.dispatcher.match_route(&req)?;
+        self.stage.control.seeking(round)?;
         let mut seek_guard = SeekingGuard::new(
-            self.state.control.clone(),
+            self.stage.control.clone(),
             self.clock_fn(),
             Some(self.broadcast_fn()),
         );
@@ -1390,14 +1921,13 @@ impl SimNode {
         };
         let election = tokio::select! {
             biased;
-            _ = self.state.dispatcher.stop.cancelled() => bail!("sim node closed"),
+            _ = self.endpoint.dispatcher.stop.cancelled() => bail!("sim node closed"),
             res = streams::elect(&net, req, &mut route) => res,
             _ = rebroadcast => unreachable!(),
         };
         let mut reservation = match election? {
             Some(res) => res,
             None => {
-                // Dropping `seek_guard` clears `looking_for_round`, backs off, and broadcasts.
                 drop(seek_guard);
                 return Ok(None);
             }
@@ -1409,37 +1939,48 @@ impl SimNode {
                 .group
                 .ordered_peers
                 .iter()
-                .all(|(p, _)| !self.is_banned(p)),
+                .all(|(p, _)| !self.endpoint.is_banned(p)),
             "banned member"
         );
         let key = reservation.group.key();
         let weight = seek_guard.control().change(|s| s.accept(key))?;
         seek_guard.disarm();
         let mut lease = RoundLease::new(
-            self.state.control.clone(),
+            self.stage.control.clone(),
             self.clock_fn(),
             Some(self.broadcast_fn()),
             key,
         );
         self.broadcast_progress();
 
-        let snapshot = sparta.snapshot(reservation.group.snapshot_key())?;
+        let snap_key = reservation.group.snapshot_key();
+        let snapshot = if is_observer {
+            sparta.snapshot_receive_only(snap_key)?
+        } else {
+            sparta.snapshot(snap_key)?
+        };
         let (means, evidence, stats) = tokio::select! {
             biased;
-            _ = self.state.dispatcher.stop.cancelled() => bail!("sim node closed"),
+            _ = self.endpoint.dispatcher.stop.cancelled() => bail!("sim node closed"),
             r = streams::execute(
-            &net,
-            &mut reservation,
-            self.state.sentinel.clone(),
-            snapshot.clone(),
-            weight,
-        ) => r?,
+                &net,
+                &mut reservation,
+                self.stage.sentinel.clone(),
+                snapshot.clone(),
+                weight,
+            ) => r?,
         };
-        ensure!(!self.state.closed.load(SeqCst), "sim node closed");
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
         let group = reservation.group.clone();
         drop(reservation);
 
-        let updated_elems = sparta.apply_chunks(&snapshot, group.snapshot_key(), &means)?;
+        let kind = if is_observer {
+            ApplyKind::ReplaceSelected
+        } else {
+            ApplyKind::DelayedCorrection
+        };
+        let updated_elems =
+            sparta.apply_chunks_with(&snapshot, group.snapshot_key(), &means, kind)?;
         lease.finish(updated_elems > 0)?;
 
         Ok(Some(SimRoundResult {
@@ -1451,34 +1992,342 @@ impl SimNode {
             stats,
         }))
     }
+}
+
+/// Simulated peer node running the exact production protocol and transport loops.
+pub struct SimNode {
+    fabric: Arc<FabricState>,
+    endpoint: Arc<SimEndpointState>,
+    default_stage: SimStage,
+}
+
+impl SimNode {
+    /// Returns this node's authenticated peer identity.
+    pub fn peer_id(&self) -> PeerId {
+        self.endpoint.id
+    }
+
+    /// Returns this node's deterministic endpoint incarnation.
+    pub fn incarnation(&self) -> u64 {
+        self.endpoint.incarnation
+    }
+
+    /// Registers an additional logical pipeline stage on this single endpoint.
+    pub fn add_stage(&self, stage_id: u16, initial: LocalProgress) -> Result<SimStage> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
+        initial.validate()?;
+        let gate = SentinelGate::new(self.endpoint.sentinel_cfg)?;
+        let (publisher, _local_rx) = watch::channel(initial.clone());
+        let control = StageControl::new(initial.clone(), publisher);
+        let (table_tx, _) = watch::channel(0u64);
+        let table = ProgressTable::new(
+            self.endpoint.id,
+            self.endpoint.incarnation,
+            self.fabric.run_id,
+            stage_id,
+            initial,
+        );
+        let stage_state = Arc::new(SimStageState {
+            stage_id,
+            table: Mutex::new(table),
+            table_tx,
+            control,
+            sentinel: Arc::new(Mutex::new(gate)),
+            expiry_started: AtomicBool::new(false),
+        });
+        {
+            let mut map = self.endpoint.stages.lock().unwrap();
+            ensure!(
+                !map.contains_key(&stage_id),
+                "duplicate stage {stage_id} on sim node"
+            );
+            map.insert(stage_id, stage_state.clone());
+        }
+        stage_state.start_expiry(&self.endpoint, self.fabric.origin);
+        let handle = SimStage {
+            fabric: self.fabric.clone(),
+            endpoint: self.endpoint.clone(),
+            stage: stage_state,
+        };
+        handle.broadcast_progress();
+        Ok(handle)
+    }
+
+    /// Returns a handle to `stage_id` if hosted on this endpoint.
+    pub fn stage(&self, stage_id: u16) -> Option<SimStage> {
+        let stage = self
+            .endpoint
+            .stages
+            .lock()
+            .unwrap()
+            .get(&stage_id)
+            .cloned()?;
+        Some(SimStage {
+            fabric: self.fabric.clone(),
+            endpoint: self.endpoint.clone(),
+            stage,
+        })
+    }
+
+    /// Returns the local [`StageControl`] handle for the default stage.
+    pub fn control(&self) -> StageControl {
+        self.default_stage.control()
+    }
+
+    /// Returns `true` if `peer` is currently banned on this node.
+    pub fn is_banned(&self, peer: &PeerId) -> bool {
+        self.endpoint.is_banned(peer)
+    }
+
+    /// Returns the current number of distinct votes recorded against `target`.
+    pub fn ban_votes(&self, target: &PeerId) -> usize {
+        self.endpoint.org.lock().unwrap().bans.vote_count(target)
+    }
+
+    /// Returns the number of accusations authored by `accuser` recorded on this node.
+    pub fn accusations_authored_by(&self, accuser: &PeerId) -> usize {
+        self.endpoint
+            .org
+            .lock()
+            .unwrap()
+            .envelopes
+            .keys()
+            .filter(|(_, a)| a == accuser)
+            .count()
+    }
+
+    /// Pins an operator-configured Observer peer so it is retained across the 512-entry bound.
+    pub fn pin_observer(&self, peer: Option<PeerId>) {
+        self.endpoint
+            .directory
+            .lock()
+            .unwrap()
+            .set_pinned_peer(peer);
+    }
+
+    /// Directly injects an accusation into this node and propagates it (for DST ban scenarios).
+    pub fn submit_accusation(&self, acc: Accusation) {
+        if self.fabric.apply_accusation(&self.endpoint, &acc) {
+            self.fabric.deliver_accusation(self.endpoint.id, acc);
+        }
+    }
+
+    /// Publishes an [`ObserverRecordV1`] into this node's simulated `iroh-docs` directory
+    /// and replicates it to reachable non-banned peers.
+    pub fn publish_observer(&self, rec: ObserverRecordV1) -> Result<()> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
+        ensure!(
+            rec.peer == self.endpoint.id,
+            "observer record peer mismatch"
+        );
+        let encoded = encode_observer(&rec)?;
+        let ts = self
+            .endpoint
+            .next_doc_timestamp_us(self.fabric.unix_now_us());
+        let order = DocOrder {
+            timestamp_us: ts,
+            content_hash: *blake3::hash(&encoded).as_bytes(),
+        };
+        let mono_us = self.fabric.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if self
+            .endpoint
+            .observe_directory_row(order, rec.clone(), mono_us)
+        {
+            self.fabric.deliver_observer(self.endpoint.id, order, rec);
+        }
+        Ok(())
+    }
+
+    /// Returns the latest observed [`ObserverFact`] for `peer`, if any.
+    pub fn directory_observer(&self, peer: PeerId) -> Option<ObserverFact> {
+        self.endpoint.directory.lock().unwrap().get(&peer).cloned()
+    }
+
+    /// Starts serving frozen checkpoints from `catalog` over simulated `agora/boundary/2`.
+    pub fn serve_boundaries(&self, catalog: SharedCatalog) {
+        *self.endpoint.boundary_catalog.lock().unwrap() = Some(catalog);
+    }
+
+    /// Stops accepting new `agora/boundary/2` requests on this node.
+    pub fn stop_boundaries(&self) {
+        *self.endpoint.boundary_catalog.lock().unwrap() = None;
+    }
+
+    /// Configures `agora/boundary/2` timeouts and rate caps on this node.
+    pub fn set_boundary_limits(&self, limits: BoundaryLimits) {
+        *self.endpoint.boundary_limits.lock().unwrap() = limits;
+    }
+
+    /// Builds a content-addressed [`FrozenArtifact`] from owned CPU stage slices.
+    pub fn build_artifact(
+        &self,
+        expected: &ExpectedBoundary,
+        stamp: ImageStamp,
+        stage_slices: &[(u16, &[f32])],
+        permit: ArtifactPermit,
+    ) -> Result<Arc<FrozenArtifact>> {
+        build_frozen_artifact(expected, stamp, stage_slices, permit)
+    }
+
+    /// Selects and pins a fresh serving Observer snapshot from this node's directory.
+    pub fn select_snapshot(
+        &self,
+        peer: PeerId,
+        run_id: RunId,
+        snapshot_id: Option<Digest>,
+    ) -> Result<SelectedSnapshot> {
+        ensure!(!self.is_banned(&peer), "observer peer is banned");
+        let mono_us = self.fabric.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let dir = self.endpoint.directory.lock().unwrap();
+        let fact = dir.get(&peer).context("observer peer not in directory")?;
+        ensure!(
+            fact.record.run_id == run_id && fact.record.serving,
+            "observer not serving run"
+        );
+        ensure!(
+            dir.is_fresh_at(&peer, self.fabric.unix_now_us(), Some(mono_us)),
+            "observer directory entry is stale"
+        );
+        let snap = fact
+            .record
+            .snapshot
+            .as_ref()
+            .context("serving observer missing snapshot summary")?;
+        if let Some(pin) = snapshot_id {
+            ensure!(snap.snapshot_id == pin, "observer snapshot_id mismatch");
+        }
+        Ok(SelectedSnapshot {
+            fact: fact.clone(),
+            snapshot_id: snap.snapshot_id,
+            addr: None,
+        })
+    }
+
+    /// Fetches and verifies a `Full` or `Stage(k)` checkpoint over simulated `agora/boundary/2`.
+    pub async fn fetch_boundary(
+        &self,
+        expected: Arc<ExpectedBoundary>,
+        pin: &SelectedSnapshot,
+        scope: LoadScope,
+        deadline: Instant,
+    ) -> Result<VerifiedDownload> {
+        let limits = *self.endpoint.boundary_limits.lock().unwrap();
+        let bnet = SimBoundaryNet {
+            fabric: self.fabric.clone(),
+            endpoint: self.endpoint.clone(),
+            limits,
+        };
+        boundary_fetch(&bnet, &InlineBoundaryIo, expected, pin, scope, deadline)
+            .await
+            .map_err(|e| crate::net::transport_fetch_error_kind(e).1)
+    }
+
+    /// Returns a deterministic snapshot of post-SENTINEL attested credits across all peers.
+    pub fn ledger_snapshot(&self) -> BTreeMap<PeerId, PeerLedgerStats> {
+        let org = self.endpoint.org.lock().unwrap();
+        let ledger = self.endpoint.ledger.lock().unwrap();
+        ledger.ledger.snapshot(|p| org.bans.is_banned(p))
+    }
+
+    /// Returns post-SENTINEL attested credits for a single `peer`.
+    pub fn peer_credits(&self, peer: &PeerId) -> PeerLedgerStats {
+        let org = self.endpoint.org.lock().unwrap();
+        let ledger = self.endpoint.ledger.lock().unwrap();
+        ledger.ledger.peer_stats(peer, |p| org.bans.is_banned(p))
+    }
+
+    /// Returns `(live_bytes, peak_bytes, peak_cpu_jobs)` for this node's 32 MiB budget.
+    pub fn budget_metrics(&self) -> (usize, usize, usize) {
+        self.endpoint.dispatcher.budget.metrics()
+    }
+
+    /// Returns the peak reserved bytes observed on `lane`.
+    pub fn lane_peak(&self, lane: Lane) -> usize {
+        self.endpoint.dispatcher.budget.lane_peak(lane)
+    }
+
+    /// Returns `(active_match_routes, active_reducer_routes)` for leak assertions.
+    pub fn active_routes(&self) -> (usize, usize) {
+        self.endpoint.dispatcher.active_routes()
+    }
+
+    /// Returns the active Observer follower route count for leak assertions.
+    pub fn active_follow_routes(&self) -> usize {
+        self.endpoint.dispatcher.active_follow_routes()
+    }
+
+    /// Returns a [`SimPeerNet`] handle for the default stage.
+    pub fn net(&self) -> SimPeerNet {
+        self.default_stage.net()
+    }
+
+    /// Records `tokens` from a local optimizer step on the default stage and broadcasts progress.
+    pub fn record_step(&self, tokens: u64) -> Result<()> {
+        self.default_stage.record_step(tokens)
+    }
+
+    /// Broadcasts the default stage's current `LocalProgress`.
+    pub fn broadcast_progress(&self) {
+        self.default_stage.broadcast_progress();
+    }
+
+    /// Checks whether a round is due on the default stage.
+    pub fn due(&self, threshold: u64, interval: Duration, drain: bool) -> Result<Option<u64>> {
+        self.default_stage.due(threshold, interval, drain)
+    }
+
+    /// Runs one complete production SPARTA round on the default stage.
+    pub async fn run_round(
+        &self,
+        round: u64,
+        sparta: &mut Sparta,
+        codec: WireCodec,
+        limits: RoundLimits,
+    ) -> Result<Option<SimRoundResult>> {
+        self.default_stage
+            .run_round(round, sparta, codec, limits)
+            .await
+    }
 
     /// Unregister exactly once so stale handles cannot shut down a replacement.
     fn stop(&self) {
-        let mut nodes = self.fabric.nodes.lock().unwrap();
-        if self.state.closed.swap(true, SeqCst) {
+        let mut nodes = self.fabric.endpoints.lock().unwrap();
+        if self.endpoint.closed.swap(true, SeqCst) {
             return;
         }
-        let id = self.state.id;
-        self.state.dispatcher.stop.cancel();
-        self.state.dispatcher.budget.stop_admission();
-        self.state.table_tx.send_modify(|v| *v = v.wrapping_add(1));
-        self.state.control.cancel_pending(self.fabric.elapsed());
+        let id = self.endpoint.id;
+        self.endpoint.dispatcher.stop.cancel();
+        self.endpoint.dispatcher.cancel_followers(None);
+        self.endpoint.dispatcher.budget.stop_admission();
+        *self.endpoint.boundary_catalog.lock().unwrap() = None;
+        let stages: Vec<Arc<SimStageState>> = self
+            .endpoint
+            .stages
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for st in stages {
+            st.table_tx.send_modify(|v| *v = v.wrapping_add(1));
+            st.control.cancel_pending(self.fabric.elapsed());
+        }
         self.fabric
             .abort_pipes_matching(1, |a, b| a == id || b == id);
         nodes.remove(&id);
-        self.state.tasks.lock().unwrap().abort_all();
+        self.endpoint.tasks.lock().unwrap().abort_all();
     }
 
     /// Shuts down all inbound simulation handler tasks, aborts active pipes,
     /// and drains the byte budget.
     pub async fn shutdown(&self) {
         self.stop();
-        let mut tasks = std::mem::take(&mut *self.state.tasks.lock().unwrap());
+        let mut tasks = std::mem::take(&mut *self.endpoint.tasks.lock().unwrap());
         tasks.shutdown().await;
-        self.state.dispatcher.budget.close().await;
+        self.endpoint.dispatcher.budget.close().await;
     }
 
-    /// Asserts core safety, schedule-cleanliness, & resource-leak invariants for this node.
+    /// Asserts core safety, schedule-cleanliness, and resource-leak invariants across all stages.
     pub fn assert_invariants(&self) -> Result<()> {
         let (live, peak, jobs) = self.budget_metrics();
         ensure!(live == 0, "leaked budget bytes: {live}");
@@ -1492,7 +2341,21 @@ impl SimNode {
             m == 0 && r == 0,
             "leaked dispatcher routes: match={m} reducer={r}"
         );
-        self.state.control.assert_clean()?;
+        if self.endpoint.closed.load(SeqCst) {
+            let f = self.active_follow_routes();
+            ensure!(f == 0, "leaked follower routes after shutdown: {f}");
+        }
+        let stages: Vec<Arc<SimStageState>> = self
+            .endpoint
+            .stages
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for st in stages {
+            st.control.assert_clean()?;
+        }
         Ok(())
     }
 }

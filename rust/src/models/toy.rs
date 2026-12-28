@@ -114,6 +114,21 @@ impl ToyCausalLm {
         Ok((spec, assets))
     }
 
+    /// Reopens an existing Toy fixture directory without rewriting any files.
+    pub fn open_fixture(dir: &Path) -> Result<(Self, VerifiedAssets)> {
+        let config_bytes = fs::read(dir.join("config.json"))?;
+        let tok_bytes = fs::read(dir.join("tokenizer.json"))?;
+        let base_bytes = fs::read(dir.join("model.safetensors"))?;
+        let spec = Self {
+            config_sha256: Sha256::digest(&config_bytes).into(),
+            tokenizer_sha256: Sha256::digest(&tok_bytes).into(),
+            base_weights_sha256: Sha256::digest(&base_bytes).into(),
+            built_stages: Arc::new(AtomicUsize::new(0)),
+        };
+        let assets = spec.verify_assets(dir)?;
+        Ok((spec, assets))
+    }
+
     /// Number of stages built through [`ModelSpec::build_stage`] since creation/reset.
     pub fn built_stage_count(&self) -> usize {
         self.built_stages.load(Ordering::SeqCst)
@@ -929,6 +944,8 @@ mod tests {
                     module: s.module,
                     sparta: sp,
                     optimizer: opt,
+                    stage_round: 0,
+                    param_version: 1,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1252,6 +1269,72 @@ mod tests {
                 .double_value(&[]))
         })?;
         assert!((reloaded_val - final_val).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_freeze_first_preimage_matches_oracle_across_repeated_applies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (toy, assets) = ToyCausalLm::create_fixture(dir.path())?;
+        let p2 = toy.pipeline(&Split::Balanced { stages: 2 })?;
+        let loaded = toy.load(
+            &assets,
+            &p2,
+            LoadScope::Full,
+            CheckpointSource::Base,
+            Device::Cpu,
+        )?;
+        let mut sparta = Sparta::new(&loaded.stages[0].store, 1337)?;
+        let total = sparta.total_elems();
+
+        // Synchronous ground-truth oracle before any concurrent mutations.
+        let mut oracle = vec![0.0f32; total];
+        sparta.read_canonical_slice(0, &mut oracle)?;
+
+        // Simulate an in-progress incremental freeze at cursor = total / 3.
+        let cursor = total / 3;
+        let mut frozen = vec![0.0f32; total];
+        let mut bits = vec![0u64; total.div_ceil(64)];
+        sparta.read_canonical_slice(0, &mut frozen[..cursor])?;
+
+        // Mutate the SAME round-1 selector TWICE with different replacement values while
+        // preserving first preimages before each apply (P1.10, P1.18).
+        for (attempt, fill_val) in [(1u8, 42.0f32), (2u8, -99.0f32)] {
+            let key = SnapshotKey {
+                run: [1; 32],
+                stage: 0,
+                round: 1,
+                group: [attempt; 16],
+                layout: sparta.layout_fingerprint(),
+                codec: WireCodec::Raw(WirePrecision::Fp32),
+                partition_elems: sparta.partition_len(1),
+                chunk_elems: 524_288,
+            };
+            let snap = sparta.snapshot_receive_only(key)?;
+            sparta.preserve_preimages_for_freeze(&snap, &mut frozen, cursor, &mut bits)?;
+            let means = vec![Some(vec![fill_val; sparta.partition_len(1)])];
+            sparta.apply_chunks_with(&snap, key, &means, crate::tch::ApplyKind::ReplaceSelected)?;
+        }
+
+        // Complete the remaining prefix copy skipping already-preserved first-preimage bits.
+        let mut tail = vec![0.0f32; total - cursor];
+        sparta.read_canonical_slice(cursor, &mut tail)?;
+        for (offset, &v) in tail.iter().enumerate() {
+            let global = cursor + offset;
+            if bits[global / 64] & (1u64 << (global % 64)) == 0 {
+                frozen[global] = v;
+            }
+        }
+        // Frozen image must be BIT-EXACT identical to the pre-mutation oracle!
+        assert_eq!(
+            frozen.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            oracle.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "first-preimage freeze diverged from synchronous oracle after repeated applies"
+        );
+        // Meanwhile live weights genuinely reflect the second replacement (-99.0).
+        let mut live = vec![0.0f32; total];
+        sparta.read_canonical_slice(0, &mut live)?;
+        assert!(live.contains(&-99.0));
         Ok(())
     }
 }

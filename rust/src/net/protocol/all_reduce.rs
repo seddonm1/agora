@@ -1,5 +1,9 @@
 //! Stream bindings, sender transitions, evidence and checked buffer dimensions.
-use super::{PeerId, matchmaking::GroupInfo, scheduling::RoundKey};
+use super::{
+    AveragingMode, PeerId,
+    matchmaking::{ExchangeFlow, GroupInfo},
+    scheduling::RoundKey,
+};
 use crate::{
     core::all_reduce::partition::DEFAULT_CHUNK_ELEMS,
     tch::{WireCodec, codec},
@@ -8,33 +12,61 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Authenticated opening of a single sender-to-reducer stream.
+/// Authenticated opening of a single sender-to-reducer or observer-to-reducer stream.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ReduceStreamHeader {
     /// Group key.
     pub key: RoundKey,
-    /// Canonical agreement digest.
+    /// Canonical flow-bound agreement digest.
     pub digest: [u8; 32],
     /// QUIC remote.
     pub sender: PeerId,
     /// Intended local reducer.
     pub reducer: PeerId,
-    /// Fixed token weight for this stream.
+    /// Fixed token weight for this stream (always 0 for `Client` and `Observer`).
     pub weight: u64,
 }
 impl ReduceStreamHeader {
-    /// Validates all bindings before admitting a payload.
+    /// Validates all bindings for a legacy (`ExchangeFlow::Legacy`) ordinary reduce stream.
     pub fn validate(&self, g: &GroupInfo, remote: PeerId, local: PeerId) -> Result<()> {
+        self.validate_for(g, ExchangeFlow::Legacy, remote, local)
+    }
+
+    /// Validates all bindings for an ordinary (`Normal` or `Client`) reduce stream on `flow`.
+    pub fn validate_for(
+        &self,
+        g: &GroupInfo,
+        flow: ExchangeFlow,
+        remote: PeerId,
+        local: PeerId,
+    ) -> Result<()> {
         ensure!(
             self.key == g.key()
-                && self.digest == g.digest()?
+                && self.digest == g.digest_for(flow)?
                 && self.sender == remote
                 && remote != local
                 && self.reducer == local
                 && g.chunks_for_reducer(&local).is_some()
                 && g.ordered_peers.iter().any(|(id, m)| *id == remote
-                    && (*m == super::AveragingMode::Normal || self.weight == 0)),
+                    && *m != AveragingMode::Observer
+                    && (*m == AveragingMode::Normal || self.weight == 0)),
             "bad reduce opening"
+        );
+        Ok(())
+    }
+
+    /// Validates all bindings for an optional `FollowOpen` read-only Observer pull stream.
+    pub fn validate_follow(&self, g: &GroupInfo, remote: PeerId, local: PeerId) -> Result<()> {
+        ensure!(
+            self.key == g.key()
+                && self.digest == g.digest_for(ExchangeFlow::Paced)?
+                && self.sender == remote
+                && remote != local
+                && self.reducer == local
+                && self.weight == 0
+                && g.chunks_for_reducer(&local).is_some()
+                && g.ordered_peers.contains(&(remote, AveragingMode::Observer)),
+            "bad follow opening"
         );
         Ok(())
     }
@@ -84,12 +116,35 @@ impl Evidence {
         );
         Ok(())
     }
+
+    /// Validates contributor bits against both cardinality and participant roles,
+    /// rejecting any forged positive bit set on a non-`Normal` (e.g. `Observer` or `Client`) member.
+    pub fn validate_with_roster(
+        &self,
+        roster: &[(PeerId, AveragingMode)],
+        me: usize,
+        w: u64,
+    ) -> Result<()> {
+        self.validate(roster.len(), me, w)?;
+        for (j, (_, mode)) in roster.iter().enumerate() {
+            if *mode != AveragingMode::Normal {
+                ensure!(
+                    !self.contains(j),
+                    "forged positive bit on non-Normal roster member {j}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 /// One sender's state, with a deadline only while the sender can make progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderState {
     /// Initial opening deadline.
     AwaitOpen(Duration),
+    /// Paced flow: opened or finished previous reply, waiting for local reducer grant (`Ack::Ready`).
+    /// Has no remote timeout while waiting on local accumulator capacity.
+    AwaitGrant(u32),
     /// Ready for exactly this index.
     AwaitFrame(u32, Duration),
     /// An in-progress frame keeps its original deadline.
@@ -106,11 +161,28 @@ pub enum SenderState {
     Retired,
 }
 impl SenderState {
-    /// Opens at most once.
+    /// Legacy open transition: moves immediately to `AwaitFrame(k, by)`.
     pub fn on_open(&mut self, k: u32) -> Result<()> {
         let Self::AwaitOpen(by) = *self else {
             anyhow::bail!("duplicate open")
         };
+        *self = Self::AwaitFrame(k, by);
+        Ok(())
+    }
+    /// Paced open transition: moves to `AwaitGrant(k)` with no remote timeout until Ready is sent.
+    pub fn on_open_paced(&mut self, k: u32) -> Result<()> {
+        let Self::AwaitOpen(_) = *self else {
+            anyhow::bail!("duplicate open")
+        };
+        *self = Self::AwaitGrant(k);
+        Ok(())
+    }
+    /// Paced grant transition: after sending per-chunk `Ack::Ready`, arms the frame deadline.
+    pub fn on_grant_sent(&mut self, k: u32, by: Duration) -> Result<()> {
+        ensure!(
+            *self == Self::AwaitGrant(k),
+            "unexpected grant for chunk {k}"
+        );
         *self = Self::AwaitFrame(k, by);
         Ok(())
     }
@@ -138,7 +210,7 @@ impl SenderState {
         *self = Self::Submitted(k);
         Ok(())
     }
-    /// Only a completed reply rearms a new sender timer.
+    /// Legacy write completion: immediately rearms next chunk frame timer.
     pub fn on_write_done(&mut self, k: u32, end: u32, by: Duration) -> Result<()> {
         ensure!(
             matches!(*self,Self::Replying(i,_) if i==k) && k < end,
@@ -148,6 +220,19 @@ impl SenderState {
             Self::Finished
         } else {
             Self::AwaitFrame(k + 1, by)
+        };
+        Ok(())
+    }
+    /// Paced write completion: enters `AwaitGrant(k + 1)` with no remote timeout until next grant.
+    pub fn on_write_done_paced(&mut self, k: u32, end: u32) -> Result<()> {
+        ensure!(
+            matches!(*self,Self::Replying(i,_) if i==k) && k < end,
+            "wrong reply"
+        );
+        *self = if k + 1 == end {
+            Self::Finished
+        } else {
+            Self::AwaitGrant(k + 1)
         };
         Ok(())
     }

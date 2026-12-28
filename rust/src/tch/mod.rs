@@ -136,11 +136,21 @@ pub struct SnapshotKey {
     /// Maximum elements per chunk.
     pub chunk_elems: usize,
 }
+/// How validated AllReduce chunk means are committed to live FP32 parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyKind {
+    /// Trainers add `Q(mean) - Q(saved)` to live weights, preserving post-snapshot steps.
+    DelayedCorrection,
+    /// Read-only Observers replace covered selected positions directly with `Q(mean)`.
+    ReplaceSelected,
+}
+
 /// One contiguous immutable CPU copy, with no live tensor views.
 pub struct Snapshot {
     key: SnapshotKey,
     values: Vec<f32>,
     generation: Arc<()>,
+    receive_only: bool,
 }
 impl Snapshot {
     /// Agreed plan binding.
@@ -150,6 +160,10 @@ impl Snapshot {
     /// Selected values in canonical order.
     pub fn values(&self) -> &[f32] {
         &self.values
+    }
+    /// Returns `true` if captured for an Observer receive-only apply (cannot be uploaded).
+    pub fn is_receive_only(&self) -> bool {
+        self.receive_only
     }
 }
 /// Computes the canonical Partition v2 layout fingerprint from metadata alone
@@ -269,8 +283,129 @@ impl Sparta {
         });
         Ok(())
     }
+    /// Total number of scalar FP32 parameters owned by this stage `Sparta`.
+    pub fn total_elems(&self) -> usize {
+        self.total
+    }
+
+    /// Canonical sorted parameter `(name, shape)` pairs matching this stage's flat buffer.
+    pub fn param_layout(&self) -> Vec<(String, Vec<i64>)> {
+        self.params
+            .iter()
+            .map(|p| (p.spec.name.clone(), p.spec.shape.clone()))
+            .collect()
+    }
+
+    /// Reads `dst.len()` contiguous canonical FP32 scalars starting at flat parameter offset `offset`.
+    pub fn read_canonical_slice(&self, offset: usize, dst: &mut [f32]) -> Result<()> {
+        ensure!(
+            !self.poisoned
+                && offset
+                    .checked_add(dst.len())
+                    .is_some_and(|e| e <= self.total),
+            "canonical slice out of bounds or poisoned store"
+        );
+        let _ng = tch::no_grad_guard();
+        let mut rem = dst.len();
+        let mut out_at = 0usize;
+        let mut cursor = 0usize;
+        for p in &self.params {
+            let end = cursor + p.spec.n;
+            if offset + out_at < end {
+                let local_start = (offset + out_at) - cursor;
+                let take = rem.min(p.spec.n - local_start);
+                let slice = p.flat.f_narrow(0, local_start as i64, take as i64)?;
+                let host = if slice.device() == Device::Cpu {
+                    slice
+                } else {
+                    slice.f_to_device(Device::Cpu)?
+                };
+                host.f_copy_data(&mut dst[out_at..out_at + take], take)?;
+                out_at += take;
+                rem -= take;
+                if rem == 0 {
+                    break;
+                }
+            }
+            cursor = end;
+        }
+        ensure!(
+            dst.iter().all(|v| v.is_finite()),
+            "non-finite FP32 value encountered during canonical read"
+        );
+        Ok(())
+    }
+
+    /// Preserves first-preimage values for any active snapshot positions at or beyond
+    /// `copied_cursor` before an in-place SPARTA apply mutates live CPU weights.
+    ///
+    /// Used by the CPU Full Observer's incremental freeze so concurrent SPARTA applies
+    /// never mix versions inside an in-progress frozen snapshot.
+    pub(crate) fn preserve_preimages_for_freeze(
+        &self,
+        snapshot: &Snapshot,
+        dst: &mut [f32],
+        copied_cursor: usize,
+        preserved_bits: &mut [u64],
+    ) -> Result<()> {
+        ensure!(
+            !self.poisoned
+                && dst.len() == self.total
+                && copied_cursor <= self.total
+                && preserved_bits.len() >= self.total.div_ceil(64),
+            "invalid freeze destination or bitmap"
+        );
+        let (generation, idx) = self.active.as_ref().context("no active snapshot")?;
+        ensure!(
+            Arc::ptr_eq(generation, &snapshot.generation),
+            "foreign or stale snapshot for preimage preservation"
+        );
+        let _ng = tch::no_grad_guard();
+        let mut param_base = 0usize;
+        for (p_idx, p) in self.params.iter().enumerate() {
+            let param_end = param_base + p.spec.n;
+            if param_end > copied_cursor {
+                let cpu_idx = if idx.per_param[p_idx].device() == Device::Cpu {
+                    idx.per_param[p_idx].shallow_clone()
+                } else {
+                    idx.per_param[p_idx].f_to_device(Device::Cpu)?
+                };
+                let indices = Vec::<i64>::try_from(cpu_idx)?;
+                let snap_start = idx.offsets[p_idx];
+                for (k, &local) in indices.iter().enumerate() {
+                    let global = param_base + usize::try_from(local)?;
+                    if global >= copied_cursor {
+                        let word = global / 64;
+                        let bit = 1u64 << (global % 64);
+                        if preserved_bits[word] & bit == 0 {
+                            dst[global] = snapshot.values[snap_start + k];
+                            preserved_bits[word] |= bit;
+                        }
+                    }
+                }
+            }
+            param_base = param_end;
+        }
+        Ok(())
+    }
+
     /// Captures the agreed partition, invalidating any earlier uncommitted snapshot.
     pub fn snapshot(&mut self, key: SnapshotKey) -> Result<Arc<Snapshot>> {
+        self.snapshot_inner(key, false)
+    }
+
+    /// Returns `true` if a prior in-place apply failed mid-write and poisoned this store.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Captures a bound receive-only snapshot for an Observer without requiring
+    /// unused local weights to fit in FP24 before replacement.
+    pub fn snapshot_receive_only(&mut self, key: SnapshotKey) -> Result<Arc<Snapshot>> {
+        self.snapshot_inner(key, true)
+    }
+
+    fn snapshot_inner(&mut self, key: SnapshotKey, receive_only: bool) -> Result<Arc<Snapshot>> {
         ensure!(
             key.layout == self.layout
                 && key.round > 0
@@ -288,11 +423,12 @@ impl Sparta {
             .map(|(p, i)| p.flat.f_index_select(0, i))
             .collect::<Result<Vec<_>, _>>()?;
         let values = Vec::<f32>::try_from(Tensor::f_cat(&parts, 0)?.f_to_device(Device::Cpu)?)?;
-        // FP24 can overflow even for a finite FP32 master. Reject that here,
-        // before a sender error could be confused with peer failure.
+        // FP24 can overflow even for a finite FP32 master. Reject that for senders,
+        // while allowing receive-only Observers any finite FP32 baseline.
         ensure!(
             values.iter().all(|x| x.is_finite()
-                && (key.codec.precision() == WirePrecision::Fp32
+                && (receive_only
+                    || key.codec.precision() == WirePrecision::Fp32
                     || x.abs().to_bits() < 0x7f7f_ff80)),
             "invalid snapshot"
         );
@@ -302,19 +438,36 @@ impl Sparta {
             key,
             values,
             generation,
+            receive_only,
         }))
     }
-    /// Atomically applies present canonical chunks to current live values.
+    /// Atomically applies present canonical chunks using delayed correction (`live += Q(mean) - Q(saved)`).
     pub fn apply_chunks(
         &mut self,
         snapshot: &Snapshot,
         key: SnapshotKey,
         means: &[Option<Vec<f32>>],
     ) -> Result<usize> {
+        self.apply_chunks_with(snapshot, key, means, ApplyKind::DelayedCorrection)
+    }
+    /// Atomically applies present canonical chunks using the specified [`ApplyKind`].
+    pub fn apply_chunks_with(
+        &mut self,
+        snapshot: &Snapshot,
+        key: SnapshotKey,
+        means: &[Option<Vec<f32>>],
+        kind: ApplyKind,
+    ) -> Result<usize> {
         ensure!(
             key == snapshot.key && means.len() == key.partition_elems.div_ceil(key.chunk_elems),
             "wrong chunk plan"
         );
+        if kind == ApplyKind::DelayedCorrection {
+            ensure!(
+                !snapshot.receive_only,
+                "cannot use receive-only snapshot for delayed correction"
+            );
+        }
         let chunks = means.iter().enumerate().map(|(i, m)| {
             let start = i * key.chunk_elems;
             (
@@ -322,12 +475,13 @@ impl Sparta {
                 m.as_deref(),
             )
         });
-        self.apply_chunk_slices(snapshot, chunks)
+        self.apply_chunk_slices(snapshot, chunks, kind)
     }
     fn apply_chunk_slices<'a>(
         &mut self,
         snapshot: &Snapshot,
         chunks: impl IntoIterator<Item = (Range<usize>, Option<&'a [f32]>)>,
+        kind: ApplyKind,
     ) -> Result<usize> {
         let _ng = tch::no_grad_guard();
         let (generation, idx) = self.active.as_ref().context("no active snapshot")?;
@@ -337,7 +491,7 @@ impl Sparta {
         );
         let key = snapshot.key;
         let q = |x| key.codec.precision().quantize_f32(x);
-        let mut deltas = Vec::new();
+        let mut payload = Vec::new();
         let mut spans: Vec<Range<usize>> = vec![];
         let mut cursor = 0;
         for (range, mean) in chunks {
@@ -354,10 +508,21 @@ impl Sparta {
             cursor = range.end;
             if let Some(m) = mean {
                 ensure!(range.len() == m.len(), "bad mean length");
-                for (&a, &b) in m.iter().zip(&snapshot.values[range.clone()]) {
-                    let delta = q(a)? - q(b)?;
-                    ensure!(delta.is_finite(), "delta overflow");
-                    deltas.push(delta);
+                match kind {
+                    ApplyKind::DelayedCorrection => {
+                        for (&a, &b) in m.iter().zip(&snapshot.values[range.clone()]) {
+                            let delta = q(a)? - q(b)?;
+                            ensure!(delta.is_finite(), "delta overflow");
+                            payload.push(delta);
+                        }
+                    }
+                    ApplyKind::ReplaceSelected => {
+                        for &a in m {
+                            let qa = q(a)?;
+                            ensure!(qa.is_finite(), "replacement overflow");
+                            payload.push(qa);
+                        }
+                    }
                 }
                 if let Some(last) = spans.last_mut()
                     && last.end == range.start
@@ -369,11 +534,11 @@ impl Sparta {
             }
         }
         ensure!(cursor == key.partition_elems, "incomplete plan");
-        if deltas.is_empty() {
+        if payload.is_empty() {
             self.active = None;
             return Ok(0);
         }
-        let data = Tensor::f_from_slice(&deltas)?.f_to_device(self.device)?;
+        let data = Tensor::f_from_slice(&payload)?.f_to_device(self.device)?;
         let mut at = 0;
         let mut writes = Vec::new();
         for span in spans {
@@ -383,7 +548,10 @@ impl Sparta {
                 let len = (span.end.min(idx.offsets[p + 1]) - start) as i64;
                 let indices = idx.per_param[p].narrow(0, (start - idx.offsets[p]) as i64, len);
                 let before = self.params[p].flat.f_index_select(0, &indices)?;
-                let after = before.f_add(&data.narrow(0, at, len))?;
+                let after = match kind {
+                    ApplyKind::DelayedCorrection => before.f_add(&data.narrow(0, at, len))?,
+                    ApplyKind::ReplaceSelected => data.narrow(0, at, len),
+                };
                 writes.push((p, indices, before, after));
                 at += len;
                 p += 1;
@@ -428,7 +596,7 @@ impl Sparta {
             return Err(err.into());
         }
         self.active = None;
-        Ok(deltas.len())
+        Ok(payload.len())
     }
 }
 
@@ -550,8 +718,12 @@ mod tests {
             [0..4, 4..8, 8..10],
         ] {
             assert!(
-                s.apply_chunk_slices(&snapshot, ranges.into_iter().map(|range| (range, None)))
-                    .is_err()
+                s.apply_chunk_slices(
+                    &snapshot,
+                    ranges.into_iter().map(|range| (range, None)),
+                    ApplyKind::DelayedCorrection,
+                )
+                .is_err()
             );
         }
         assert!(

@@ -12,6 +12,49 @@ use std::{
     time::Duration,
 };
 
+/// Maximum optional read-only [`AveragingMode::Observer`] peers admitted per group.
+pub const MAX_GROUP_OBSERVERS: usize = 4;
+
+/// Exchange wire flow negotiated at matchmaking seal time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExchangeFlow {
+    /// Phase 1 legacy flow (`Formed` + `ReduceOpen`, no Observers).
+    Legacy,
+    /// Slice 2C paced per-chunk accumulator flow (`Formed2C` + `ReducePaced` + optional `FollowOpen`).
+    Paced,
+}
+
+/// Admitted join metadata recorded inside a [`Matchmaker`] window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Admission {
+    /// Authenticated participant mode.
+    pub mode: AveragingMode,
+    /// Advertised upload capacity in Mbps.
+    pub bandwidth_mbps: f32,
+    /// Whether this peer joined via `JoinCapable` (supports `Formed2C` / `ReducePaced`).
+    pub capable: bool,
+}
+
+/// Outcome of [`Matchmaker::add_request_with_caps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionOutcome {
+    /// Peer was admitted into the leader's window (ordinary member or optional Observer waiter).
+    Admitted,
+    /// Optional Observer queue already reached [`MAX_GROUP_OBSERVERS`]; reply `SoloSkip` immediately.
+    ObserverCapacityFull,
+}
+
+/// Sealed window result distinguishing selected members from excluded Observer waiters.
+#[derive(Debug)]
+pub struct SealedWindow {
+    /// Reply sent to selected members of the formed group (or `SoloSkip` / `NoReducers`).
+    pub reply: MatchmakingReply,
+    /// Peer IDs that were admitted into the final formed group (empty on skip/no-reducers).
+    pub selected: BTreeSet<PeerId>,
+    /// Peer IDs that waited as optional Observers but were excluded (must receive `SoloSkip`).
+    pub excluded_observers: Vec<PeerId>,
+}
+
 /// Negotiated bounds, all durations in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundLimits {
@@ -87,10 +130,7 @@ impl JoinGroupReq {
     /// Checks the request before opening a window.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.round > 0
-                && self.bandwidth_mbps.is_finite()
-                && self.bandwidth_mbps >= 0.
-                && self.mode != AveragingMode::Observer,
+            self.round > 0 && self.bandwidth_mbps.is_finite() && self.bandwidth_mbps >= 0.,
             "invalid join"
         );
         self.limits.chunks(self.partition_elems)?;
@@ -161,13 +201,25 @@ pub struct GroupInfo {
     pub chunk_ranges: Vec<ChunkAssignment>,
 }
 impl GroupInfo {
-    /// Checks local identity and every binding before reserving a route.
+    /// Checks local identity and every binding for a legacy (`ExchangeFlow::Legacy`) group.
     pub fn validate_for(
         &self,
         req: &JoinGroupReq,
         leader: PeerId,
         local: PeerId,
         limits: RoundLimits,
+    ) -> Result<()> {
+        self.validate_for_flow(req, leader, local, limits, ExchangeFlow::Legacy)
+    }
+
+    /// Checks local identity, flow rules, role constraints, and every binding before reserving a route.
+    pub fn validate_for_flow(
+        &self,
+        req: &JoinGroupReq,
+        leader: PeerId,
+        local: PeerId,
+        limits: RoundLimits,
+        flow: ExchangeFlow,
     ) -> Result<()> {
         req.validate()?;
         ensure!(
@@ -185,10 +237,27 @@ impl GroupInfo {
         );
         let n = limits.chunks(self.partition_elems)?;
         let peers = &self.ordered_peers;
+        let observer_count = peers
+            .iter()
+            .filter(|(_, m)| *m == AveragingMode::Observer)
+            .count();
+        match flow {
+            ExchangeFlow::Legacy => {
+                ensure!(
+                    observer_count == 0 && req.mode != AveragingMode::Observer,
+                    "legacy group cannot contain observers"
+                );
+            }
+            ExchangeFlow::Paced => {
+                ensure!(
+                    observer_count <= MAX_GROUP_OBSERVERS,
+                    "group exceeds maximum {MAX_GROUP_OBSERVERS} observers"
+                );
+            }
+        }
         ensure!(
             (2..=limits.max_members as usize).contains(&peers.len())
                 && peers.windows(2).all(|p| p[0].0 < p[1].0)
-                && peers.iter().all(|p| p.1 != AveragingMode::Observer)
                 && peers.contains(&(local, req.mode))
                 && peers.contains(&(leader, AveragingMode::Normal)),
             "bad roster"
@@ -209,6 +278,22 @@ impl GroupInfo {
         ensure!(cursor == n, "incomplete chunk coverage");
         Ok(())
     }
+
+    /// Returns `true` if this group includes at least one optional `Observer` follower.
+    pub fn has_observers(&self) -> bool {
+        self.ordered_peers
+            .iter()
+            .any(|(_, m)| *m == AveragingMode::Observer)
+    }
+
+    /// Number of ordinary (`Normal` or `Client`) peers in the roster.
+    pub fn ordinary_peer_count(&self) -> usize {
+        self.ordered_peers
+            .iter()
+            .filter(|(_, m)| *m != AveragingMode::Observer)
+            .count()
+    }
+
     /// Unique round identifier for dispatch and rollback.
     pub fn key(&self) -> RoundKey {
         RoundKey {
@@ -231,9 +316,22 @@ impl GroupInfo {
             chunk_elems: self.limits.chunk_elems as usize,
         }
     }
-    /// Digest bound to every stream opening.
+    /// Legacy digest bound to Phase 1 stream openings.
     pub fn digest(&self) -> Result<[u8; 32]> {
         Ok(*blake3::hash(&postcard::to_allocvec(self)?).as_bytes())
+    }
+    /// Flow-bound digest checked on every stream opening (`Legacy` vs `Paced`).
+    pub fn digest_for(&self, flow: ExchangeFlow) -> Result<[u8; 32]> {
+        match flow {
+            ExchangeFlow::Legacy => self.digest(),
+            ExchangeFlow::Paced => {
+                let bytes = postcard::to_allocvec(self)?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"agora-sparta-paced-v1");
+                h.update(&bytes);
+                Ok(*h.finalize().as_bytes())
+            }
+        }
     }
     /// Number of slots in a validated plan.
     pub fn total_chunks(&self) -> u32 {
@@ -254,7 +352,7 @@ impl GroupInfo {
     }
 }
 /// Typed response to a weight-free join.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MatchmakingReply {
     /// Try again before the current attempt expires.
     Pending,
@@ -262,15 +360,17 @@ pub enum MatchmakingReply {
     Redirect(PeerId),
     /// Incompatible or duplicate request.
     Rejected(Reason),
-    /// Window expired without a second member.
+    /// Window expired without a second member (or Observer waiter excluded).
     SoloSkip,
     /// No eligible reducer.
     NoReducers,
-    /// A single agreed plan.
+    /// A single agreed legacy (Phase 1) plan.
     Formed(GroupInfo),
+    /// A single agreed Slice 2C paced plan (`ReducePaced` + optional `FollowOpen`).
+    Formed2C(GroupInfo),
 }
 /// Stable rejection codes.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// Authenticated identity differs.
     Identity,
@@ -281,64 +381,181 @@ pub enum Reason {
     /// Peer reached the organization ban quorum and is blocked.
     Banned,
 }
-/// A bounded leader window.
+/// A bounded leader window separating ordinary participants from optional Observer waiters.
 pub struct Matchmaker {
     local: JoinGroupReq,
-    members: BTreeMap<PeerId, (AveragingMode, f32)>,
+    members: BTreeMap<PeerId, Admission>,
+    observers: BTreeMap<PeerId, f32>,
 }
 impl Matchmaker {
-    /// Opens a window including its leader.
+    /// Opens a window including its capable `Normal` leader.
     pub fn new(local: JoinGroupReq) -> Result<Self> {
         local.validate()?;
         ensure!(local.mode == AveragingMode::Normal, "leader is not normal");
-        let members = BTreeMap::from([(local.peer_id, (local.mode, local.bandwidth_mbps))]);
-        Ok(Self { local, members })
+        let members = BTreeMap::from([(
+            local.peer_id,
+            Admission {
+                mode: local.mode,
+                bandwidth_mbps: local.bandwidth_mbps,
+                capable: true,
+            },
+        )]);
+        Ok(Self {
+            local,
+            members,
+            observers: BTreeMap::new(),
+        })
     }
-    /// Number of distinct admitted members.
+    /// Number of distinct admitted ordinary members (`Normal` + `Client`).
     pub fn members(&self) -> usize {
         self.members.len()
     }
-    /// Admits a compatible authenticated join once.
-    pub fn add_request(&mut self, mut req: JoinGroupReq, remote: PeerId) -> Result<()> {
+    /// Sorted set of currently admitted ordinary peer IDs.
+    pub fn ordinary_ids(&self) -> BTreeSet<PeerId> {
+        self.members.keys().copied().collect()
+    }
+    /// Number of distinct admitted optional Observer waiters.
+    pub fn observer_waiters(&self) -> usize {
+        self.observers.len()
+    }
+    /// Admits a capable authenticated join once (convenience wrapper over `add_request_with_caps`).
+    pub fn add_request(&mut self, req: JoinGroupReq, remote: PeerId) -> Result<()> {
+        let outcome = self.add_request_with_caps(req, remote, true)?;
+        ensure!(
+            outcome == AdmissionOutcome::Admitted,
+            "observer waitlist full"
+        );
+        Ok(())
+    }
+    /// Admits a compatible authenticated join once with explicit protocol capability.
+    pub fn add_request_with_caps(
+        &mut self,
+        mut req: JoinGroupReq,
+        remote: PeerId,
+        capable: bool,
+    ) -> Result<AdmissionOutcome> {
         req.validate()?;
         ensure!(
             req.peer_id == remote
                 && !self.members.contains_key(&remote)
-                && self.members.len() < self.local.limits.max_members as usize,
+                && !self.observers.contains_key(&remote),
             "invalid or duplicate join"
         );
-        let entry = (req.mode, req.bandwidth_mbps);
+        if req.mode == AveragingMode::Observer {
+            ensure!(capable, "legacy opening cannot admit observer");
+        }
+        let entry = Admission {
+            mode: req.mode,
+            bandwidth_mbps: req.bandwidth_mbps,
+            capable,
+        };
         req.peer_id = self.local.peer_id;
         req.mode = self.local.mode;
         req.bandwidth_mbps = self.local.bandwidth_mbps;
         ensure!(req == self.local, "incompatible join");
+
+        if entry.mode == AveragingMode::Observer {
+            if self.observers.len() >= MAX_GROUP_OBSERVERS {
+                return Ok(AdmissionOutcome::ObserverCapacityFull);
+            }
+            self.observers.insert(remote, entry.bandwidth_mbps);
+            return Ok(AdmissionOutcome::Admitted);
+        }
+        ensure!(
+            self.members.len() < self.local.limits.max_members as usize,
+            "group full"
+        );
         self.members.insert(remote, entry);
-        Ok(())
+        Ok(AdmissionOutcome::Admitted)
     }
     /// Withdraws a remote admission whose reply channel closed or peer was banned.
     pub(crate) fn withdraw(&mut self, peer: &PeerId) {
         if *peer != self.local.peer_id {
             self.members.remove(peer);
+            self.observers.remove(peer);
         }
     }
 
-    /// Seals this window once, allocating integer work by largest remainder.
+    /// Seals this window treating all admitted Observer waiters as live.
     pub fn seal(self, group_id: GroupId) -> Result<MatchmakingReply> {
-        if self.members.len() < 2 {
-            return Ok(MatchmakingReply::SoloSkip);
-        }
+        let live: BTreeSet<PeerId> = self.observers.keys().copied().collect();
+        Ok(self.seal_with_live(group_id, &live)?.reply)
+    }
+
+    /// Seals this window once, prioritizing ordinary members, filtering optional
+    /// Observers against `live_observers`, selecting legacy `Formed` if any
+    /// ordinary peer is legacy, and allocating chunks across `Normal` peers alone.
+    pub fn seal_with_live(
+        self,
+        group_id: GroupId,
+        live_observers: &BTreeSet<PeerId>,
+    ) -> Result<SealedWindow> {
         let r = self.local;
+        let all_ordinary_capable = self.members.values().all(|a| a.capable);
+        let max_members = usize::from(r.limits.max_members);
+
+        let mut selected_observers = Vec::new();
+        let mut excluded_observers = Vec::new();
+        if all_ordinary_capable {
+            let room = max_members
+                .saturating_sub(self.members.len())
+                .min(MAX_GROUP_OBSERVERS);
+            for id in self.observers.keys() {
+                if live_observers.contains(id) && selected_observers.len() < room {
+                    selected_observers.push(*id);
+                } else {
+                    excluded_observers.push(*id);
+                }
+            }
+        } else {
+            excluded_observers.extend(self.observers.keys().copied());
+        }
+
+        let total_selected = self.members.len() + selected_observers.len();
+        if total_selected < 2 {
+            excluded_observers.extend(selected_observers);
+            return Ok(SealedWindow {
+                reply: MatchmakingReply::SoloSkip,
+                selected: BTreeSet::new(),
+                excluded_observers,
+            });
+        }
+
         let n = r.limits.chunks(r.partition_elems)?;
         let normal: Vec<_> = self
             .members
             .iter()
-            .filter(|(_, v)| v.0 == AveragingMode::Normal)
-            .map(|(id, v)| (*id, f64::from(v.1)))
+            .filter(|(_, a)| a.mode == AveragingMode::Normal)
+            .map(|(id, a)| (*id, f64::from(a.bandwidth_mbps)))
             .collect();
         let chunk_ranges = allocate_chunks(&normal, n, r.round)?;
         if chunk_ranges.is_empty() {
-            return Ok(MatchmakingReply::NoReducers);
+            excluded_observers.extend(selected_observers);
+            return Ok(SealedWindow {
+                reply: MatchmakingReply::NoReducers,
+                selected: BTreeSet::new(),
+                excluded_observers,
+            });
         }
+
+        let mut ordered_peers: Vec<(PeerId, AveragingMode)> = self
+            .members
+            .iter()
+            .map(|(id, a)| (*id, a.mode))
+            .chain(
+                selected_observers
+                    .iter()
+                    .map(|id| (*id, AveragingMode::Observer)),
+            )
+            .collect();
+        ordered_peers.sort_by_key(|(id, _)| *id);
+        let selected: BTreeSet<PeerId> = ordered_peers.iter().map(|(id, _)| *id).collect();
+
+        let flow = if all_ordinary_capable {
+            ExchangeFlow::Paced
+        } else {
+            ExchangeFlow::Legacy
+        };
         let group = GroupInfo {
             leader: r.peer_id,
             group_id,
@@ -349,11 +566,19 @@ impl Matchmaker {
             codec: r.codec,
             partition_elems: r.partition_elems,
             limits: r.limits,
-            ordered_peers: self.members.into_iter().map(|(id, v)| (id, v.0)).collect(),
+            ordered_peers,
             chunk_ranges,
         };
-        group.validate_for(&r, r.peer_id, r.peer_id, r.limits)?;
-        Ok(MatchmakingReply::Formed(group))
+        group.validate_for_flow(&r, r.peer_id, r.peer_id, r.limits, flow)?;
+        let reply = match flow {
+            ExchangeFlow::Legacy => MatchmakingReply::Formed(group),
+            ExchangeFlow::Paced => MatchmakingReply::Formed2C(group),
+        };
+        Ok(SealedWindow {
+            reply,
+            selected,
+            excluded_observers,
+        })
     }
 }
 /// Distributes integer chunks across sorted normals, rotating ties each round.

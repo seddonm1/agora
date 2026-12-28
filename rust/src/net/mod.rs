@@ -17,12 +17,18 @@ pub mod sim;
 mod transport;
 
 pub use iroh::RelayUrl;
+pub use protocol::boundary::BOUNDARY_ALPN;
 pub use relay::RelayServer;
 pub use transport::io;
 #[doc(inline)]
 pub use transport::{
-    AcceptedRound, AllReduceOutput, GroupOffer, Invite, SPARTA_ALPN, StageSession, TransferStats,
-    Transport, TransportOptions,
+    AcceptedRound, AllReduceOutput, ArtifactPermit, BoundaryCatalog, BoundaryLimits,
+    BoundaryService, ExpectedBoundary, FrozenArtifact, GroupOffer, Invite, OfferStaleError,
+    SPARTA_ALPN, SelectedSnapshot, SharedCatalog, StageBlob, StageHealth, StageSession,
+    TransferStats, Transport, TransportOptions, VerifiedDownload, VerifiedFull, shared_catalog,
+};
+pub(crate) use transport::{
+    FetchRetryKind, transport_backoff_sleep, transport_boundary_build, transport_fetch_error_kind,
 };
 
 #[cfg(feature = "test-hooks")]

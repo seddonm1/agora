@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use iroh::RelayUrl;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::sync::watch;
@@ -31,6 +31,30 @@ impl AccessControl for BanAccessControl {
             Access::Allow
         }
     }
+}
+
+/// Validates that a wildcard relay bind (`0.0.0.0` or `::`) is paired with an
+/// explicit concrete `advertise_url` whose host is not unspecified.
+pub fn validate_relay_advertisement(
+    bind: SocketAddr,
+    advertise_url: Option<&RelayUrl>,
+) -> Result<()> {
+    if let Some(url) = advertise_url {
+        if let Some(host) = url.host_str() {
+            let trimmed = host.trim_matches(['[', ']']);
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                ensure!(
+                    !ip.is_unspecified(),
+                    "advertised relay URL cannot use unspecified address {ip}"
+                );
+            }
+        }
+    } else if bind.ip().is_unspecified() {
+        anyhow::bail!(
+            "serve_relay bound to wildcard {bind} requires an explicit reachable `relay` URL"
+        );
+    }
+    Ok(())
 }
 
 /// Running embedded Iroh relay server handle with graceful shutdown.
@@ -66,6 +90,7 @@ impl RelayServer {
         advertise_url: Option<RelayUrl>,
         bans: watch::Receiver<BTreeSet<PeerId>>,
     ) -> Result<Self> {
+        validate_relay_advertisement(bind, advertise_url.as_ref())?;
         let mut relay_cfg = RelayConfig::new(bind);
         relay_cfg.access = Arc::new(BanAccessControl { bans });
         let mut config = ServerConfig::default();

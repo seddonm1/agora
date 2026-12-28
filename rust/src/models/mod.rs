@@ -6,7 +6,7 @@ pub mod olmicro;
 pub mod pipeline;
 pub mod spec;
 pub mod stage;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub mod toy;
 
 pub use checkpoint::{
