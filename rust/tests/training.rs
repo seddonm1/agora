@@ -1,0 +1,326 @@
+//! Tests the server binary with a generated Parquet corpus streamed directly
+//! through `agora-server train` with zero disk cache. The full training test
+//! requires the pinned model, loopback UDP, and enough memory for two trainers.
+//!
+//! ```sh
+//! cargo test --locked --test training -- --include-ignored
+//! ```
+
+use std::{fs, path::Path, process::Command};
+
+use anyhow::{Context, Result, ensure};
+mod support;
+#[path = "support/watchdog.rs"]
+mod watchdog;
+use agora_server::{
+    data::Corpus,
+    models::olmicro::Olmicro,
+    tch::{SnapshotKey, Sparta, WireCodec, WirePrecision},
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
+use tch::{Device, Kind, Tensor};
+
+/// Executable built by Cargo for this test run.
+const BINARY: &str = env!("CARGO_BIN_EXE_agora-server");
+
+/// Write `count` documents with a UTF-8 `text` column into a Parquet file.
+fn documents(path: &Path, count: usize) -> Result<()> {
+    let rows = (0..count)
+        .map(|i| {
+            Some(format!(
+                "Document {i} is a useful example of training text."
+            ))
+        })
+        .collect::<Vec<_>>();
+    support::parquet(
+        path,
+        "corpus",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )
+}
+
+/// Checks that Parquet opening rejects an unusable validation split early.
+///
+/// Scenario: Pass a 99-row Parquet file with an empty model directory to
+/// `agora-server train`.
+///
+/// Guarantees: The command explains the 100-document minimum before trying to
+/// load the model or creating any cache/output directory.
+#[test]
+fn reject_short_corpus_before_loading_model() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let parquet = dir.path().join("corpus.parquet");
+    documents(&parquet, 99)?;
+    let output = Command::new(BINARY)
+        .current_dir(dir.path())
+        .args(["train", "--solo", "--data", "corpus.parquet"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("at least 100 documents"));
+    assert!(!dir.path().join(".agora-cache").exists());
+    Ok(())
+}
+
+/// Checks that multi-threaded Parquet streaming, local launch, and checkpointing work together.
+///
+/// Scenario: Stream a raw Parquet file directly into `agora-server train --local 2`
+/// with a minimal JSON config for 1 step, exchanging the first FP24 ZipNN partition.
+///
+/// Guarantees: No disk cache is created, both peers complete round 1 with fewer
+/// bytes sent than raw FP32, both write checkpoints, and invites never leak.
+#[test]
+#[ignore = "requires the pinned OLMicro model and two CPU trainers"]
+fn stream_parquet_and_train_local_pair() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let parquet = dir.path().join("corpus.parquet");
+    let config = dir.path().join("smoke.json");
+    let out = dir.path().join("weights");
+    documents(&parquet, 101)?;
+    fs::write(
+        &config,
+        r#"{
+            "steps": 1,
+            "sync_every": 1,
+            "context": 2,
+            "threads": 3,"device":"cpu","batch":1,"wire_precision":"fp24"
+        }"#,
+    )?;
+
+    let mut command = Command::new(BINARY);
+    #[cfg(feature = "test-hooks")]
+    command.env("AGORA_TEST_TRACE_DIR", dir.path());
+    let result = watchdog::run(
+        command
+            .args(["train", "--local", "2"])
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--config")
+            .arg(&config)
+            .arg("--out")
+            .arg(&out),
+        Duration::from_secs(300),
+    )?;
+    let log = String::from_utf8(result.stdout)?;
+    let errors = String::from_utf8(result.stderr)?;
+    assert!(!log.contains("invite=") && !errors.contains("invite="));
+    ensure!(result.status.success(), "local training failed: {errors}");
+    assert!(!dir.path().join(".agora-cache").exists());
+
+    println!("{log}");
+    let fields = |line: &str| {
+        line.split_whitespace()
+            .filter_map(|s| s.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<HashMap<_, _>>()
+    };
+    let rounds = log
+        .lines()
+        .filter(|l| l.starts_with("round=1 "))
+        .map(fields)
+        .collect::<Vec<_>>();
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(rounds[0]["group"], rounds[1]["group"]);
+    assert_ne!(rounds[0]["peer"], rounds[1]["peer"]);
+    let mut names = BTreeSet::new();
+    for r in &rounds {
+        names.insert(r["peer"].clone());
+        assert_eq!(r["peers"], "2");
+        assert_eq!(r["weight"], "2");
+        assert_eq!(r["min_weight_sum"], "4");
+        assert_eq!(r["min_contributors"], "2");
+        assert_eq!(r["updated_elems"], "13774708");
+        assert_eq!(r["remote_elems"], "13774708");
+        assert_eq!(r["outcome"], "Full");
+        assert_eq!(r["missing_chunks"], "0");
+        assert_eq!(r["noop_chunks"], "0");
+        assert_eq!(r["sentinel_monitored_senders"], "0");
+        assert_eq!(r["sentinel_monitored_means"], "0");
+        assert_eq!(r["deadline_elapsed"], "false");
+        assert_eq!(r["retired_reducers"], "0");
+        assert_eq!(r["retired_senders"], "0");
+    }
+    let mut reports = HashMap::new();
+    for row in log.lines().filter(|l| l.starts_with("step=1 ")).map(fields) {
+        let raw = row["raw_fp32_bytes"].parse::<u64>()?;
+        let payload = row["bytes_sent"].parse::<u64>()?;
+        assert_eq!(raw, 55_098_832);
+        assert!(payload > 0 && payload < raw);
+        assert_eq!(row["exchanges"], "1");
+        assert_eq!(row["version"], "3");
+        assert_eq!(row["final"], "true");
+        assert!(
+            reports
+                .insert(row["peer"].clone(), row["val_loss"].parse::<f64>()?)
+                .is_none()
+        );
+    }
+    assert_eq!(reports.len(), 2);
+    let started = log
+        .lines()
+        .filter(|l| l.starts_with("peer="))
+        .map(fields)
+        .collect::<Vec<_>>();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0]["run"], started[1]["run"]);
+    for info in &started {
+        assert!(
+            info["sparta_ms"].parse::<u64>()? < 2000 && info["warmup_ms"].parse::<u64>()? < 5000
+        );
+        assert_eq!(info["device"], "Cpu");
+    }
+    let model_dir = Path::new("models/olmicro-275m-base");
+    let corpus = Corpus::open(&parquet, model_dir)?;
+    let windows = corpus.validation_batches(1, 2, 4)?;
+    tch::set_num_threads(3);
+    let saved = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(saved.len(), 2);
+    for entry in saved {
+        let path = entry.path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.ends_with(".safetensors") && name.starts_with(&started[0]["run"]));
+        let peer = names
+            .iter()
+            .find(|id| name.contains(id.as_str()))
+            .context("unknown peer")?
+            .clone();
+        names.remove(&peer);
+        let bundle = Olmicro::load(model_dir, Device::Cpu, Some(&path))?;
+        assert_eq!(bundle.store.len(), 192);
+        let _guard = tch::no_grad_guard();
+        let mut losses = vec![];
+        for window in &windows {
+            let (x, y) = window.to_device(Device::Cpu)?;
+            losses.push(bundle.model.loss(&x, &y));
+        }
+        let val = Tensor::stack(&losses, 0)
+            .mean(Kind::Float)
+            .double_value(&[]);
+        assert!((val - reports[&peer]).abs() <= 1e-5 * (1. + val.abs()));
+        let mut sparta = Sparta::new(&bundle.store, 1337)?;
+        assert_eq!(sparta.partition_len(1), 13_774_708);
+        let key = SnapshotKey {
+            run: [0; 32],
+            stage: 0,
+            group: [0; 16],
+            round: 1,
+            layout: sparta.layout_fingerprint(),
+            codec: WireCodec::ExpSplitZstd(WirePrecision::Fp24),
+            partition_elems: sparta.partition_len(1),
+            chunk_elems: 524288,
+        };
+        let snapshot = sparta.snapshot(key)?;
+        assert_eq!(snapshot.values().chunks(524288).len(), 27);
+        assert_eq!(
+            snapshot.values().chunks(524288).last().unwrap().len(),
+            143220
+        );
+        #[cfg(feature = "test-hooks")]
+        {
+            let other = rounds.iter().find(|r| r["peer"] != peer).unwrap();
+            let pre = |id: &str| fs::read(dir.path().join(format!("{id}-1.pre")));
+            let a = pre(&peer)?;
+            let b = pre(&other["peer"])?;
+            let post = fs::read(dir.path().join(format!("{peer}-1.post")))?;
+            assert_eq!(
+                blake3::hash(bytemuck::cast_slice(snapshot.values()))
+                    .as_bytes()
+                    .as_slice(),
+                post
+            );
+            assert_eq!(a.len(), 55_098_832);
+            assert_eq!(b.len(), a.len());
+            let q = |x| WirePrecision::Fp24.quantize_f32(x).unwrap();
+            for ((a, b), &actual) in a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .zip(snapshot.values())
+            {
+                let saved = f32::from_ne_bytes(*a);
+                let other = f32::from_ne_bytes(*b);
+                let mean = q(((f64::from(q(saved)) + f64::from(q(other))) / 2.) as f32);
+                assert_eq!(actual.to_bits(), (saved + (mean - q(saved))).to_bits());
+            }
+        }
+        println!("reloaded={peer} validation={val:.8} tensors=192");
+    }
+    assert!(names.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn local_supervisor_faults() -> Result<()> {
+    for fault in ["exit", "bad-frame", "stall"] {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("cfg.json");
+        fs::write(&config, r#"{"startup_timeout_secs":2,"device":"cpu"}"#)?;
+        let out = watchdog::run(
+            Command::new(BINARY)
+                .args(["train", "--local", "2", "--config"])
+                .arg(config)
+                .arg("--data")
+                .arg(dir.path())
+                .env("AGORA_LOCAL_FAULT", fault),
+            Duration::from_secs(10),
+        )?;
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr)?;
+        assert!(err.contains("local bind"), "{err}");
+        assert!(!err.contains("agora4."));
+    }
+    Ok(())
+}
+#[cfg(feature = "test-hooks")]
+#[test]
+#[ignore = "local pair and model-enabled delayed startup and retirement checks"]
+fn retirement_drains_before_report() -> Result<()> {
+    for fault in ["skew", "no-evidence"] {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("training.parquet");
+        documents(&data, 101)?;
+        let config = dir.path().join("run.json");
+        fs::write(
+            &config,
+            r#"{"steps":3,"leave_at":2,"sync_every":1,"batch":1,"context":2,"device":"cpu","threads":3}"#,
+        )?;
+        let mut cmd = Command::new(BINARY);
+        cmd.args(["train", "--local", "2", "--config"])
+            .arg(&config)
+            .arg("--data")
+            .arg(&data)
+            .arg("--out")
+            .arg(dir.path().join("out"))
+            .env("AGORA_LOCAL_FAULT", fault);
+        let out = watchdog::after_output(&mut cmd, Duration::from_secs(300), move || {
+            fs::write(config, "invalid JSON after parent resolves configuration").unwrap()
+        })?;
+        let log = String::from_utf8(out.stdout)?;
+        let err = String::from_utf8(out.stderr)?;
+        if fault == "no-evidence" {
+            assert!(
+                !out.status.success() && err.contains("degraded local run"),
+                "{err}"
+            );
+        } else {
+            ensure!(out.status.success(), "retirement failed {err}");
+            assert_eq!(log.matches("final=true").count(), 2);
+            assert_eq!(log.matches("retired-2-").count(), 2);
+            assert_eq!(log.matches("step=2 peer=").count(), 2);
+            for line in log.lines().filter(|s| s.starts_with("step=2 ")) {
+                assert!(
+                    line.contains("exchanges=1") && line.contains("version=4"),
+                    "{line}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

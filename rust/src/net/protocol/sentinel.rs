@@ -1,0 +1,939 @@
+//! Sans-I/O SENTINEL anomaly gating and eventually consistent ban voting.
+//!
+//! Inspired by *SENTINEL: Stagewise Integrity Verification for Pipeline Parallel
+//! Decentralized Training* (arXiv:2603.03592), [`SentinelGate`] tracks
+//! momentum-based exponential moving averages (EMA) and adaptive interquartile
+//! range (IQR) thresholds over inter-peer tensor divergences without redundant
+//! model computation.
+//!
+//! - [`SignalScore::compare`] is pure and lock-free so callers can compute it
+//!   inside blocking codec jobs and apply state transitions on the owning async
+//!   task after verifying cancellation and deadlines.
+//! - Zero-weight contributions (`weight == 0`) bypass statistical anomaly
+//!   gating and voting after structural/finiteness validation because they
+//!   contribute zero mathematical influence to the weighted mean.
+//! - [`BanTable`] is a pure grow-only set (G-Set CRDT) over authenticated
+//!   `(target, accuser)` vote facts: any arrival order of the same vote set
+//!   yields the exact same banned set.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{GroupId, MAX_PEERS, PeerId, RunId};
+
+/// Enforcement mode for [`SentinelGate`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SentinelMode {
+    /// Disable SENTINEL checks completely (skips all scoring and voting).
+    Off,
+    /// Compute scores and track baselines without rejecting payloads or voting.
+    Monitor,
+    /// Reject anomalous payloads and emit signed accusations for ban voting.
+    #[default]
+    Enforce,
+}
+
+/// Tuning parameters for [`SentinelGate`] and [`BanTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SentinelConfig {
+    /// Whether SENTINEL is off, monitoring only, or actively enforcing.
+    pub mode: SentinelMode,
+    /// Exponential moving average smoothing factor in `(0, 1]`.
+    pub ema_alpha: f32,
+    /// Rolling history length used for adaptive IQR calibration.
+    pub window_size: usize,
+    /// Minimum accepted observations before enabling tight IQR gating.
+    pub min_warmup: usize,
+    /// Tukey IQR multiplier (`Q3 + iqr_k * IQR`).
+    pub iqr_k: f32,
+    /// Minimum relative-L2 noise floor so converged clusters do not false-positive.
+    pub min_rel_l2_floor: f32,
+    /// Minimum absolute elementwise delta required before relative/cosine anomalies trigger.
+    pub min_abs_delta_floor: f32,
+    /// Hard relative-L2 ceiling active even during warmup.
+    pub hard_rel_l2: f32,
+    /// Hard cosine-distance ceiling (`1 - cos`, in `[0, 2]`) active during warmup.
+    pub hard_cosine_dist: f32,
+    /// Hard elementwise absolute delta ceiling active during warmup.
+    pub hard_max_delta: f32,
+    /// Anomalous rounds from one peer in the same direction before broadcasting an accusation.
+    pub strikes_to_accuse: u32,
+    /// Number of distinct accusing peers required to ban a client (`0` disables bans).
+    pub ban_quorum: usize,
+}
+
+impl Default for SentinelConfig {
+    fn default() -> Self {
+        Self {
+            mode: SentinelMode::Enforce,
+            ema_alpha: 0.15,
+            window_size: 64,
+            min_warmup: 16,
+            iqr_k: 3.0,
+            min_rel_l2_floor: 0.05,
+            min_abs_delta_floor: 1e-2,
+            hard_rel_l2: 100.0,
+            hard_cosine_dist: 1.0,
+            hard_max_delta: 1000.0,
+            strikes_to_accuse: 2,
+            ban_quorum: 2,
+        }
+    }
+}
+
+impl SentinelConfig {
+    /// Validates all thresholds and window sizes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any threshold is non-finite, out of range, or inconsistent.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.ema_alpha.is_finite() && self.ema_alpha > 0.0 && self.ema_alpha <= 1.0,
+            "sentinel ema_alpha must be in (0, 1]"
+        );
+        ensure!(
+            (4..=1024).contains(&self.window_size),
+            "sentinel window_size must be 4..=1024"
+        );
+        ensure!(
+            self.min_warmup >= 4 && self.min_warmup <= self.window_size,
+            "sentinel min_warmup must be 4..=window_size"
+        );
+        ensure!(
+            self.iqr_k.is_finite() && self.iqr_k > 0.0,
+            "sentinel iqr_k must be positive"
+        );
+        ensure!(
+            self.min_rel_l2_floor.is_finite() && self.min_rel_l2_floor >= 0.0,
+            "sentinel min_rel_l2_floor must be non-negative"
+        );
+        ensure!(
+            self.min_abs_delta_floor.is_finite() && self.min_abs_delta_floor >= 0.0,
+            "sentinel min_abs_delta_floor must be non-negative"
+        );
+        ensure!(
+            self.hard_rel_l2.is_finite() && self.hard_rel_l2 > 0.0,
+            "sentinel hard_rel_l2 must be positive"
+        );
+        ensure!(
+            self.hard_cosine_dist.is_finite()
+                && self.hard_cosine_dist > 0.0
+                && self.hard_cosine_dist <= 2.0,
+            "sentinel hard_cosine_dist must be in (0, 2]"
+        );
+        ensure!(
+            self.hard_max_delta.is_finite() && self.hard_max_delta > 0.0,
+            "sentinel hard_max_delta must be positive"
+        );
+        ensure!(
+            self.strikes_to_accuse >= 1,
+            "sentinel strikes_to_accuse must be >= 1"
+        );
+        ensure!(
+            self.ban_quorum <= MAX_PEERS,
+            "sentinel ban_quorum must be <= {MAX_PEERS}"
+        );
+        Ok(())
+    }
+}
+
+/// Category of anomaly or fault reported in an [`Accusation`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum FaultKind {
+    /// A sender's chunk contribution failed SENTINEL screening at a reducer.
+    ContributionAnomaly,
+    /// A reducer's returned mean failed SENTINEL screening at a receiver.
+    MeanAnomaly,
+    /// A peer sent an invalid or non-finite frame payload.
+    MalformedPayload,
+}
+
+/// Single-pass `f64` divergence summary between a candidate tensor slice and a local reference.
+///
+/// Computed in `f64` to avoid intermediate `f32` overflow on extreme but finite
+/// values (e.g. `[1e34]` vs `[0.0]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SignalScore {
+    /// Scale-aware relative L2 deviation: `||c - r||_2 / (||r||_2 + sqrt(n) * 1e-2)`.
+    pub rel_l2: f64,
+    /// Cosine distance `1 - cos(c, r)` in `[0, 2]` (`0` when either norm is tiny).
+    pub cosine_dist: f64,
+    /// Maximum elementwise absolute difference `max |c[i] - r[i]|`.
+    pub max_delta: f64,
+    /// Base-two exponent of the reference RMS, with a separate class for all zeros.
+    pub reference_bucket: i16,
+}
+
+impl SignalScore {
+    /// Computes divergence metrics between `candidate` and `reference` in one `f64` pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on length mismatch, empty slice, or any non-finite value.
+    pub fn compare(candidate: &[f32], reference: &[f32]) -> Result<Self> {
+        ensure!(
+            !candidate.is_empty() && candidate.len() == reference.len(),
+            "sentinel slice length mismatch"
+        );
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut cand_sq = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut max_delta = 0.0f64;
+        for (&c, &r) in candidate.iter().zip(reference) {
+            ensure!(c.is_finite() && r.is_finite(), "non-finite sentinel input");
+            let cf = f64::from(c);
+            let rf = f64::from(r);
+            let d = cf - rf;
+            diff_sq += d * d;
+            ref_sq += rf * rf;
+            cand_sq += cf * cf;
+            dot += cf * rf;
+            let ad = d.abs();
+            if ad > max_delta {
+                max_delta = ad;
+            }
+        }
+        let ref_norm = ref_sq.sqrt();
+        let cand_norm = cand_sq.sqrt();
+        let scale_floor = (candidate.len() as f64).sqrt() * 1e-2;
+        let rel_l2 = diff_sq.sqrt() / (ref_norm + scale_floor);
+        let cosine_dist = if ref_norm > scale_floor && cand_norm > scale_floor {
+            let cos = (dot / (ref_norm * cand_norm)).clamp(-1.0, 1.0);
+            1.0 - cos
+        } else {
+            0.0
+        };
+        ensure!(
+            rel_l2.is_finite() && cosine_dist.is_finite() && max_delta.is_finite(),
+            "non-finite sentinel score"
+        );
+        Ok(Self {
+            rel_l2,
+            cosine_dist,
+            max_delta,
+            reference_bucket: if ref_norm == 0.0 {
+                i16::MIN
+            } else {
+                (ref_norm / (candidate.len() as f64).sqrt()).log2().floor() as i16
+            },
+        })
+    }
+}
+
+fn clamp_wire_f32(v: f64) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else if v >= f64::from(f32::MAX) {
+        f32::MAX
+    } else {
+        v as f32
+    }
+}
+
+/// Details attached when [`SentinelGate`] recommends broadcasting a signed [`Accusation`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AccusationDetail {
+    /// Category of fault.
+    pub kind: FaultKind,
+    /// Primary observed divergence score (clamped to finite wire `f32`).
+    pub score: f32,
+    /// Threshold that was exceeded (clamped to finite wire `f32`).
+    pub threshold: f32,
+}
+
+/// Result of screening one remote payload through [`SentinelGate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateDecision {
+    /// Whether the caller should accept and apply/accumulate this payload.
+    pub accept: bool,
+    /// Whether the payload tripped a hard or adaptive SENTINEL threshold.
+    pub flagged: bool,
+    /// Set when the peer reached the strike threshold (or tripped a severe hard cap)
+    /// and a signed [`Accusation`] should be broadcast on the organization topic.
+    pub accuse: Option<AccusationDetail>,
+    /// Observed signal summary.
+    pub score: SignalScore,
+}
+
+/// Rolling EMA + IQR adaptive detector for one scalar divergence stream.
+struct AdaptiveMonitor {
+    ema: Option<f64>,
+    history: VecDeque<f64>,
+    scratch: Vec<f64>,
+    /// At most one window of accepted samples in canonical (chunk, peer) order.
+    pending: BTreeMap<(u32, PeerId), f64>,
+}
+
+impl AdaptiveMonitor {
+    fn new(cap: usize) -> Self {
+        Self {
+            ema: None,
+            history: VecDeque::with_capacity(cap),
+            scratch: Vec::with_capacity(cap),
+            pending: BTreeMap::new(),
+        }
+    }
+
+    fn threshold(&mut self, cfg: &SentinelConfig) -> Option<f64> {
+        if self.history.len() < cfg.min_warmup {
+            return None;
+        }
+        self.scratch.clear();
+        self.scratch.extend(self.history.iter().copied());
+        self.scratch.sort_by(f64::total_cmp);
+        let n = self.scratch.len();
+        let q1 = self.scratch[n / 4];
+        let q3 = self.scratch[(3 * n) / 4];
+        let iqr = (q3 - q1).max(0.0);
+        let ema = self.ema.unwrap_or(q3);
+        let k = f64::from(cfg.iqr_k);
+        let iqr_bound = q3 + k * iqr;
+        let ema_bound = ema * (1.0 + k);
+        Some(
+            iqr_bound
+                .max(ema_bound)
+                .max(f64::from(cfg.min_rel_l2_floor)),
+        )
+    }
+
+    fn record(&mut self, value: f64, cfg: &SentinelConfig) {
+        let alpha = f64::from(cfg.ema_alpha);
+        self.ema = Some(match self.ema {
+            Some(prev) => prev * (1.0 - alpha) + value * alpha,
+            None => value,
+        });
+        if self.history.len() == cfg.window_size {
+            self.history.pop_front();
+        }
+        self.history.push_back(value);
+    }
+}
+
+/// Stateful SENTINEL gate for one stage, screening contributions and returned means.
+/// Call [`Self::begin_round`] at each round boundary to publish accepted samples
+/// to the next round's baseline and decay strikes.
+pub struct SentinelGate {
+    cfg: SentinelConfig,
+    monitors: BTreeMap<(FaultKind, i16), AdaptiveMonitor>,
+    /// Count and most recent anomalous round for each direction.
+    strikes: BTreeMap<(PeerId, FaultKind), (u32, u64)>,
+    round: u64,
+    sample: u32,
+    monitored_anomalies: u64,
+}
+
+impl SentinelGate {
+    /// Creates a new validated gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cfg` is invalid.
+    pub fn new(cfg: SentinelConfig) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
+            monitors: BTreeMap::new(),
+            round: 0,
+            sample: 0,
+            strikes: BTreeMap::new(),
+            monitored_anomalies: 0,
+            cfg,
+        })
+    }
+
+    /// Returns the active configuration.
+    pub fn config(&self) -> SentinelConfig {
+        self.cfg
+    }
+
+    /// Cumulative count of anomalies observed in `Monitor` or `Enforce` mode.
+    pub fn monitored_anomalies(&self) -> u64 {
+        self.monitored_anomalies
+    }
+
+    /// Advances the stage to a new round. Thresholds stay fixed throughout a round.
+    /// A peer earns at most one strike per direction per round, and loses one for
+    /// each intervening round without a flag. Repeated or stale calls are harmless.
+    pub fn begin_round(&mut self, round: u64) {
+        if round <= self.round {
+            return;
+        }
+        for monitor in self.monitors.values_mut() {
+            for value in std::mem::take(&mut monitor.pending).into_values() {
+                monitor.record(value, &self.cfg);
+            }
+        }
+        self.strikes.retain(|_, (count, last)| {
+            let clean = round - self.round - u64::from(*last == self.round);
+            *count = count.saturating_sub(u32::try_from(clean).unwrap_or(u32::MAX));
+            *count > 0
+        });
+        self.round = round;
+        self.sample = 0;
+    }
+
+    /// Invalid framing or codec data always fails validation. Only enforcement votes.
+    pub fn classify_malformed(&mut self) -> GateDecision {
+        let flagged = self.cfg.mode != SentinelMode::Off;
+        if flagged {
+            self.monitored_anomalies = self.monitored_anomalies.saturating_add(1);
+        }
+        GateDecision {
+            accept: false,
+            flagged,
+            accuse: (self.cfg.mode == SentinelMode::Enforce).then_some(AccusationDetail {
+                kind: FaultKind::MalformedPayload,
+                score: 0.0,
+                threshold: 0.0,
+            }),
+            score: SignalScore::default(),
+        }
+    }
+
+    /// Convenience helper combining [`SignalScore::compare`] and [`classify_contribution`](Self::classify_contribution).
+    pub fn evaluate_contribution(
+        &mut self,
+        sender: PeerId,
+        weight: u64,
+        candidate: &[f32],
+        local_ref: &[f32],
+    ) -> Result<GateDecision> {
+        if self.cfg.mode == SentinelMode::Off || weight == 0 {
+            ensure!(
+                !candidate.is_empty()
+                    && candidate.len() == local_ref.len()
+                    && candidate.iter().all(|x| x.is_finite()),
+                "invalid sentinel payload"
+            );
+            return Ok(GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score: SignalScore::default(),
+            });
+        }
+        let score = SignalScore::compare(candidate, local_ref)?;
+        Ok(self.classify_contribution(sender, weight, score))
+    }
+
+    /// Convenience helper combining [`SignalScore::compare`] and [`classify_mean`](Self::classify_mean).
+    pub fn evaluate_mean(
+        &mut self,
+        reducer: PeerId,
+        candidate: &[f32],
+        local_ref: &[f32],
+    ) -> Result<GateDecision> {
+        if self.cfg.mode == SentinelMode::Off {
+            ensure!(
+                !candidate.is_empty()
+                    && candidate.len() == local_ref.len()
+                    && candidate.iter().all(|x| x.is_finite()),
+                "invalid sentinel payload"
+            );
+            return Ok(GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score: SignalScore::default(),
+            });
+        }
+        let score = SignalScore::compare(candidate, local_ref)?;
+        Ok(self.classify_mean(reducer, score))
+    }
+
+    /// Classifies a pre-computed contribution score on the owning async task.
+    ///
+    /// Zero-weight contributions always pass without mutating baselines or strikes.
+    pub fn classify_contribution(
+        &mut self,
+        sender: PeerId,
+        weight: u64,
+        score: SignalScore,
+    ) -> GateDecision {
+        if self.cfg.mode == SentinelMode::Off || weight == 0 {
+            return GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score,
+            };
+        }
+        self.sample = self.sample.saturating_add(1);
+        self.classify_frame(sender, FaultKind::ContributionAnomaly, self.sample, score)
+    }
+
+    /// Classifies a pre-computed reducer mean score on the owning async task.
+    pub fn classify_mean(&mut self, reducer: PeerId, score: SignalScore) -> GateDecision {
+        if self.cfg.mode == SentinelMode::Off {
+            return GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score,
+            };
+        }
+        self.sample = self.sample.saturating_add(1);
+        self.classify_frame(reducer, FaultKind::MeanAnomaly, self.sample, score)
+    }
+
+    /// Classifies a scored, positive-influence frame using its global chunk index.
+    pub(crate) fn classify_frame(
+        &mut self,
+        peer: PeerId,
+        kind: FaultKind,
+        chunk: u32,
+        score: SignalScore,
+    ) -> GateDecision {
+        let monitor = self
+            .monitors
+            .entry((kind, score.reference_bucket))
+            .or_insert_with(|| AdaptiveMonitor::new(self.cfg.window_size));
+
+        let abs_floor = f64::from(self.cfg.min_abs_delta_floor);
+        let severe_hit = if score.max_delta > f64::from(self.cfg.hard_max_delta) {
+            Some((score.max_delta, f64::from(self.cfg.hard_max_delta)))
+        } else if score.max_delta > abs_floor && score.rel_l2 > f64::from(self.cfg.hard_rel_l2) {
+            Some((score.rel_l2, f64::from(self.cfg.hard_rel_l2)))
+        } else if score.max_delta > abs_floor
+            && score.cosine_dist > f64::from(self.cfg.hard_cosine_dist)
+        {
+            Some((score.cosine_dist, f64::from(self.cfg.hard_cosine_dist)))
+        } else {
+            None
+        };
+
+        let adaptive_hit = if score.max_delta > abs_floor {
+            monitor
+                .threshold(&self.cfg)
+                .filter(|&limit| score.rel_l2 > limit)
+                .map(|limit| (score.rel_l2, limit))
+        } else {
+            None
+        };
+
+        let Some((observed, limit)) = severe_hit.or(adaptive_hit) else {
+            monitor.pending.insert((chunk, peer), score.rel_l2);
+            if monitor.pending.len() > self.cfg.window_size {
+                monitor.pending.pop_first();
+            }
+            return GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score,
+            };
+        };
+
+        self.monitored_anomalies = self.monitored_anomalies.saturating_add(1);
+        let severe = severe_hit.is_some();
+        if self.cfg.mode == SentinelMode::Monitor {
+            return GateDecision {
+                accept: true,
+                flagged: true,
+                accuse: None,
+                score,
+            };
+        }
+
+        let key = (peer, kind);
+        let cap = MAX_PEERS * 2;
+        if self.strikes.len() >= cap
+            && !self.strikes.contains_key(&key)
+            && let Some(oldest) = self
+                .strikes
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| *k)
+        {
+            self.strikes.remove(&oldest);
+        }
+        let entry = self.strikes.entry(key).or_insert((0, self.round));
+        if entry.0 == 0 || entry.1 != self.round {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = self.round;
+        }
+        let should_accuse = severe || entry.0 >= self.cfg.strikes_to_accuse;
+        GateDecision {
+            accept: false,
+            flagged: true,
+            accuse: should_accuse.then_some(AccusationDetail {
+                kind,
+                score: clamp_wire_f32(observed),
+                threshold: clamp_wire_f32(limit),
+            }),
+            score,
+        }
+    }
+}
+
+/// Signed peer fault accusation broadcast on the organization gossip topic.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Accusation {
+    /// Authenticated peer issuing this vote.
+    pub accuser: PeerId,
+    /// Accused peer identity.
+    pub target: PeerId,
+    /// Compatible training run.
+    pub run_id: RunId,
+    /// Stage where the fault occurred.
+    pub stage_id: u16,
+    /// SPARTA round number.
+    pub round: u64,
+    /// Ephemeral group identifier.
+    pub group_id: GroupId,
+    /// Global chunk index where the fault was observed.
+    pub chunk: u32,
+    /// Type of fault detected.
+    pub kind: FaultKind,
+    /// Observed divergence metric.
+    pub score: f32,
+    /// Active threshold that was violated.
+    pub threshold: f32,
+}
+
+impl Accusation {
+    /// Checks structural sanity of an accusation before admitting it to [`BanTable`].
+    pub fn is_valid(&self) -> bool {
+        self.accuser != self.target
+            && self.round > 0
+            && self.score.is_finite()
+            && self.score >= 0.0
+            && self.threshold.is_finite()
+            && self.threshold >= 0.0
+    }
+}
+
+/// Outcome of merging an [`Accusation`] into [`BanTable`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BanUpdate {
+    /// Whether this vote was newly recorded (deduplicated by `(accuser, target)`).
+    pub newly_recorded: bool,
+    /// Set when `target` crossed the `ban_quorum` threshold on this update.
+    pub newly_banned: Option<PeerId>,
+    /// Current count of distinct accusers recorded for `target`.
+    pub votes: usize,
+}
+
+/// Pure grow-only set (G-Set CRDT) aggregating peer ban votes across the organization.
+/// Transport stores limit admission before merging facts so every counted vote is replayable.
+///
+/// Vote facts `(target, accuser)` are retained independently of arrival order
+/// and never retroactively invalidated by intermediate ban transitions. Because
+/// set union is commutative, associative, and idempotent, any two replicas
+/// holding the same set of valid accusations always compute the exact same
+/// banned set (excluding local self-protection).
+pub struct BanTable {
+    local: PeerId,
+    quorum: usize,
+    votes: BTreeMap<PeerId, BTreeSet<PeerId>>,
+    banned: BTreeSet<PeerId>,
+    issued_set: BTreeSet<(PeerId, u64)>,
+    issued_fifo: VecDeque<(PeerId, u64)>,
+}
+
+impl BanTable {
+    /// Creates an empty ban table for `local` with ban threshold `quorum` (`0` disables bans).
+    pub fn new(local: PeerId, quorum: usize) -> Self {
+        Self {
+            local,
+            quorum,
+            votes: BTreeMap::new(),
+            banned: BTreeSet::new(),
+            issued_set: BTreeSet::new(),
+            issued_fifo: VecDeque::new(),
+        }
+    }
+
+    /// Configured distinct-accuser threshold required to ban a peer.
+    pub fn quorum(&self) -> usize {
+        self.quorum
+    }
+
+    /// Returns `true` if `peer` has reached the ban quorum and must be blocked.
+    pub fn is_banned(&self, peer: &PeerId) -> bool {
+        self.banned.contains(peer)
+    }
+
+    /// Returns the current number of distinct accusers recorded for `target`.
+    pub fn vote_count(&self, target: &PeerId) -> usize {
+        self.votes.get(target).map_or(0, BTreeSet::len)
+    }
+
+    /// Iterates over all currently banned peer identities.
+    pub fn banned_peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.banned.iter()
+    }
+
+    /// Deduplicates outbound local accusations to at most one per `(target, round)`
+    /// using a bounded FIFO ring (no full-table clears).
+    pub fn should_issue(&mut self, target: PeerId, round: u64) -> bool {
+        if round == 0 || target == self.local || self.is_banned(&target) {
+            return false;
+        }
+        let key = (target, round);
+        if self.issued_set.contains(&key) {
+            return false;
+        }
+        let cap = MAX_PEERS * 4;
+        if self.issued_fifo.len() >= cap
+            && let Some(oldest) = self.issued_fifo.pop_front()
+        {
+            self.issued_set.remove(&oldest);
+        }
+        self.issued_set.insert(key);
+        self.issued_fifo.push_back(key);
+        true
+    }
+
+    /// Merges one authenticated [`Accusation`] into the pure G-Set CRDT.
+    ///
+    /// Order-independent: retains every valid `(accuser, target)` vote fact
+    /// (never filtering by current ban state) and marks `target` banned as soon
+    /// as `votes[target].len() >= quorum` (never banning `local`).
+    pub fn observe(&mut self, acc: &Accusation) -> BanUpdate {
+        if !acc.is_valid() {
+            return BanUpdate {
+                newly_recorded: false,
+                newly_banned: None,
+                votes: self.vote_count(&acc.target),
+            };
+        }
+        let set = self.votes.entry(acc.target).or_default();
+        let newly_recorded = set.insert(acc.accuser);
+        let votes = set.len();
+        let newly_banned = if acc.target != self.local
+            && self.quorum > 0
+            && votes >= self.quorum
+            && self.banned.insert(acc.target)
+        {
+            Some(acc.target)
+        } else {
+            None
+        };
+        BanUpdate {
+            newly_recorded,
+            newly_banned,
+            votes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(id: u8) -> PeerId {
+        [id; 32]
+    }
+
+    fn sample_acc(accuser: u8, target: u8, round: u64) -> Accusation {
+        Accusation {
+            accuser: peer(accuser),
+            target: peer(target),
+            run_id: [9; 32],
+            stage_id: 0,
+            round,
+            group_id: [3; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 12.0,
+            threshold: 1.5,
+        }
+    }
+
+    #[test]
+    fn sentinel_warmup_iqr_and_attack_rejection() -> Result<()> {
+        let mut gate = SentinelGate::new(SentinelConfig::default())?;
+        let base = vec![1.0f32; 64];
+
+        // Warm up with 20 normal small training perturbations (~1% rel L2).
+        for step in 0..20u32 {
+            let mut honest = base.clone();
+            for (i, v) in honest.iter_mut().enumerate() {
+                *v += 0.01 * (((i as u32 + step) % 5) as f32 - 2.0) * 0.5;
+            }
+            let d = gate.evaluate_contribution(peer(2), 1, &honest, &base)?;
+            assert!(d.accept && !d.flagged && d.accuse.is_none());
+        }
+
+        // Subtle 25% perturbation trips adaptive IQR; requires 2 strikes to accuse.
+        let noisy: Vec<f32> = base.iter().map(|&v| v + 0.25).collect();
+        gate.begin_round(1);
+        let first = gate.evaluate_contribution(peer(3), 1, &noisy, &base)?;
+        assert!(!first.accept && first.flagged && first.accuse.is_none());
+        gate.begin_round(2);
+        let second = gate.evaluate_contribution(peer(3), 1, &noisy, &base)?;
+        assert!(!second.accept && second.flagged && second.accuse.is_some());
+
+        // Sign-flip attack trips hard cosine ceiling immediately on strike 1.
+        let flipped: Vec<f32> = base.iter().map(|&v| -v).collect();
+        let d = gate.evaluate_mean(peer(4), &flipped, &base)?;
+        assert!(!d.accept && d.flagged && d.accuse.is_some());
+        assert_eq!(d.accuse.unwrap().kind, FaultKind::MeanAnomaly);
+
+        // Scaling attack trips hard ceiling immediately on strike 1.
+        let scaled: Vec<f32> = base.iter().map(|&v| v * 5000.0).collect();
+        let d = gate.evaluate_contribution(peer(5), 1, &scaled, &base)?;
+        assert!(!d.accept && d.flagged && d.accuse.is_some());
+
+        // Zero-weight peer near zero reference is NEVER rejected or accused (P0.3).
+        let d = gate.evaluate_contribution(peer(6), 0, &[0.0002], &[0.0])?;
+        assert!(d.accept && !d.flagged && d.accuse.is_none());
+        // Even positive-weight tiny delta near zero reference stays below abs floor.
+        let d = gate.evaluate_contribution(peer(7), 1, &[0.0002], &[0.0])?;
+        assert!(d.accept && !d.flagged && d.accuse.is_none());
+
+        // Extreme finite [1e34] vs [0.0] does NOT overflow score conversion (P0.10).
+        let d = gate.evaluate_contribution(peer(8), 1, &[1e34], &[0.0])?;
+        assert!(!d.accept && d.flagged && d.accuse.is_some());
+        let mut off = SentinelGate::new(SentinelConfig {
+            mode: SentinelMode::Off,
+            ..Default::default()
+        })?;
+        let d_off = off.evaluate_contribution(peer(8), 1, &[1e34], &[0.0])?;
+        assert!(d_off.accept && !d_off.flagged);
+        Ok(())
+    }
+
+    /// Baselines depend on reference scale and direction, strikes only on
+    /// anomalous rounds for the same direction.
+    #[test]
+    fn scale_isolation_and_round_decay() -> Result<()> {
+        let mut gate = SentinelGate::new(SentinelConfig {
+            min_warmup: 4,
+            ..Default::default()
+        })?;
+        gate.begin_round(1);
+        for _ in 0..4 {
+            assert!(
+                gate.evaluate_contribution(peer(1), 1, &[1.01], &[1.])?
+                    .accept
+            );
+        }
+        gate.begin_round(2);
+        for _ in 0..3 {
+            let noisy = gate.evaluate_contribution(peer(2), 1, &[1.25], &[1.])?;
+            assert!(noisy.flagged && noisy.accuse.is_none());
+            assert!(
+                gate.evaluate_contribution(peer(2), 1, &[125.], &[100.])?
+                    .accept
+            );
+            assert!(gate.evaluate_mean(peer(2), &[1.25], &[1.])?.accept);
+            assert!(gate.evaluate_contribution(peer(2), 1, &[1.], &[1.])?.accept);
+        }
+        gate.begin_round(2);
+        gate.begin_round(1);
+        gate.begin_round(3);
+        assert!(
+            gate.evaluate_contribution(peer(2), 1, &[1.25], &[1.])?
+                .accuse
+                .is_some()
+        );
+        gate.begin_round(6);
+        assert!(gate.strikes.is_empty());
+        let after_gap = gate.evaluate_contribution(peer(2), 1, &[1.25], &[1.])?;
+        assert!(after_gap.flagged && after_gap.accuse.is_none());
+        Ok(())
+    }
+
+    /// Sample completion order cannot change the next round's EMA or IQR window.
+    #[test]
+    fn canonical_samples_and_bounded_strikes() -> Result<()> {
+        let mut gates = [
+            SentinelGate::new(SentinelConfig::default())?,
+            SentinelGate::new(SentinelConfig::default())?,
+        ];
+        for (index, gate) in gates.iter_mut().enumerate() {
+            for i in 0..100 {
+                let k = if index == 0 { i } else { 99 - i };
+                let score = SignalScore::compare(&[1. + k as f32 * 0.001], &[1.])?;
+                gate.classify_frame(peer(1), FaultKind::MeanAnomaly, k, score);
+            }
+            gate.begin_round(1);
+            for i in 0..1000u32 {
+                let mut id = peer(2);
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                gate.evaluate_contribution(id, 1, &[-1.], &[1.])?;
+            }
+            assert_eq!(gate.strikes.len(), MAX_PEERS * 2);
+        }
+        let [a, b] = gates
+            .each_ref()
+            .map(|gate| &gate.monitors[&(FaultKind::MeanAnomaly, 0)]);
+        assert_eq!(a.history, b.history);
+        assert_eq!(a.ema, b.ema);
+        assert_eq!(a.history.len(), 64);
+        Ok(())
+    }
+
+    /// Invalid and duplicate votes do not change retained facts. Quorum zero
+    /// still permits observation, and issuance forgets only the oldest entry.
+    #[test]
+    fn vote_validation_quorum_and_fifo() {
+        let mut table = BanTable::new(peer(1), 0);
+        assert!(!table.observe(&sample_acc(1, 1, 1)).newly_recorded);
+        assert!(!table.observe(&sample_acc(1, 2, 0)).newly_recorded);
+        assert!(table.observe(&sample_acc(3, 2, 1)).newly_recorded);
+        assert!(table.observe(&sample_acc(2, 3, 1)).newly_recorded);
+        assert!(!table.observe(&sample_acc(3, 2, 2)).newly_recorded);
+        assert_eq!(table.vote_count(&peer(2)), 1);
+        assert_eq!(table.banned_peers().count(), 0);
+        assert!(!table.should_issue(peer(2), 0));
+        let last = (MAX_PEERS * 4 + 1) as u64;
+        for round in 1..=last {
+            assert!(table.should_issue(peer(2), round));
+        }
+        assert!(!table.should_issue(peer(2), last));
+        assert!(table.should_issue(peer(2), 1));
+        assert_eq!(table.issued_set.len(), MAX_PEERS * 4);
+    }
+
+    #[test]
+    fn ban_table_all_permutations_converge() {
+        // Reproduces P0.2 interacting votes: {3->5, 4->5, 1->3, 2->3} in all 24 orders.
+        let votes = [
+            sample_acc(3, 5, 1),
+            sample_acc(4, 5, 1),
+            sample_acc(1, 3, 1),
+            sample_acc(2, 3, 1),
+        ];
+        let mut perms = vec![];
+        fn gen_perms(arr: &mut [usize; 4], k: usize, out: &mut Vec<[usize; 4]>) {
+            if k == 4 {
+                out.push(*arr);
+                return;
+            }
+            for i in k..4 {
+                arr.swap(k, i);
+                gen_perms(arr, k + 1, out);
+                arr.swap(k, i);
+            }
+        }
+        gen_perms(&mut [0, 1, 2, 3], 0, &mut perms);
+        assert_eq!(perms.len(), 24);
+
+        let expected: BTreeSet<PeerId> = [peer(3), peer(5)].into_iter().collect();
+        for p in perms {
+            let mut table = BanTable::new(peer(99), 2);
+            for idx in p {
+                table.observe(&votes[idx]);
+                // Duplicate delivery must be idempotent.
+                table.observe(&votes[idx]);
+            }
+            let actual: BTreeSet<PeerId> = table.banned_peers().copied().collect();
+            assert_eq!(actual, expected, "diverged on order {p:?}");
+        }
+
+        // Local self-protection: node 3 never bans itself even when quorum votes target it.
+        let mut node3 = BanTable::new(peer(3), 2);
+        for v in &votes {
+            node3.observe(v);
+        }
+        assert!(!node3.is_banned(&peer(3)));
+        assert!(node3.is_banned(&peer(5)));
+    }
+}

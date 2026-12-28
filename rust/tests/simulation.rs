@@ -1,0 +1,1317 @@
+//! Deterministic Simulation Testing (DST) over virtual time.
+//!
+//! Runs the exact production matchmaking (`elect`), AllReduce (`execute`),
+//! `ByteBudget`, `ProgressTable`, `StageSchedule`, `SentinelGate`, and
+//! `BanTable` against seeded faults (staggered starts, link jitter, gossip
+//! drops, network partitions, mid-stream cuts, silent flow-control stalls,
+//! future cancellations, zero-weight rollbacks, and Byzantine senders/reducers).
+//!
+//! Set `SIM_SEED=<u64>` to replay a single seed deterministically.
+
+use std::time::Duration;
+
+use agora_server::{
+    net::{
+        io::{Membership, MembershipWatch, RecvHalf, SendHalf, StreamTransport},
+        protocol::{
+            AveragingMode, PeerId,
+            all_reduce::Evidence,
+            matchmaking::RoundLimits,
+            progress::{LocalProgress, TTL},
+            sentinel::{SentinelConfig, SentinelMode},
+        },
+        sim::{FaultConfig, SharedBudget, SimNetwork, SimRng},
+    },
+    tch::{Sparta, WireCodec, WirePrecision},
+};
+use anyhow::{Result, ensure};
+use futures_util::future::try_join_all;
+use tch::{Device, nn};
+use tokio::time::{Instant, sleep, timeout};
+
+const RUN_ID: [u8; 32] = [77; 32];
+const CODEC: WireCodec = WireCodec::ExpSplitZstd(WirePrecision::Fp24);
+
+fn peer_id(i: u8) -> PeerId {
+    [i; 32]
+}
+
+fn make_sparta(val: f64, elems: i64) -> Result<(nn::VarStore, Sparta)> {
+    let store = nn::VarStore::new(Device::Cpu);
+    let mut w = store.root().ones("weight", &[elems * 20]);
+    let _ = tch::no_grad(|| w.fill_(val));
+    let sparta = Sparta::new(&store, 1337)?;
+    Ok((store, sparta))
+}
+
+/// Bit-exact replay trace across repeated executions with the same seed.
+#[derive(Debug, PartialEq, Eq)]
+struct RoundTraceEntry {
+    peer: PeerId,
+    group_id: Option<[u8; 16]>,
+    ordered_peers: Vec<(PeerId, AveragingMode)>,
+    weight: u64,
+    updated_elems: usize,
+    means_bits: Vec<Option<Vec<u32>>>,
+    evidence: Vec<Option<Evidence>>,
+    stats: (u64, usize, usize, usize, usize, usize),
+    stage_round: u64,
+    closed_round: u64,
+    tokens: u64,
+    banned: Vec<PeerId>,
+}
+
+async fn run_determinism_scenario(seed: u64) -> Result<Vec<RoundTraceEntry>> {
+    let net = SimNetwork::new(
+        seed,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(35),
+            gossip_drop_rate: 0.15,
+            stream_window: 2048,
+        },
+    );
+    let specs = [
+        (100.0, 1.0, 2u64),
+        (100.0, 1.03, 3u64),
+        (50.0, 1.01, 1u64),
+        (0.0, -300.0, 1u64), // Byzantine sign-flip sender
+        (0.0, 1.02, 2u64),
+    ];
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    for (i, (bw, val, toks)) in specs.into_iter().enumerate() {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = toks;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 4)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    for _ in 0..6 {
+        net.tick_gossip();
+    }
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 5,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+
+    let mut trace = Vec::new();
+    let mut rng = SimRng::new(seed ^ 0xCAFE_BABE);
+    for round in 1..=2u64 {
+        if round == 2 {
+            net.sync_org_topic();
+            for node in &nodes {
+                node.record_step(2)?;
+            }
+            for _ in 0..4 {
+                net.tick_gossip();
+            }
+        }
+        let staggers: Vec<Duration> = (0..nodes.len())
+            .map(|_| Duration::from_millis(rng.gen_range(120)))
+            .collect();
+        let results = try_join_all(nodes.iter().zip(spartas.iter_mut()).zip(staggers).map(
+            |((node, sparta), delay)| async move {
+                sleep(delay).await;
+                node.run_round(round, sparta, CODEC, limits).await
+            },
+        ))
+        .await?;
+        let all_ids: Vec<PeerId> = nodes
+            .iter()
+            .map(agora_server::net::sim::SimNode::peer_id)
+            .collect();
+        for (node, res) in nodes.iter().zip(results) {
+            node.assert_invariants()?;
+            let p = node.control().progress();
+            let banned = all_ids
+                .iter()
+                .copied()
+                .filter(|id| node.is_banned(id))
+                .collect();
+            let entry = match res {
+                Some(r) => RoundTraceEntry {
+                    peer: node.peer_id(),
+                    group_id: Some(r.group.group_id),
+                    ordered_peers: r.group.ordered_peers.clone(),
+                    weight: r.weight,
+                    updated_elems: r.updated_elems,
+                    means_bits: r
+                        .means
+                        .iter()
+                        .map(|m| m.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect()))
+                        .collect(),
+                    evidence: r.evidence,
+                    stats: (
+                        r.stats.payload_bytes,
+                        r.stats.missing_chunks,
+                        r.stats.retired_senders,
+                        r.stats.retired_reducers,
+                        r.stats.sentinel_rejected_senders,
+                        r.stats.sentinel_rejected_means,
+                    ),
+                    stage_round: p.stage_round,
+                    closed_round: p.closed_round,
+                    tokens: p.since_sync_tokens,
+                    banned,
+                },
+                None => RoundTraceEntry {
+                    peer: node.peer_id(),
+                    group_id: None,
+                    ordered_peers: Vec::new(),
+                    weight: 0,
+                    updated_elems: 0,
+                    means_bits: Vec::new(),
+                    evidence: Vec::new(),
+                    stats: (0, 0, 0, 0, 0, 0),
+                    stage_round: p.stage_round,
+                    closed_round: p.closed_round,
+                    tokens: p.since_sync_tokens,
+                    banned,
+                },
+            };
+            trace.push(entry);
+        }
+    }
+    for node in &nodes {
+        node.shutdown().await;
+        node.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(trace)
+}
+
+/// Proves that repeated runs with the exact same seed produce bit-for-bit
+/// identical group IDs, rosters, quantized means, rejection counts, bans,
+/// and schedule watermarks (no OS entropy, no blocking-pool races, no biased select drift).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_identical_seed_produces_identical_trace() -> Result<()> {
+    let baseline = run_determinism_scenario(0xDE7E_4157_0001).await?;
+    ensure!(
+        baseline
+            .iter()
+            .any(|r| r.evidence.iter().any(Option::is_some)),
+        "no reduction in trace"
+    );
+    // A fresh process also changes hash seeds and the Tokio runtime instance.
+    let digest = blake3::hash(format!("{baseline:?}").as_bytes())
+        .to_hex()
+        .to_string();
+    if let Ok(expected) = std::env::var("AGORA_DST_EXPECTED_TRACE") {
+        assert_eq!(digest, expected, "cross-process seed replay diverged");
+        return Ok(());
+    }
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "dst_identical_seed_produces_identical_trace"])
+        .env("AGORA_DST_EXPECTED_TRACE", digest)
+        .output()?;
+    ensure!(
+        child.status.success(),
+        "replay failed: {} {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    for run in 1..10 {
+        let replay = run_determinism_scenario(0xDE7E_4157_0001).await?;
+        assert_eq!(replay, baseline, "seed replay diverged on iteration {run}");
+    }
+    Ok(())
+}
+
+/// Regression test for zero-weight peers near zero-valued parameters:
+/// a `weight == 0` sender MUST NOT trigger false-positive SENTINEL rejections
+/// or organization ban votes even when local reference weights are `0.0`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_zero_weight_peer_not_falsely_banned() -> Result<()> {
+    let net = SimNetwork::new(0x0000_0020, RUN_ID, 0, FaultConfig::default());
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    // Two reducers at 0.0 (weight 1 each) and one zero-weight peer at 0.0002 (weight 0).
+    for (i, (bw, val, weight)) in [(100.0, 0.0, 1u64), (100.0, 0.0, 1u64), (0.0, 0.0002, 0u64)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = weight;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 4)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    net.tick_gossip();
+
+    let limits = RoundLimits {
+        chunk_elems: 2,
+        max_members: 3,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+    let r1 = try_join_all(
+        nodes
+            .iter()
+            .zip(spartas.iter_mut())
+            .map(|(n, s)| n.run_round(1, s, CODEC, limits)),
+    )
+    .await?;
+
+    for (i, out) in r1.iter().enumerate() {
+        let out = out.as_ref().expect("peer formed group");
+        assert_eq!(
+            out.stats.sentinel_rejected_senders, 0,
+            "peer {i} false sender reject"
+        );
+        assert_eq!(
+            out.stats.sentinel_rejected_means, 0,
+            "peer {i} false mean reject"
+        );
+        assert_eq!(out.updated_elems, 4);
+        for mean in out.means.iter().flatten() {
+            assert!(mean.iter().all(|&v| v == 0.0));
+        }
+    }
+    net.sync_org_topic();
+    for a in &nodes {
+        for b in &nodes {
+            assert!(!a.is_banned(&b.peer_id()), "false ban recorded");
+            assert_eq!(a.ban_votes(&b.peer_id()), 0, "false accusation recorded");
+        }
+        a.shutdown().await;
+        a.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(())
+}
+
+/// Verifies RAII cancellation safety in `SimNode::run_round` (`SeekingGuard` and
+/// `RoundLease`) and faithful QUIC pipe drop/ack/duplicate-finish semantics.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_cancelled_round_and_dropped_pipe_halves_recover() -> Result<()> {
+    let net = SimNetwork::new(
+        0xCA4C_E100,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+            gossip_drop_rate: 0.0,
+            stream_window: 1, // 1-byte flow control window for raw pipe checks
+        },
+    );
+
+    // Part A: Raw SimSend / SimRecv QUIC semantics.
+    {
+        let (mut tx, mut rx) = net.raw_pipe(peer_id(1), peer_id(2), Duration::from_millis(1));
+        let writer = tokio::spawn(async move {
+            tx.write_all(b"hi").await?;
+            tx.finish()?;
+            assert!(tx.finish().is_err(), "duplicate finish() must fail");
+            assert_eq!(tx.stopped().await?, None);
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut buf = [0u8; 2];
+        rx.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"hi");
+        // Dropping rx after draining all bytes + FIN acknowledges clean EOF.
+        drop(rx);
+        writer.await??;
+
+        // Dropping unfinished SimSend signals clean EOF rather than hanging reader.
+        let (mut tx2, mut rx2) = net.raw_pipe(peer_id(1), peer_id(2), Duration::ZERO);
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 4];
+            let n = rx2.read(&mut b).await?;
+            assert_eq!(n, Some(1));
+            assert_eq!(rx2.read(&mut b).await?, None);
+            Ok::<_, anyhow::Error>(())
+        });
+        tx2.write_all(b"x").await?;
+        drop(tx2);
+        reader.await??;
+
+        // Dropping unread SimRecv unblocks a flow-control-blocked SimSend immediately.
+        let (mut tx3, rx3) = net.raw_pipe(peer_id(1), peer_id(2), Duration::ZERO);
+        tx3.write_all(b"a").await?; // fills 1-byte window
+        let blocked_writer = tokio::spawn(async move {
+            assert!(tx3.write_all(b"b").await.is_err());
+            assert_eq!(tx3.stopped().await?, Some(0));
+            Ok::<_, anyhow::Error>(())
+        });
+        tokio::task::yield_now().await;
+        drop(rx3);
+        blocked_writer.await??;
+    }
+
+    // Part B: Cancelling `SimNode::run_round` mid-election cleanly releases `SeekingGuard`
+    // and allows subsequent rounds to succeed with clean invariants.
+    net.set_faults(FaultConfig {
+        min_delay: Duration::from_millis(15),
+        max_delay: Duration::from_millis(25),
+        gossip_drop_rate: 0.0,
+        stream_window: 64 * 1024,
+    });
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    for (i, (bw, val)) in [(100.0, 1.0), (100.0, 3.0), (0.0, 5.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = 2;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 2)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    net.tick_gossip();
+
+    let limits = RoundLimits {
+        chunk_elems: 1,
+        max_members: 3,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+
+    // Cancel Peer 3's round mid-election (while Peers 1 & 2 are not seeking yet).
+    let cancelled = timeout(
+        Duration::from_millis(5),
+        nodes[2].run_round(1, &mut spartas[2], CODEC, limits),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "expected mid-election timeout cancellation"
+    );
+    // RAII SeekingGuard MUST have cleared `looking_for_round` and preserved tokens!
+    nodes[2].assert_invariants()?;
+    assert_eq!(nodes[2].control().progress().since_sync_tokens, 2);
+
+    // Advance past retry backoff and run a full healthy round across all 3 peers.
+    sleep(Duration::from_millis(300)).await;
+    net.tick_gossip();
+    let r1 = try_join_all(
+        nodes
+            .iter()
+            .zip(spartas.iter_mut())
+            .map(|(n, s)| n.run_round(1, s, CODEC, limits)),
+    )
+    .await?;
+    for out in &r1 {
+        let out = out.as_ref().expect("recovered round formed");
+        assert_eq!(out.updated_elems, 2);
+        for mean in out.means.iter().flatten() {
+            assert!(mean.iter().all(|&v| v == 3.0));
+        }
+    }
+    for n in &nodes {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(())
+}
+
+/// Multi-seed virtual-time chaos simulation exercising staggered startups,
+/// jitter, gossip drops, mid-stream sender drops, guaranteed all-zero-weight
+/// NoOp rollbacks, partitions/heals, and strict token/budget/watermark invariants.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_randomized_chaos_multi_round() -> Result<()> {
+    let seeds: Vec<u64> = match std::env::var("SIM_SEED") {
+        Ok(s) => vec![s.parse()?],
+        Err(_) => (1..=12).map(|i| 0xA60A_0000 + i).collect(),
+    };
+
+    for seed in seeds {
+        let mut rng = SimRng::new(seed);
+        let peer_count = 3 + rng.gen_range(3) as usize; // 3..=5 peers
+        let net = SimNetwork::new(
+            seed ^ 0x55AA_55AA,
+            RUN_ID,
+            0,
+            FaultConfig {
+                min_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(45),
+                gossip_drop_rate: 0.15,
+                stream_window: 256 * 1024,
+            },
+        );
+
+        let mut nodes = Vec::with_capacity(peer_count);
+        let mut stores = Vec::with_capacity(peer_count);
+        let mut spartas = Vec::with_capacity(peer_count);
+
+        for i in 0..peer_count {
+            let mut init = LocalProgress::trainer(if i % 2 == 0 { 100.0 } else { 50.0 });
+            init.since_sync_tokens = 1 + rng.gen_range(5);
+            let node = net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?;
+            let (store, sparta) = make_sparta(1.0 + 0.02 * (i as f64), 6)?;
+            nodes.push(node);
+            stores.push(store);
+            spartas.push(sparta);
+        }
+
+        // Gossip ticks until membership converges despite 15% gossip drops.
+        for _ in 0..6 {
+            net.tick_gossip();
+        }
+
+        let limits = RoundLimits {
+            chunk_elems: 2,
+            max_members: peer_count as u16,
+            sender_ms: 800,
+            round_ms: 4000,
+        };
+
+        // Round 1: staggered starts with an optional cut during matchmaking.
+        let cut_last = rng.chance(0.5);
+        if cut_last {
+            net.set_cut_upload(nodes[peer_count - 1].peer_id(), Some(20));
+        }
+        let staggers: Vec<Duration> = (0..peer_count)
+            .map(|_| Duration::from_millis(rng.gen_range(250)))
+            .collect();
+
+        let results = try_join_all(nodes.iter().zip(spartas.iter_mut()).zip(staggers).map(
+            |((node, sparta), delay)| async move {
+                sleep(delay).await;
+                node.run_round(1, sparta, CODEC, limits).await
+            },
+        ))
+        .await?;
+
+        net.set_cut_upload(nodes[peer_count - 1].peer_id(), None);
+        let mut formed = 0;
+        for (i, res) in results.into_iter().enumerate() {
+            if let Some(r) = res {
+                formed += 1;
+                // Every applied chunk must be finite and within honest weight bounds [1.0, 1.2].
+                for mean in r.means.iter().flatten() {
+                    for &v in mean {
+                        ensure!(
+                            v.is_finite() && (0.99..=1.25).contains(&v),
+                            "seed={seed} peer={i} out-of-range mean {v}"
+                        );
+                    }
+                }
+            }
+            nodes[i].assert_invariants()?;
+        }
+        ensure!(
+            formed >= 2,
+            "seed={seed}: expected a formed group in round 1"
+        );
+
+        // Round 2: Zero-new-step round verifying rollback conservation + closed_round progress.
+        // Peers that applied round 1 contribute weight=0; any peer that missed round 1 preserves its tokens if NoOp.
+        net.tick_gossip();
+        let before_tokens: Vec<u64> = nodes
+            .iter()
+            .map(|n| n.control().progress().since_sync_tokens)
+            .collect();
+        let r2_results = try_join_all(
+            nodes
+                .iter()
+                .zip(spartas.iter_mut())
+                .map(|(node, sparta)| node.run_round(2, sparta, CODEC, limits)),
+        )
+        .await?;
+        for (i, res) in r2_results.into_iter().enumerate() {
+            let after = nodes[i].control().progress();
+            if let Some(r) = res
+                && r.updated_elems == 0
+            {
+                ensure!(
+                    after.since_sync_tokens == before_tokens[i],
+                    "seed={seed}: token rollback mismatch on peer {i}"
+                );
+                ensure!(
+                    after.closed_round >= 2,
+                    "seed={seed}: closed_round did not advance on NoOp"
+                );
+            }
+            nodes[i].assert_invariants()?;
+        }
+
+        // Round 3: Partition one peer briefly, heal, record fresh steps, and converge cleanly.
+        net.partition(nodes[0].peer_id(), nodes[peer_count - 1].peer_id());
+        net.tick_gossip();
+        net.heal_all();
+        for node in &nodes {
+            node.record_step(2)?;
+        }
+        for _ in 0..4 {
+            net.tick_gossip();
+        }
+        let r3 = try_join_all(
+            nodes
+                .iter()
+                .zip(spartas.iter_mut())
+                .map(|(node, sparta)| node.run_round(3, sparta, CODEC, limits)),
+        )
+        .await?;
+        let applied_peers = r3
+            .into_iter()
+            .flatten()
+            .filter(|r| r.updated_elems == 6)
+            .count();
+        ensure!(
+            applied_peers >= 2,
+            "seed={seed}: round 3 failed to recover after NoOp & partition"
+        );
+
+        for node in &nodes {
+            node.shutdown().await;
+            node.assert_invariants()?;
+        }
+        drop(stores);
+    }
+
+    // Dedicated guaranteed all-zero-weight NoOp round (all peers weight == 0).
+    {
+        let net = SimNetwork::new(0x0000_0000, RUN_ID, 0, FaultConfig::default());
+        let mut nodes = Vec::new();
+        let mut stores = Vec::new();
+        let mut spartas = Vec::new();
+        for i in 0..3u8 {
+            let init = LocalProgress::trainer(100.0); // since_sync_tokens == 0
+            nodes.push(net.add_node(peer_id(i + 1), init, SentinelConfig::default())?);
+            let (store, sparta) = make_sparta(1.0 + 0.1 * f64::from(i), 2)?;
+            stores.push(store);
+            spartas.push(sparta);
+        }
+        net.tick_gossip();
+        let limits = RoundLimits {
+            chunk_elems: 1,
+            max_members: 3,
+            sender_ms: 800,
+            round_ms: 4000,
+        };
+        let out = try_join_all(
+            nodes
+                .iter()
+                .zip(spartas.iter_mut())
+                .map(|(n, s)| n.run_round(1, s, CODEC, limits)),
+        )
+        .await?;
+        for (i, res) in out.into_iter().enumerate() {
+            let r = res.expect("all-zero-weight round formed");
+            assert_eq!(r.weight, 0);
+            assert_eq!(r.stats.noop_chunks, 2);
+            assert_eq!(r.stats.missing_chunks, 0);
+            assert_eq!(r.updated_elems, 0);
+            assert!(r.means.iter().all(Option::is_none));
+            assert_eq!(r.stats.sentinel_rejected_means, 0);
+            let p = nodes[i].control().progress();
+            assert_eq!(
+                (p.stage_round, p.closed_round, p.since_sync_tokens),
+                (0, 1, 0)
+            );
+            nodes[i].shutdown().await;
+            nodes[i].assert_invariants()?;
+        }
+        drop(stores);
+    }
+    Ok(())
+}
+
+/// Deterministic Byzantine + partitioned late-joiner simulation:
+/// - Honest peers + 1 malicious sign-flip sender + 1 malicious poisoned-mean reducer
+/// - Verifies both attackers are gated, accused on `agora-v4 org`, banned at quorum `n = 2`,
+///   and a late-joining peer partitioned from the cluster stays unaware until `heal()`,
+///   then converges to the exact same ban set via per-node anti-entropy!
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_byzantine_ban_quorum_and_late_joiner_convergence() -> Result<()> {
+    let net = SimNetwork::new(
+        0xBADA_5501,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(30),
+            gossip_drop_rate: 0.10,
+            stream_window: 256 * 1024,
+        },
+    );
+
+    let limits = RoundLimits {
+        chunk_elems: 1,
+        max_members: 6,
+        sender_ms: 800,
+        round_ms: 4000,
+    };
+
+    // Phase A: 2 honest reducers + 1 malicious sign-flip sender.
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    for (i, (bw, val)) in [(100.0, 1.0), (100.0, 1.04), (0.0, -250.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = 1;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 2)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    for _ in 0..5 {
+        net.tick_gossip();
+    }
+
+    let bad_sender = nodes[2].peer_id();
+    let r1 = try_join_all(
+        nodes
+            .iter()
+            .zip(spartas.iter_mut())
+            .map(|(n, s)| n.run_round(1, s, CODEC, limits)),
+    )
+    .await?;
+    let q = |x| CODEC.precision().quantize_f32(x).unwrap();
+    let expected_honest = q(((f64::from(q(1.0)) + f64::from(q(1.04))) / 2.0) as f32);
+    for out in r1.iter().take(2) {
+        let out = out.as_ref().expect("honest peer formed group");
+        assert_eq!(out.stats.sentinel_rejected_senders, 1);
+        assert_eq!(out.updated_elems, 2);
+        for mean in out.means.iter().flatten() {
+            assert_eq!(mean, &[expected_honest]);
+        }
+    }
+    // Repeat reconciliation under 10% gossip loss.
+    for _ in 0..5 {
+        net.sync_org_topic();
+    }
+    assert!(nodes[0].is_banned(&bad_sender));
+    assert!(nodes[1].is_banned(&bad_sender));
+
+    // Phase B: Add a high-bandwidth malicious reducer (500.0 > honest 100.0, with its own
+    // SENTINEL off). Its local snapshot of -4000 contributes one third of each mean.
+    let mut bad_red_init = LocalProgress::trainer(500.0);
+    bad_red_init.since_sync_tokens = 1;
+    let bad_red = net.add_node(
+        peer_id(4),
+        bad_red_init,
+        SentinelConfig {
+            mode: SentinelMode::Off,
+            ..Default::default()
+        },
+    )?;
+    let bad_reducer_id = bad_red.peer_id();
+    let (bad_red_store, mut bad_red_sparta) = make_sparta(-4000.0, 2)?;
+
+    for node in nodes.iter().take(2) {
+        node.record_step(1)?;
+    }
+    for _ in 0..5 {
+        net.tick_gossip();
+    }
+    let mut honest_before = Vec::new();
+    for sparta in spartas.iter_mut().take(2) {
+        let layout = sparta.layout_fingerprint();
+        honest_before.push(
+            sparta
+                .snapshot(agora_server::tch::SnapshotKey {
+                    run: RUN_ID,
+                    stage: 0,
+                    round: 2,
+                    group: [0; 16],
+                    layout,
+                    codec: CODEC,
+                    partition_elems: 2,
+                    chunk_elems: 1,
+                })?
+                .values()
+                .to_vec(),
+        );
+    }
+    let (s0, rest) = spartas.split_at_mut(1);
+    let r2 = try_join_all([
+        nodes[0].run_round(2, &mut s0[0], CODEC, limits),
+        nodes[1].run_round(2, &mut rest[0], CODEC, limits),
+        bad_red.run_round(2, &mut bad_red_sparta, CODEC, limits),
+    ])
+    .await?;
+    let producer = r2[2].as_ref().expect("reducer formed");
+    assert_eq!(
+        producer.group.chunks_for_reducer(&bad_reducer_id),
+        Some(0..2)
+    );
+    assert_eq!(producer.group.chunk_ranges.len(), 1);
+    let expected = q(((f64::from(q(1.0)) + f64::from(q(1.04)) - 4000.) / 3.) as f32);
+    assert_eq!(producer.means[0].as_deref(), Some([expected].as_slice()));
+    assert_eq!(producer.evidence[0].unwrap().weight_sum, 3);
+    for (idx, out) in r2.iter().take(2).enumerate() {
+        let out = out.as_ref().expect("round 2 formed");
+        assert!(out.stats.sentinel_rejected_means >= 1);
+        assert_eq!(out.stats.noop_chunks, 0);
+        assert_eq!(out.updated_elems, 0);
+        assert!(out.evidence.iter().all(Option::is_none));
+        assert!(out.means.iter().all(Option::is_none));
+        let p = nodes[idx].control().progress();
+        assert_eq!(
+            (p.stage_round, p.closed_round, p.since_sync_tokens),
+            (1, 2, 1)
+        );
+    }
+    net.sync_org_topic();
+    assert!(nodes[0].is_banned(&bad_reducer_id));
+    assert!(nodes[1].is_banned(&bad_reducer_id));
+    // Verify honest weights were NOT poisoned toward -4000.
+    for (idx, before) in honest_before.iter().enumerate() {
+        let layout = spartas[idx].layout_fingerprint();
+        let after = spartas[idx]
+            .snapshot(agora_server::tch::SnapshotKey {
+                run: RUN_ID,
+                stage: 0,
+                round: 2,
+                group: [0; 16],
+                layout,
+                codec: CODEC,
+                partition_elems: 2,
+                chunk_elems: 1,
+            })?
+            .values()
+            .to_vec();
+        assert_eq!(before, &after);
+    }
+
+    // Phase C: Late-joining Peer 5 joins while partitioned from every existing peer:
+    // per-node anti-entropy MUST NOT leak accusations across the partition until healed!
+    let late_id = peer_id(5);
+    for existing in [
+        nodes[0].peer_id(),
+        nodes[1].peer_id(),
+        bad_sender,
+        bad_reducer_id,
+    ] {
+        net.partition(late_id, existing);
+    }
+    let mut late_init = LocalProgress::trainer(100.0);
+    late_init.since_sync_tokens = 1;
+    let late = net.add_node(late_id, late_init, SentinelConfig::default())?;
+    assert!(
+        !late.is_banned(&bad_sender) && !late.is_banned(&bad_reducer_id),
+        "partitioned late joiner leaked accusations across active partition"
+    );
+    // Stop dropping gossip before healing the single link for a lossless replay.
+    net.set_faults(FaultConfig::default());
+    net.heal(late_id, nodes[0].peer_id());
+    assert!(
+        late.is_banned(&bad_sender),
+        "late joiner missed banned sender after heal"
+    );
+    assert!(
+        late.is_banned(&bad_reducer_id),
+        "late joiner missed banned reducer after heal"
+    );
+
+    for n in &nodes {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    bad_red.shutdown().await;
+    bad_red.assert_invariants()?;
+    late.shutdown().await;
+    late.assert_invariants()?;
+    drop((stores, bad_red_store));
+    Ok(())
+}
+
+/// Verifies that a silently stalled peer (with sub-frame QUIC flow-control window)
+/// cannot hang healthy peers or leak `ByteBudget` permits past the absolute round deadline.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_stalled_peer_respects_deadline_and_releases_budget() -> Result<()> {
+    let net = SimNetwork::new(
+        0x57A1_1ED0,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(10),
+            gossip_drop_rate: 0.0,
+            // Smaller than a single 1024-elem FP24 frame (~3 KiB) to exercise real backpressure.
+            stream_window: 1024,
+        },
+    );
+
+    let mut nodes = Vec::new();
+    let mut stores = Vec::new();
+    let mut spartas = Vec::new();
+    for (i, (bw, val)) in [(100.0, 1.0), (0.0, 5.0), (0.0, 9.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut init = LocalProgress::trainer(bw);
+        init.since_sync_tokens = 1;
+        nodes.push(net.add_node(peer_id((i + 1) as u8), init, SentinelConfig::default())?);
+        let (store, sparta) = make_sparta(val, 2048)?;
+        stores.push(store);
+        spartas.push(sparta);
+    }
+    net.tick_gossip();
+
+    let stalled_id = nodes[2].peer_id();
+    let limits = RoundLimits {
+        chunk_elems: 1024,
+        max_members: 3,
+        sender_ms: 500,
+        round_ms: 2500,
+    };
+
+    let leader = nodes[0].peer_id();
+    let codec = WireCodec::Raw(WirePrecision::Fp32);
+    let start = Instant::now();
+    // Each round starts healthy. Arm only after Ready and at least 1 KiB
+    // of upload (well beyond the opening controls and frame prefix).
+    for round in 1..=4 {
+        if round > 1 {
+            for node in &nodes {
+                node.record_step(1)?;
+            }
+            net.tick_gossip();
+        }
+        let started = Instant::now();
+        let work = try_join_all(
+            nodes
+                .iter()
+                .zip(spartas.iter_mut())
+                .map(|(node, sparta)| node.run_round(round, sparta, codec, limits)),
+        );
+        let fault = async {
+            while net.active_upload_bytes(stalled_id, leader) < 1024 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let at = Instant::now();
+            let bytes = net.active_upload_bytes(stalled_id, leader);
+            match round {
+                1 => net.partition(stalled_id, leader),
+                2 => net.set_cut_upload(stalled_id, Some(bytes)),
+                3 => net.set_stalled(stalled_id, true),
+                _ => {
+                    net.set_stalled(stalled_id, true);
+                    sleep(Duration::from_millis(100)).await;
+                    assert_eq!(net.active_upload_bytes(stalled_id, leader), bytes);
+                    net.set_stalled(stalled_id, false);
+                }
+            }
+            at
+        };
+        let (results, active) =
+            timeout(Duration::from_secs(3), async { tokio::join!(work, fault) }).await?;
+        let results = results?;
+        assert!(active.elapsed() <= Duration::from_millis(limits.round_ms));
+        assert!(started.elapsed() <= Duration::from_millis(limits.round_ms + 250));
+        let roster = results[0].as_ref().unwrap().group.clone();
+        assert_eq!(roster.ordered_peers.len(), 3);
+        for (i, result) in results.into_iter().enumerate() {
+            let out = result.expect("all peers reached the exchange");
+            assert_eq!(out.group, roster);
+            assert_eq!(
+                out.stats.sentinel_rejected_senders + out.stats.sentinel_rejected_means,
+                0
+            );
+            if i == 2 && round < 4 {
+                assert_eq!((out.updated_elems, out.stats.missing_chunks), (0, 2));
+                assert_eq!(nodes[i].control().progress().since_sync_tokens, round);
+            } else {
+                assert_eq!(out.updated_elems, 2048);
+                let expected = if round == 4 { 7.0 } else { 3.0 };
+                for mean in out.means.iter().flatten() {
+                    assert!(mean.iter().all(|&v| v == expected));
+                }
+            }
+            nodes[i].assert_invariants()?;
+        }
+        net.heal_all();
+        net.set_stalled(stalled_id, false);
+        net.set_cut_upload(stalled_id, None);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(2 * limits.sender_ms));
+    for n in &nodes {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    drop(stores);
+    Ok(())
+}
+
+/// An otherwise idle watch must wake at the refreshed TTL, including when a
+/// local broadcast handles the expiry before the timer task gets scheduled.
+#[tokio::test(start_paused = true)]
+async fn dst_membership_watch_observes_expiry() -> Result<()> {
+    let fabric = SimNetwork::new(19, RUN_ID, 0, FaultConfig::default());
+    let a = fabric.add_node(
+        peer_id(1),
+        LocalProgress::trainer(1.),
+        SentinelConfig::default(),
+    )?;
+    let b = fabric.add_node(
+        peer_id(2),
+        LocalProgress::trainer(1.),
+        SentinelConfig::default(),
+    )?;
+    let net = a.net();
+    let mut watch = net.membership_watch();
+    assert!(net.remotes().ids.contains(&b.peer_id()));
+    sleep(TTL / 2).await;
+    b.record_step(42)?;
+    assert_eq!(net.remotes().tokens, 42);
+    MembershipWatch::mark_unchanged(&mut watch);
+    let last = Instant::now();
+    assert!(
+        timeout(
+            TTL + Duration::from_millis(5),
+            MembershipWatch::changed(&mut watch)
+        )
+        .await?
+    );
+    assert!(last.elapsed() >= TTL);
+    assert!(net.remotes().ids.is_empty());
+    assert_eq!(net.remotes().tokens, 0);
+    b.broadcast_progress();
+    assert!(net.remotes().ids.contains(&b.peer_id()));
+    MembershipWatch::mark_unchanged(&mut watch);
+    tokio::time::advance(TTL).await;
+    a.broadcast_progress();
+    assert!(watch.has_changed()?);
+    assert!(net.remotes().ids.is_empty());
+    a.shutdown().await;
+    b.shutdown().await;
+    Ok(())
+}
+
+/// Anomalies on either side stay in the weighted mean during monitoring.
+#[tokio::test(start_paused = true)]
+async fn dst_monitor_keeps_anomalies_and_reports_both_directions() -> Result<()> {
+    for mode in [SentinelMode::Monitor, SentinelMode::Off] {
+        let fabric = SimNetwork::new(29, RUN_ID, 0, FaultConfig::default());
+        let config = SentinelConfig {
+            mode,
+            ban_quorum: 1,
+            ..Default::default()
+        };
+        let mut init = LocalProgress::trainer(1.);
+        init.since_sync_tokens = 1;
+        let a = fabric.add_node(peer_id(1), init.clone(), config)?;
+        init.bandwidth_mbps = 0.;
+        let b = fabric.add_node(peer_id(2), init, config)?;
+        fabric.tick_gossip();
+        let (_sa, mut x) = make_sparta(5000., 2)?;
+        let (_sb, mut y) = make_sparta(-1., 2)?;
+        let limits = RoundLimits {
+            chunk_elems: 1,
+            max_members: 2,
+            sender_ms: 800,
+            round_ms: 4000,
+        };
+        let (left, right) = tokio::try_join!(
+            a.run_round(1, &mut x, CODEC, limits),
+            b.run_round(1, &mut y, CODEC, limits)
+        )?;
+        let expected = if mode == SentinelMode::Monitor { 2 } else { 0 };
+        for (i, out) in [left.unwrap(), right.unwrap()].into_iter().enumerate() {
+            assert_eq!(
+                out.stats.sentinel_monitored_senders,
+                if i == 0 { expected } else { 0 }
+            );
+            assert_eq!(
+                out.stats.sentinel_monitored_means,
+                if i == 1 { expected } else { 0 }
+            );
+            assert_eq!(
+                out.stats.sentinel_rejected_senders + out.stats.sentinel_rejected_means,
+                0
+            );
+            assert_eq!(out.updated_elems, 2);
+            assert_eq!(out.means, vec![Some(vec![2499.5]); 2]);
+            assert!(out.evidence.iter().all(|p| p.unwrap().weight_sum == 2));
+        }
+        for node in [&a, &b] {
+            assert_eq!(
+                node.ban_votes(&a.peer_id()) + node.ban_votes(&b.peer_id()),
+                0
+            );
+            node.shutdown().await;
+            node.assert_invariants()?;
+        }
+    }
+    Ok(())
+}
+
+/// Both reducers require the whole 4 MiB lane. Cancel while one is queued,
+/// then repeat the exchange and verify serialized admission and exact means.
+#[tokio::test(start_paused = true)]
+async fn dst_shared_full_size_reducer_contention() -> Result<()> {
+    const N: u32 = 524_288;
+    const MIB: usize = 1 << 20;
+    let fabric = SimNetwork::new(
+        44,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let pool = SharedBudget::default();
+    let mut init = LocalProgress::trainer(100.);
+    init.since_sync_tokens = 7;
+    let a =
+        fabric.add_node_with_budget(peer_id(1), init.clone(), SentinelConfig::default(), &pool)?;
+    let b = fabric.add_node_with_budget(peer_id(2), init, SentinelConfig::default(), &pool)?;
+    fabric.tick_gossip();
+    let (_sa, mut x) = make_sparta(1., i64::from(2 * N))?;
+    let (_sb, mut y) = make_sparta(5., i64::from(2 * N))?;
+    let limits = RoundLimits {
+        chunk_elems: N,
+        max_members: 2,
+        sender_ms: 1000,
+        round_ms: 4000,
+    };
+    let codec = WireCodec::Raw(WirePrecision::Fp32);
+    {
+        let attempts = async {
+            tokio::try_join!(
+                a.run_round(1, &mut x, codec, limits),
+                b.run_round(1, &mut y, codec, limits)
+            )
+        };
+        tokio::pin!(attempts);
+        let queued = async {
+            while pool.accumulator_waits() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut attempts => panic!("reducers did not contend"),
+            ready = timeout(Duration::from_millis(500), queued) => ready?,
+        }
+        assert!(pool.metrics().0 >= 4 * MIB);
+        assert!(a.control().watermarks().1 && b.control().watermarks().1);
+    }
+    tokio::task::yield_now().await;
+    for node in [&a, &b] {
+        node.assert_invariants()?;
+        let p = node.control().progress();
+        assert_eq!(
+            (p.since_sync_tokens, p.stage_round, p.closed_round),
+            (7, 0, 1)
+        );
+    }
+    let waits = pool.accumulator_waits();
+    let start = Instant::now();
+    let (first, second) = tokio::try_join!(
+        a.run_round(2, &mut x, codec, limits),
+        b.run_round(2, &mut y, codec, limits)
+    )?;
+    assert!(start.elapsed() <= Duration::from_millis(limits.round_ms + 100));
+    assert!(pool.accumulator_waits() > waits);
+    for result in [first, second] {
+        let out = result.expect("reducers formed one group");
+        assert_eq!(out.group.chunk_ranges.len(), 2);
+        assert_eq!(out.updated_elems, (2 * N) as usize);
+        assert!(out.means.iter().all(|chunk| {
+            chunk
+                .as_ref()
+                .is_some_and(|v| v.len() == N as usize && v.iter().all(|&x| x == 3.))
+        }));
+        assert!(
+            out.evidence
+                .iter()
+                .all(|proof| proof.unwrap().weight_sum == 14)
+        );
+        assert!(!out.stats.deadline_elapsed);
+    }
+    let (live, peak, jobs) = pool.metrics();
+    assert_eq!(live, 0);
+    assert!((4 * MIB..=32 * MIB).contains(&peak));
+    assert!((1..=2).contains(&jobs));
+    a.shutdown().await;
+    a.assert_invariants()?;
+    b.shutdown().await;
+    b.assert_invariants()?;
+    Ok(())
+}
+
+/// Pending writes, reads, ACK waits and dials have no side effects on cancellation.
+#[tokio::test(start_paused = true)]
+async fn dst_pipe_cancellation_and_shutdown() -> Result<()> {
+    let fabric = SimNetwork::new(
+        51,
+        RUN_ID,
+        0,
+        FaultConfig {
+            stream_window: 1,
+            min_delay: Duration::from_secs(2),
+            max_delay: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let a = fabric.add_node(
+        peer_id(1),
+        LocalProgress::trainer(1.),
+        SentinelConfig::default(),
+    )?;
+    let b = fabric.add_node(
+        peer_id(2),
+        LocalProgress::trainer(1.),
+        SentinelConfig::default(),
+    )?;
+    let short = Duration::from_millis(10);
+    let (mut tx, mut rx) = fabric.raw_pipe(a.peer_id(), b.peer_id(), Duration::from_secs(1));
+    assert!(timeout(short, tx.write(b"x")).await.is_err());
+    assert!(timeout(short, rx.read(&mut [0])).await.is_err());
+    assert!(timeout(short, tx.stopped()).await.is_err());
+    assert_eq!(tx.write(b"y").await?, 1);
+    assert!(timeout(short, tx.write(b"z")).await.is_err());
+    let mut buf = [0];
+    rx.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"y");
+    let (mut full, _unread) = fabric.raw_pipe(a.peer_id(), b.peer_id(), Duration::ZERO);
+    full.write_all(b"x").await?;
+    let stop = async {
+        sleep(short).await;
+        b.shutdown().await;
+    };
+    let net = a.net();
+    let started = Instant::now();
+    let (write, blocked, ()) = tokio::join!(tx.write(b"a"), full.write(b"b"), stop);
+    assert!(write.is_err() && blocked.is_err());
+    assert!(tx.stopped().await.is_err());
+    assert!(full.stopped().await.is_err());
+    assert!(started.elapsed() < Duration::from_millis(20));
+    assert!(rx.read(&mut buf).await.is_err());
+    assert!(net.open_bi(b.peer_id()).await.is_err());
+    let replacement = fabric.add_node(
+        b.peer_id(),
+        LocalProgress::trainer(1.),
+        SentinelConfig::default(),
+    )?;
+    b.shutdown().await;
+    let (dial, ()) = tokio::join!(net.open_bi(replacement.peer_id()), async {
+        sleep(short).await;
+        replacement.shutdown().await;
+    });
+    assert!(dial.is_err());
+    replacement.assert_invariants()?;
+    a.shutdown().await;
+    a.assert_invariants()?;
+    Ok(())
+}
+
+/// SplitMix64 vectors and invalid sampler inputs are stable across builds.
+#[test]
+fn dst_rng_and_fault_bounds() {
+    let mut rng = SimRng::new(0);
+    assert_eq!(rng.next_u64(), 0xe220_a839_7b1d_cdaf);
+    assert_eq!(rng.next_u64(), 0x6e78_9e6a_a1b9_65f4);
+    assert_eq!(rng.next_u64(), 0x06c4_5d18_8009_454f);
+    for bad in [
+        FaultConfig {
+            gossip_drop_rate: f64::NAN,
+            ..Default::default()
+        },
+        FaultConfig {
+            gossip_drop_rate: 1.1,
+            ..Default::default()
+        },
+        FaultConfig {
+            stream_window: 0,
+            ..Default::default()
+        },
+        FaultConfig {
+            max_delay: Duration::ZERO,
+            ..Default::default()
+        },
+        FaultConfig {
+            max_delay: Duration::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+}
+
+/// A lost vote cannot reach observers through replay until the link recovers.
+/// Incoming quorum still closes established pipes and invalidates pending dials
+/// when local scoring is disabled or monitoring.
+#[tokio::test(start_paused = true)]
+async fn dst_org_loss_and_ban_during_dial() -> Result<()> {
+    use agora_server::net::{
+        io::Organization,
+        protocol::sentinel::{Accusation, FaultKind},
+    };
+    let config = SentinelConfig {
+        ban_quorum: 1,
+        ..Default::default()
+    };
+    let fabric = SimNetwork::new(61, RUN_ID, 0, FaultConfig::default());
+    let add = |i, mode| {
+        fabric.add_node(
+            peer_id(i),
+            LocalProgress::trainer(1.),
+            SentinelConfig { mode, ..config },
+        )
+    };
+    let voter = add(1, SentinelMode::Enforce)?;
+    let target = add(2, SentinelMode::Enforce)?;
+    let monitor = add(3, SentinelMode::Monitor)?;
+    let off = add(4, SentinelMode::Off)?;
+    fabric.tick_gossip();
+    let remote = target.peer_id();
+    fabric.set_faults(FaultConfig {
+        gossip_drop_rate: 1.,
+        ..Default::default()
+    });
+    voter.net().accuse(Accusation {
+        accuser: voter.peer_id(),
+        target: remote,
+        run_id: RUN_ID,
+        stage_id: 1,
+        round: 1,
+        group_id: [9; 16],
+        chunk: 0,
+        kind: FaultKind::MalformedPayload,
+        score: 0.,
+        threshold: 0.,
+    });
+    fabric.sync_org_topic();
+    assert!(voter.is_banned(&remote));
+    assert_eq!(monitor.ban_votes(&remote), 0);
+    assert_eq!(off.ban_votes(&remote), 0);
+    let (mut tx, mut rx) = fabric.raw_pipe(remote, off.peer_id(), Duration::ZERO);
+    tx.write_all(b"pending").await?;
+    let net = monitor.net();
+    let mut watch = net.membership_watch();
+    let (dial, ()) = tokio::join!(net.open_bi(remote), async {
+        sleep(Duration::from_millis(1)).await;
+        fabric.set_faults(FaultConfig::default());
+        fabric.sync_org_topic();
+    });
+    assert!(dial.is_err());
+    assert!(watch.has_changed()?);
+    assert!(MembershipWatch::changed(&mut watch).await);
+    assert!(rx.read(&mut [0]).await.is_err());
+    assert!(tx.write(b"x").await.is_err());
+    for node in [&monitor, &off] {
+        assert!(node.is_banned(&remote));
+        assert!(!node.net().remotes().ids.contains(&remote));
+        assert!(node.net().open_bi(remote).await.is_err());
+        assert!(target.net().open_bi(node.peer_id()).await.is_err());
+    }
+    assert!(!target.is_banned(&remote));
+    for node in [voter, target, monitor, off] {
+        node.shutdown().await;
+        node.assert_invariants()?;
+    }
+    Ok(())
+}

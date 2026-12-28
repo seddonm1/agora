@@ -1,0 +1,61 @@
+//! Consensus-free Sans-I/O state machines for P2P SPARTA training.
+//!
+//! All modules in [`protocol`](self) operate without I/O using caller-supplied
+//! monotonic [`Duration`](std::time::Duration) timestamps and authenticated
+//! messages:
+//!
+//! - [`progress`]: Single-stage `StageProgress` gossip table and round triggers.
+//! - [`matchmaking`]: Ephemeral 1-round group formation and bandwidth allocation.
+//! - [`all_reduce`]: Sender transitions, contribution evidence and buffer sizes.
+//! - [`scheduling`]: Sample-weighted round triggering and token accounting.
+//! - [`sentinel`]: SENTINEL anomaly gating and eventually consistent ban voting.
+
+pub mod all_reduce;
+pub mod matchmaking;
+pub mod progress;
+pub mod scheduling;
+pub mod sentinel;
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+/// A peer's 32-byte public identity.
+pub type PeerId = [u8; 32];
+
+/// A 32-byte digest identifying a compatible training run.
+pub type RunId = [u8; 32];
+
+/// A 16-byte random identifier scoped to a single ephemeral AllReduce group.
+pub type GroupId = [u8; 16];
+
+/// Maximum number of participants in a single ephemeral averaging group.
+pub const MAX_PEERS: usize = 256;
+
+/// Role of a participant during ephemeral SPARTA AllReduce rounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum AveragingMode {
+    /// Full participant: contributes snapshots, receives averaged chunks, and
+    /// acts as a bandwidth-proportional reducer (and eligible ephemeral matchmaker).
+    Normal,
+    /// Client participant (e.g. Ghost warmup): sends and receives chunks with
+    /// zero reducer allocation (`peer_fraction = 0.0`) and never acts as matchmaker.
+    Client,
+    /// Read-only observer: excluded from matchmaking and AllReduce groups entirely.
+    Observer,
+}
+
+/// Checks whether `size` is a supported group size (`1..=MAX_PEERS`).
+///
+/// Singleton size `1` is valid in consensus-free mode (trains locally without
+/// AllReduce until peers arrive).
+///
+/// # Errors
+///
+/// Returns an error if `size` is zero or exceeds [`MAX_PEERS`].
+pub fn check_size(size: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_PEERS).contains(&size),
+        "cluster size must be 1..={MAX_PEERS}"
+    );
+    Ok(())
+}
