@@ -1,6 +1,6 @@
 //! Structured, serializable observations. Public tickets are restricted to direct runs.
 use crate::{
-    models::spec::{Digest, ImageStamp},
+    models::spec::{Digest, ImageStamp, StageId, StageStamp},
     net::{
         TransferStats,
         protocol::{AveragingMode, GroupId, PeerId, RunId},
@@ -170,4 +170,178 @@ pub enum Progress {
     Leaving(usize),
     /// Immutable publication and serialization time.
     Saved(PathBuf, u64),
+    /// Initial Partial Trainer startup (single hosted stage `stage_id`, no invented full state).
+    PartialStarted {
+        /// Human-readable role label (`partial-driver` or `partial-worker`).
+        role: String,
+        /// Public peer identifier.
+        peer: PeerId,
+        /// Compatible training descriptor.
+        run: RunId,
+        /// Canonical pipeline digest.
+        pipeline_digest: Digest,
+        /// Total logical pipeline stage count `S`.
+        stages: u16,
+        /// Hosted stage identifier `k`.
+        stage_id: StageId,
+        /// Hosted stage SPARTA layout fingerprint (`layouts[k]`).
+        layout: [u8; 32],
+        /// Effective compute device.
+        device: String,
+        /// Hosted FP32 parameter elements on stage `k`.
+        parameters: usize,
+        /// Owner version at startup.
+        owner_version: u64,
+        /// Hosted stage watermark at startup.
+        stage_stamp: StageStamp,
+        /// Live `Normal` peers observed on stage `k` (including self).
+        live_stage_normals: usize,
+        /// Local maximum active activation leases.
+        max_active_leases: u16,
+        /// Local activation byte ceiling.
+        max_activation_bytes: u64,
+        /// Physical corpus document count (present on stage 0 only).
+        documents: Option<usize>,
+        /// Preparation timings.
+        timings: String,
+    },
+    /// Single-stage checkpoint fetched from a trusted Observer and installed into a Partial owner.
+    StageBootstrapped {
+        /// Source checkpoint server identity.
+        source: PeerId,
+        /// Verified snapshot root digest.
+        snapshot_id: Digest,
+        /// Installed stage identifier `k`.
+        stage_id: StageId,
+        /// Installed stage applied SPARTA round.
+        stage_round: u64,
+        /// Installed stage parameter version.
+        param_version: u64,
+        /// Installed image owner version.
+        owner_version: u64,
+    },
+    /// Periodic or final pipeline execution metrics (driver, worker, or fallback).
+    PipelineReport {
+        /// Role label (`driver`, `worker`, or `fallback`).
+        role: String,
+        /// Local confirmed step count.
+        step: usize,
+        /// Total attempts initiated or admitted.
+        attempts: u64,
+        /// Attempts that reached `Prepared`.
+        prepared: u64,
+        /// Attempts that committed locally.
+        local_commits: u64,
+        /// Confirmed end-to-end chains (driver).
+        confirmed_chains: u64,
+        /// Attempts failing after `Commit` transmission (`commit_unknown`).
+        unknown_decisions: u64,
+        /// Attempts aborted prior to `Commit`.
+        aborts: u64,
+        /// Configured microbatch count `M`.
+        micros: u16,
+        /// Last negotiated microbatch window `W`.
+        window: u16,
+        /// Measured committed token throughput.
+        tokens_per_second: f64,
+        /// Mean cross-entropy loss over recent successful attempts (if any).
+        mean_loss: Option<f64>,
+        /// Total forward tensor wire bytes sent/received.
+        forward_bytes: u64,
+        /// Total backward tensor wire bytes sent/received.
+        backward_bytes: u64,
+    },
+    /// Periodic pipeline lease, SENTINEL, and fallback health telemetry.
+    PipelineHealth {
+        /// Currently active activation leases.
+        active_leases: u16,
+        /// High-water mark of active activation leases.
+        peak_leases: u16,
+        /// Currently charged activation bytes.
+        active_bytes: u64,
+        /// High-water mark of charged activation bytes.
+        peak_bytes: u64,
+        /// Leases evicted on TTL expiry.
+        ttl_evictions: u64,
+        /// Cancelled attempts.
+        cancellations: u64,
+        /// Replay output hash mismatches.
+        replay_mismatches: u64,
+        /// Forward cuts rejected by Pipeline SENTINEL.
+        sentinel_rejected_forward: u64,
+        /// Backward cuts rejected by Pipeline SENTINEL.
+        sentinel_rejected_backward: u64,
+        /// Objective protocol strikes recorded.
+        sentinel_strikes: u64,
+        /// Signed org accusations emitted.
+        sentinel_votes: u64,
+    },
+    /// Periodic or final Partial Trainer stage summary.
+    PartialReport {
+        /// Public peer identifier.
+        peer: String,
+        /// Hosted stage ID `k`.
+        stage_id: StageId,
+        /// Local committed steps.
+        step: usize,
+        /// Current owner version.
+        owner_version: u64,
+        /// Current stage parameter version.
+        param_version: u64,
+        /// Current applied SPARTA round on stage `k`.
+        stage_round: u64,
+        /// Unsynchronized local token credit on stage `k`.
+        credit_tokens: u64,
+        /// SPARTA attempts on stage `k`.
+        attempts: usize,
+        /// SPARTA applied rounds on stage `k`.
+        applied: usize,
+        /// SPARTA rounds with positive remote coverage.
+        exchanges: usize,
+        /// SPARTA codec payload bytes written.
+        sent: u64,
+        /// SPARTA raw FP32 bytes equivalent.
+        raw: u64,
+        /// Recent mean training CE loss (when known).
+        train_loss: Option<f64>,
+        /// Whether this is the unique terminal report.
+        final_report: bool,
+    },
+    /// Per-attempt terminal participant evidence for mixed-local supervisor verification (P0-10).
+    PipelineAttemptTerminal {
+        /// Driver peer that originated the attempt.
+        driver: PeerId,
+        /// Driver attempt sequence number.
+        attempt_seq: u64,
+        /// Reporting participant peer.
+        peer: PeerId,
+        /// Contiguous stage interval `[first, end)` covered by this participant.
+        interval: (StageId, StageId),
+        /// Incoming edge digest (`None` for stage 0 driver).
+        incoming_edge: Option<Digest>,
+        /// Outgoing edge digest (`None` for terminal stage).
+        outgoing_edge: Option<Digest>,
+        /// Incoming `Commit` decision commitment received from parent (`None` on driver).
+        incoming_decision: Option<Digest>,
+        /// Outgoing `Commit` decision commitment sent to child (`None` on terminal stage).
+        outgoing_decision: Option<Digest>,
+        /// Exact owner-recorded SPARTA token credit (`batch * context` if updated Partial, else `0`).
+        credit_tokens: u64,
+        /// Whether this participant committed a live local update (`true` for Partial, `false` for Fallback).
+        local_updated: bool,
+        /// Whether upstream `Applied` receipt was written and ACKed cleanly (`true` on driver).
+        applied_delivered: bool,
+        /// Whether this participant is a Full Fallback replica (`true` => zero Partial credit).
+        is_fallback: bool,
+        /// Whether remote downstream state became uncertain after transmitting `Commit`.
+        commit_unknown: bool,
+    },
+    /// Authoritative signal that a producer (Full or Fallback) finished its configured local steps
+    /// (distinguishing local optimization completion from fallback idle-drain serving, P0-11).
+    LocalTrainingDone {
+        /// Reporting peer identifier.
+        peer: PeerId,
+        /// Completed local optimizer steps.
+        steps: usize,
+    },
 }

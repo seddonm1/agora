@@ -132,6 +132,15 @@ pub trait StageModule: Sized + 'static {
     /// Projects flattened `[C, H]` hidden states to `[C, V]` logits (final stage only).
     fn project_logits(&self, hidden: &Tensor) -> Result<Tensor>;
 
+    /// Optional audited upper bound (in bytes) on all retained autograd storage for one
+    /// `(rows, time)` forward pass.
+    ///
+    /// Defaults to `None`, selecting activation-checkpointed replay at the stage input
+    /// so untrusted remote peers can never pin unbounded GPU graph memory (ADR 008 §7).
+    fn retained_forward_bound(&self, _rows: u16, _time: u32) -> Option<u64> {
+        None
+    }
+
     /// Runs a validated training forward pass, retaining the boundary input leaf.
     fn forward_stage(&self, input: StageInput) -> Result<StageOutput> {
         forward(self, input, ForwardMode::Train)

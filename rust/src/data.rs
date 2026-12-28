@@ -44,6 +44,106 @@ pub struct HostBatch {
     context: usize,
 }
 impl HostBatch {
+    /// Batch row count `B`.
+    pub const fn batch(&self) -> usize {
+        self.batch
+    }
+
+    /// Sequence context length `T`.
+    pub const fn context(&self) -> usize {
+        self.context
+    }
+
+    /// Extracts microbatch `index` out of `micros` (which must divide `self.batch`) as
+    /// `(input_i64_tokens, shifted_target_u32_tokens)`, validating every ID is in `0..vocab_size`.
+    pub fn microbatch(
+        &self,
+        index: u16,
+        micros: u16,
+        vocab_size: u32,
+    ) -> Result<(Vec<i64>, Vec<u32>)> {
+        let m = usize::from(micros);
+        let i = usize::from(index);
+        ensure!(
+            m >= 1 && m <= self.batch && self.batch.is_multiple_of(m),
+            "microbatches {m} must divide batch {}",
+            self.batch
+        );
+        ensure!(i < m, "microbatch index {i} out of range 0..{m}");
+        let b = self.batch / m;
+        let elems = b
+            .checked_mul(self.context)
+            .context("microbatch elements overflow")?;
+        let start = i.checked_mul(elems).context("microbatch offset overflow")?;
+        let end = start
+            .checked_add(elems)
+            .and_then(|v| v.checked_add(1))
+            .context("microbatch end overflow")?;
+        ensure!(end <= self.ids.len(), "microbatch slice out of bounds");
+        let x_slice = &self.ids[start..start + elems];
+        let y_slice = &self.ids[start + 1..start + 1 + elems];
+        let mut x = Vec::with_capacity(elems);
+        let mut y = Vec::with_capacity(elems);
+        for (&xi, &yi) in x_slice.iter().zip(y_slice) {
+            ensure!(
+                xi >= 0 && u32::try_from(xi).is_ok_and(|v| v < vocab_size),
+                "input token {xi} out of range 0..{vocab_size}"
+            );
+            let yu = u32::try_from(yi)
+                .ok()
+                .filter(|&v| v < vocab_size)
+                .with_context(|| format!("target token {yi} out of range 0..{vocab_size}"))?;
+            x.push(xi);
+            y.push(yu);
+        }
+        Ok((x, y))
+    }
+
+    /// Computes the BLAKE3 label digest `H("labels", le16(index), targets_u32_le...)` directly
+    /// from the borrowed batch buffer without allocating full-batch microbatch vectors (P1-5/9).
+    pub fn target_labels_digest(
+        &self,
+        index: u16,
+        micros: u16,
+        vocab_size: u32,
+    ) -> Result<[u8; 32]> {
+        let m = usize::from(micros);
+        let i = usize::from(index);
+        ensure!(
+            m >= 1 && m <= self.batch && self.batch.is_multiple_of(m),
+            "microbatches {m} must divide batch {}",
+            self.batch
+        );
+        ensure!(i < m, "microbatch index {i} out of range 0..{m}");
+        let b = self.batch / m;
+        let elems = b
+            .checked_mul(self.context)
+            .context("microbatch elements overflow")?;
+        let start = i.checked_mul(elems).context("microbatch offset overflow")?;
+        let end = start
+            .checked_add(elems)
+            .and_then(|v| v.checked_add(1))
+            .context("microbatch end overflow")?;
+        ensure!(end <= self.ids.len(), "microbatch slice out of bounds");
+        let x_slice = &self.ids[start..start + elems];
+        let y_slice = &self.ids[start + 1..start + 1 + elems];
+        let mut h = blake3::Hasher::new();
+        h.update(b"agora-pipeline-v1/labels\0");
+        h.update(&index.to_le_bytes());
+        for (&xi, &yi) in x_slice.iter().zip(y_slice) {
+            ensure!(
+                xi >= 0 && u32::try_from(xi).is_ok_and(|v| v < vocab_size),
+                "input token {xi} out of range 0..{vocab_size}"
+            );
+            let yu = u32::try_from(yi)
+                .ok()
+                .filter(|&v| v < vocab_size)
+                .with_context(|| format!("target token {yi} out of range 0..{vocab_size}"))?;
+            h.update(&yu.to_le_bytes());
+        }
+        Ok(*h.finalize().as_bytes())
+    }
+
     /// Copies the window once and returns overlapping input and target views.
     pub fn to_device(&self, device: Device) -> Result<(Tensor, Tensor)> {
         let tokens = Tensor::f_from_slice(&self.ids)?.f_to_device(device)?;

@@ -123,10 +123,10 @@ impl<R: RecvHalf> RecvGuard<R> {
         self.0.as_mut().unwrap()
     }
     pub(super) async fn expect_eof(&mut self) -> Result<()> {
-        ensure!(
-            self.stream().read(&mut [0]).await?.is_none(),
-            "trailing stream bytes"
-        );
+        let Some(rx) = self.0.as_mut() else {
+            return Ok(());
+        };
+        ensure!(rx.read(&mut [0]).await?.is_none(), "trailing stream bytes");
         self.0.take();
         Ok(())
     }

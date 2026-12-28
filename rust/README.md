@@ -3,14 +3,19 @@
 Each trainer runs an FP32 causal language model (default
 [OLMicro 275M](https://huggingface.co/allenai/olmicro-275m-base)) partitioned
 into `S >= 1` independent pipeline stages, one AdamW optimizer per stage, and
-an independent producer of token windows. Trainers exchange sparse corrections
-concurrently across all stages while continuing local steps. Optional CPU-only
-**Full Observers** (`agora-server observe`) follow all stages via zero-weight
-`FollowOpen` pull streams, publish `observer/<peer>` watermarks to `iroh-docs`,
-serve streaming `agora/boundary/2` checkpoints for late joiners, and write
-canonical FP32 safetensors checkpoints. Each node shares one process-wide Iroh
-endpoint, signed per-stage gossip, an `iroh-docs` organization replica, and an
-optional embedded relay. Rust and Python use different protocols.
+an independent producer of token windows. Full Trainers exchange sparse
+corrections concurrently across all stages while continuing local steps;
+**Partial Trainers** (`--stage K`) host a single stage `K`, pipeline raw FP32
+activations and cut gradients across `agora/pipeline/1` with exact global
+gradient clipping and `PipelineSentinel` gating, and participate in stage-`K`
+SPARTA averaging (with optional frozen-CPU **Full Trainer fallback** via
+`--serve-fallback`). Optional CPU-only **Full Observers** (`agora-server observe`)
+follow all stages via zero-weight `FollowOpen` pull streams, publish
+`observer/<peer>` watermarks to `iroh-docs`, serve streaming `agora/boundary/2`
+checkpoints for late joiners (full or single-stage), and write canonical FP32
+safetensors checkpoints. Each node shares one process-wide Iroh endpoint, signed
+per-stage gossip, an `iroh-docs` organization replica, and an optional embedded
+relay. Rust and Python use different protocols.
 
 ## A two-worker smoke run
 
@@ -63,8 +68,12 @@ SPARTA metadata construction took 3 ms per worker and the first masks took
 | `--out DIR` | Publication directory, default `runs/olmicro` |
 | `--config FILE` | Strict JSON up to 1 MiB |
 | `--write-run-plan FILE` | Write verified `RunPlanV1` JSON atomically before publishing invite |
+| `--run-plan FILE` | Verified `RunPlanV1` JSON (required for downstream `--stage K` where `K > 0`) |
+| `--stage K` | Run as a single-stage Partial Trainer hosting only stage `K` (`0 <= K < S`, `S >= 2`) |
+| `--serve-fallback` | Opt-in Full Trainer frozen-CPU fallback service for missing pipeline stages (`S >= 2`) |
 | `--join INVITE` | An `agora4` ticket or `@path`, at most 16,384 bytes before trimming |
 | `--local N` | Launch 2 through 256 loopback processes |
+| `--local-roles SPEC` | Mixed local roles (`stage=K`, `observer`, `full`, `fallback`), one per `--local` peer |
 | `--solo` | Run without an endpoint |
 | `--internet` | Allow public discovery and relays for direct create or join |
 
@@ -226,14 +235,15 @@ All modes honor incoming organization votes unless `ban_quorum` is zero.
 An endpoint counts distinct accusers across runs and stages sharing the
 invite. Once its quorum is reached, it filters the target from membership
 and matchmaking and closes the target's SPARTA connections. Already
-committed chunks survive. Organization state (signed ban votes plus
-post-SENTINEL attested work-ledger receipts and receiver attestations) is
-replicated behind the `Organization` trait using `iroh-docs` + `iroh-blobs`
+committed chunks survive. Organization state (signed ban votes, post-SENTINEL attested work-ledger
+receipts/attestations, `observer/<peer>` checkpoint watermarks, and
+`pipeline/<peer>` route contacts) is replicated behind the `Organization`,
+`ObserverOrg`, and `PipelineOrg` traits using `iroh-docs` + `iroh-blobs`
 range-based set reconciliation over a namespace derived from the `agora4`
 invite secret, with a strict prefix download policy (`ban/`, `receipt/`,
-`attest/`), a 16 KiB per-entry size cap, and pure Sans-I/O `BanTable` and
-`WorkLedger` CRDT state machines. Invite possession does not establish
-independent voter identities.
+`attest/`, `observer/`, `pipeline/`), a 16 KiB per-entry size cap, and pure
+Sans-I/O CRDT state machines. Invite possession does not establish independent
+voter identities.
 
 Frames contain at most 524,288 values. FP24 uses round-to-nearest-even with
 15 mantissa bits. FP32 is lossless. Split encoding compresses only exponents

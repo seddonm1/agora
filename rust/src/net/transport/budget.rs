@@ -17,16 +17,23 @@ use super::boundary::BulkAdmission;
 const K: usize = 1 << 10;
 const M: usize = 1 << 20;
 const WORKSPACE: usize = 3 * M / 2;
-const LANE_COUNT: usize = 12;
+const LANE_COUNT: usize = 14;
+/// Fixed per-direction scratch slot size for one `agora/pipeline/1` stream end (8 KiB).
+pub(crate) const PIPELINE_SLOT_BYTES: usize = 8 * K;
+/// Default process-wide aggregate pipeline tensor egress ceiling (32 MiB/s).
+pub(crate) const DEFAULT_PIPELINE_BYTES_PER_SEC: u64 = 32 * 1024 * 1024;
+/// Token bucket burst size for pipeline tensor egress (64 KiB).
+const PIPELINE_BURST_BYTES: u64 = 64 * 1024;
 
-// All dispatchers share admission, pressure counters, bulk admission, and the single
-// outbound boundary fetch gate process-wide, while retaining endpoint-specific teardown.
+// All dispatchers share admission, pressure counters, bulk admission, pipeline pacing,
+// and the single outbound boundary fetch gate process-wide, while retaining endpoint-specific teardown.
 static LANES: LazyLock<[Arc<Semaphore>; LANE_COUNT]> =
     LazyLock::new(|| CAPS.map(|n| Arc::new(Semaphore::new(n))));
 static SHARED_COUNTS: LazyLock<Arc<Counts>> = LazyLock::new(Arc::default);
 static SHARED_BULK_ADMISSION: LazyLock<Arc<BulkAdmission>> = LazyLock::new(Arc::default);
 static SHARED_BOUNDARY_FETCH: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(1)));
+static SHARED_PIPELINE_PACER: LazyLock<Arc<PipelinePacer>> = LazyLock::new(Arc::default);
 
 /// Exercise the exact single-shot contexts at the maximum exponent count
 /// before enabling the network codec. Never silently reduce an admission.
@@ -53,12 +60,12 @@ pub(super) fn verify_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Exact 12-lane byte caps summing to 32,768 KiB (32 MiB).
+/// Exact 14-lane byte caps summing to 32,768 KiB (32 MiB).
 const CAPS: [usize; LANE_COUNT] = [
     4096 * K, // Accumulator
     9728 * K, // Contribution
     5632 * K, // Reply
-    6144 * K, // Write
+    5632 * K, // Write (carved 512 KiB into PipelineTx + PipelineRx)
     3072 * K, // Broadcast
     3072 * K, // Workspace
     512 * K,  // Control (8 x 64 KiB)
@@ -67,6 +74,8 @@ const CAPS: [usize; LANE_COUNT] = [
     128 * K,  // BoundaryTx (2 x 64 KiB)
     64 * K,   // BoundaryRx (1 x 64 KiB)
     64 * K,   // BoundaryBuild (1 x 64 KiB)
+    256 * K,  // PipelineTx (32 x 8 KiB)
+    256 * K,  // PipelineRx (32 x 8 KiB)
 ];
 
 /// Independent accounting lanes within the 32 MiB process-wide byte budget.
@@ -78,7 +87,7 @@ pub enum Lane {
     Contribution = 1,
     /// Reducer reply read buffers (5.5 MiB).
     Reply = 2,
-    /// Outbound wire serialization buffers (6 MiB).
+    /// Outbound wire serialization buffers (5.5 MiB).
     Write = 3,
     /// Reducer broadcast frames (3 MiB).
     Broadcast = 4,
@@ -96,6 +105,216 @@ pub enum Lane {
     BoundaryRx = 10,
     /// `agora/boundary/2` frozen artifact spool builder (64 KiB).
     BoundaryBuild = 11,
+    /// `agora/pipeline/1` outbound tensor/control scratch slots (256 KiB = 32 x 8 KiB).
+    PipelineTx = 12,
+    /// `agora/pipeline/1` inbound tensor/control scratch slots (256 KiB = 32 x 8 KiB).
+    PipelineRx = 13,
+}
+
+/// Process-shared token bucket throttling `agora/pipeline/1` tensor egress bytes.
+///
+/// Uses the minimum positive configured rate across active services sharing the budget,
+/// defaulting to [`DEFAULT_PIPELINE_BYTES_PER_SEC`] (32 MiB/s) with a 64 KiB burst.
+/// Serves waiting callers in FIFO arrival order with monotonic refill timestamps and
+/// immediate wakeups when the effective rate increases (P1-33).
+pub(crate) struct PipelinePacer {
+    inner: std::sync::Mutex<PacerState>,
+    notify: tokio::sync::Notify,
+}
+
+struct PacerState {
+    next_id: u64,
+    next_waiter: u64,
+    waiters: std::collections::VecDeque<u64>,
+    service_rates: std::collections::BTreeMap<u64, u64>,
+    tokens: f64,
+    last_refill: Option<Instant>,
+}
+
+impl Default for PipelinePacer {
+    fn default() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(PacerState {
+                next_id: 1,
+                next_waiter: 1,
+                waiters: std::collections::VecDeque::new(),
+                service_rates: std::collections::BTreeMap::new(),
+                tokens: PIPELINE_BURST_BYTES as f64,
+                last_refill: None,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// Registration guard keeping one service's configured pipeline rate active.
+pub(crate) struct PipelineRateRegistration {
+    pacer: Arc<PipelinePacer>,
+    id: u64,
+}
+
+impl PacerState {
+    fn effective_rate_f64(&self) -> f64 {
+        self.service_rates
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(DEFAULT_PIPELINE_BYTES_PER_SEC) as f64
+    }
+
+    /// Settles elapsed tokens at the CURRENT effective rate before any rate change or consumption
+    /// so removing a slow service never retroactively credits the previous interval at a faster rate.
+    fn refill_locked(&mut self, raw_now: Instant) -> Instant {
+        let now = match self.last_refill {
+            Some(prev) if prev > raw_now => prev,
+            _ => raw_now,
+        };
+        let rate = self.effective_rate_f64();
+        if let Some(prev) = self.last_refill {
+            let elapsed = now.saturating_duration_since(prev).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * rate).min(PIPELINE_BURST_BYTES as f64);
+        }
+        self.last_refill = Some(now);
+        now
+    }
+}
+
+impl Drop for PipelineRateRegistration {
+    fn drop(&mut self) {
+        {
+            let mut st = self.pacer.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.refill_locked(Instant::now());
+            st.service_rates.remove(&self.id);
+        }
+        self.pacer.notify.notify_waiters();
+    }
+}
+
+struct PacerWaiterGuard<'a> {
+    pacer: &'a PipelinePacer,
+    ticket: u64,
+}
+
+impl Drop for PacerWaiterGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.pacer.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.waiters.iter().position(|&t| t == self.ticket) {
+                st.waiters.remove(pos);
+            }
+        }
+        self.pacer.notify.notify_waiters();
+    }
+}
+
+impl PipelinePacer {
+    /// Computes the pipeline egress rate (bytes/sec) from optional advertised `bandwidth_mbps`:
+    /// half the advertised link rate (`max(1, floor(mbps * 1_000_000 / 16))`), or 32 MiB/s default.
+    pub(crate) fn bytes_per_sec_for_bandwidth(bandwidth_mbps: Option<f64>) -> u64 {
+        match bandwidth_mbps {
+            Some(mbps) if mbps.is_finite() && mbps > 0.0 => {
+                ((mbps * 1_000_000.0 / 16.0).floor() as u64).max(1)
+            }
+            _ => DEFAULT_PIPELINE_BYTES_PER_SEC,
+        }
+    }
+
+    /// Registers an active pipeline service's egress rate until the returned guard drops.
+    /// Settles elapsed tokens under the prior rate BEFORE modifying active registrations.
+    pub(crate) fn register(self: &Arc<Self>, bytes_per_sec: u64) -> PipelineRateRegistration {
+        let id = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.refill_locked(Instant::now());
+            let id = st.next_id;
+            st.next_id = st.next_id.saturating_add(1);
+            st.service_rates.insert(id, bytes_per_sec.max(1));
+            id
+        };
+        self.notify.notify_waiters();
+        PipelineRateRegistration {
+            pacer: self.clone(),
+            id,
+        }
+    }
+
+    /// Current effective aggregate bytes/sec cap (minimum across active services).
+    #[cfg(test)]
+    pub(crate) fn effective_rate(&self) -> u64 {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.service_rates
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(DEFAULT_PIPELINE_BYTES_PER_SEC)
+    }
+
+    /// Consumes `bytes` from the token bucket in FIFO order, sleeping bounded by `deadline`
+    /// and `stop` if needed. Refill timestamps are sampled strictly under the lock so time
+    /// can never move backwards or double-credit tokens (P1-33).
+    pub(crate) async fn pace(
+        &self,
+        bytes: usize,
+        deadline: Instant,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let need = bytes as f64;
+        let ticket = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let t = st.next_waiter;
+            st.next_waiter = st.next_waiter.saturating_add(1);
+            st.waiters.push_back(t);
+            t
+        };
+        let _guard = PacerWaiterGuard {
+            pacer: self,
+            ticket,
+        };
+
+        loop {
+            if stop.is_cancelled() {
+                anyhow::bail!("pipeline pacing cancelled");
+            }
+            let notified = self.notify.notified();
+            let outcome = {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = st.refill_locked(Instant::now());
+                if now >= deadline {
+                    Err(anyhow::anyhow!("pipeline pacing deadline expired"))
+                } else {
+                    let rate = st.effective_rate_f64();
+                    let is_front = st.waiters.front().copied() == Some(ticket);
+                    if is_front && st.tokens >= need {
+                        st.tokens -= need;
+                        Ok(None)
+                    } else if is_front {
+                        let deficit = need - st.tokens;
+                        let secs = (deficit / rate).max(0.0001);
+                        let wake = now
+                            .checked_add(std::time::Duration::from_secs_f64(secs))
+                            .unwrap_or(deadline)
+                            .min(deadline);
+                        Ok(Some(wake))
+                    } else {
+                        Ok(Some(deadline))
+                    }
+                }
+            }?;
+            match outcome {
+                None => return Ok(()),
+                Some(wake) => {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => anyhow::bail!("pipeline pacing cancelled"),
+                        _ = notified => {}
+                        _ = tokio::time::sleep_until(wake) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Counts {
@@ -147,6 +366,7 @@ pub(crate) struct ByteBudget {
     counts: Arc<Counts>,
     bulk_admission: Arc<BulkAdmission>,
     boundary_fetch_gate: Arc<Semaphore>,
+    pipeline_pacer: Arc<PipelinePacer>,
     tracker: TaskTracker,
     closed: CancellationToken,
 }
@@ -157,34 +377,64 @@ impl Default for ByteBudget {
             counts: SHARED_COUNTS.clone(),
             bulk_admission: SHARED_BULK_ADMISSION.clone(),
             boundary_fetch_gate: SHARED_BOUNDARY_FETCH.clone(),
+            pipeline_pacer: SHARED_PIPELINE_PACER.clone(),
             tracker: TaskTracker::new(),
             closed: CancellationToken::new(),
         }
     }
 }
 impl ByteBudget {
-    /// Creates an isolated 32 MiB 12-lane budget for deterministic simulation nodes.
+    /// Creates an isolated 32 MiB 14-lane budget for deterministic simulation nodes.
     pub(crate) fn isolated() -> Self {
         Self {
             lanes: CAPS.map(|n| Arc::new(Semaphore::new(n))),
             counts: Arc::default(),
             bulk_admission: Arc::default(),
             boundary_fetch_gate: Arc::new(Semaphore::new(1)),
+            pipeline_pacer: Arc::default(),
             tracker: TaskTracker::new(),
             closed: CancellationToken::new(),
         }
     }
-    /// Shares process capacity, pressure counters, bulk admission, and metrics while
-    /// retaining endpoint-local shutdown.
+    /// Shares process capacity, pressure counters, bulk admission, pipeline pacing, and metrics
+    /// while retaining endpoint-local shutdown.
     pub(crate) fn shared_endpoint(&self) -> Self {
         Self {
             lanes: self.lanes.clone(),
             counts: self.counts.clone(),
             bulk_admission: self.bulk_admission.clone(),
             boundary_fetch_gate: self.boundary_fetch_gate.clone(),
+            pipeline_pacer: self.pipeline_pacer.clone(),
             tracker: TaskTracker::new(),
             closed: CancellationToken::new(),
         }
+    }
+
+    /// Process-shared pipeline egress pacer.
+    pub(crate) fn pipeline_pacer(&self) -> &Arc<PipelinePacer> {
+        &self.pipeline_pacer
+    }
+
+    /// Atomically try-reserves both 8 KiB `PipelineTx` and `PipelineRx` scratch slots for one
+    /// pipeline stream end. Rejects immediately under SPARTA pressure (P1-28/31) and releases
+    /// both immediately if either lane is full.
+    pub(crate) fn try_reserve_pipeline_pair(&self) -> Result<Option<(Lease, Lease)>> {
+        if self.has_sparta_pressure() {
+            return Ok(None);
+        }
+        let Some(tx) = self.try_reserve(Lane::PipelineTx, PIPELINE_SLOT_BYTES)? else {
+            return Ok(None);
+        };
+        let Some(rx) = self.try_reserve(Lane::PipelineRx, PIPELINE_SLOT_BYTES)? else {
+            drop(tx);
+            return Ok(None);
+        };
+        Ok(Some((tx, rx)))
+    }
+
+    /// Currently live reserved bytes on a specific lane.
+    pub(crate) fn lane_live(&self, lane: Lane) -> usize {
+        self.counts.lane_live[lane as usize].load(SeqCst)
     }
 
     /// Shared process-wide bulk checkpoint server admission & aggregate rate limiter.
@@ -411,7 +661,29 @@ mod tests {
     async fn running_job_retains_permits() {
         verify_workspace().unwrap();
         assert_eq!(CAPS.iter().sum::<usize>(), 32 * M);
+        // ADR 008 §10 lane invariants: two max SPARTA writes and contributions still fit after
+        // carving 512 KiB from Write into PipelineTx/PipelineRx.
+        let n = crate::core::all_reduce::partition::DEFAULT_CHUNK_ELEMS;
+        assert_eq!(8 * n, CAPS[Lane::Accumulator as usize]);
+        assert!(2 * (9 + 5 * n) <= CAPS[Lane::Write as usize]);
+        assert!(2 * (9 + 9 * n) <= CAPS[Lane::Contribution as usize]);
+        assert_eq!(32 * PIPELINE_SLOT_BYTES, CAPS[Lane::PipelineTx as usize]);
+        assert_eq!(32 * PIPELINE_SLOT_BYTES, CAPS[Lane::PipelineRx as usize]);
+
         let budget = Arc::new(ByteBudget::default());
+        let pacer = budget.pipeline_pacer().clone();
+        let g1 = pacer.register(10_000_000);
+        let g2 = pacer.register(4_000_000);
+        assert_eq!(pacer.effective_rate(), 4_000_000);
+        drop(g2);
+        assert_eq!(pacer.effective_rate(), 10_000_000);
+        drop(g1);
+        let pair = budget.try_reserve_pipeline_pair().unwrap().unwrap();
+        assert_eq!(budget.lane_live(Lane::PipelineTx), PIPELINE_SLOT_BYTES);
+        assert_eq!(budget.lane_live(Lane::PipelineRx), PIPELINE_SLOT_BYTES);
+        drop(pair);
+        assert_eq!(budget.lane_live(Lane::PipelineTx), 0);
+        assert_eq!(budget.lane_live(Lane::PipelineRx), 0);
         let b = budget.clone();
         let (start, rx) = tokio::sync::oneshot::channel();
         let (end, wait) = std::sync::mpsc::channel();
@@ -432,5 +704,27 @@ mod tests {
         end.send(()).unwrap();
         budget.close().await;
         assert_eq!(budget.metrics().0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_settles_old_rate_before_transition() {
+        let pacer = Arc::new(PipelinePacer::default());
+        let stop = CancellationToken::new();
+        let slow = pacer.register(1_000); // 1 KB/s
+        let dl = Instant::now() + std::time::Duration::from_secs(10);
+        // Drain the full 64 KiB burst at t=0.
+        pacer
+            .pace(PIPELINE_BURST_BYTES as usize, dl, &stop)
+            .await
+            .unwrap();
+        // Advance 1s at the slow 1 KB/s rate -> should earn only ~1,000 bytes.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        // Dropping slow restores default 32 MiB/s AFTER settling the 1s slow interval!
+        drop(slow);
+        let tokens_after_drop = pacer.inner.lock().unwrap().tokens;
+        assert!(
+            tokens_after_drop <= 1_500.0,
+            "dropping slow service must NOT retroactively credit prior 1s at 32 MiB/s: got {tokens_after_drop}"
+        );
     }
 }

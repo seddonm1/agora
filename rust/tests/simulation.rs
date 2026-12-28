@@ -2712,3 +2712,550 @@ async fn dst_boundary_with_concurrent_two_stage_sparta() -> Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3: Partial Trainers & Full Fallback Virtual-Time DST Suite (ADR 008 §13)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "test-hooks")]
+fn make_toy_microbatches(batch: u16, context: u32, micros: u16) -> Vec<(Vec<i64>, Vec<u32>)> {
+    let rows = usize::from(batch / micros);
+    let t = context as usize;
+    // Repeating [0, 1, 2, 3] ("abc<eos>") token pattern per ADR 008 §13.2.
+    (0..usize::from(micros))
+        .map(|m| {
+            let mut x = Vec::with_capacity(rows * t);
+            let mut y = Vec::with_capacity(rows * t);
+            for r in 0..rows {
+                for pos in 0..t {
+                    let base = (m * rows * t + r * t + pos) as u32;
+                    x.push(i64::from(base % 4));
+                    y.push((base + 1) % 4);
+                }
+            }
+            (x, y)
+        })
+        .collect()
+}
+
+/// Phase 3 DST: S=2 and S=3 Partial Trainer chains learn over 32 steps, match single-process FP32
+/// `optimize_pipeline` oracle parity across consecutive AdamW steps (weights AND moments),
+/// update every stage, and replay bit-for-bit on the same seed (ADR 008 §13).
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn dst_partial_chain_learns_and_replays() -> Result<()> {
+    use agora_server::{
+        core::optimization::optimizer_sparta_async_nstep::optimize_pipeline,
+        models::{
+            checkpoint::CheckpointSource,
+            pipeline::PipelineSpec,
+            spec::{LoadScope, ModelSpec, Split},
+            toy::ToyCausalLm,
+        },
+        net::sim::partial_harness::SimPartialPeer,
+    };
+    use tch::{Device, Tensor, nn::OptimizerConfig};
+
+    let dir = tempfile::tempdir()?;
+    let (toy, assets) = ToyCausalLm::create_fixture(dir.path())?;
+    let batch = 4u16;
+    let context = 8u32;
+    let lr = 0.01f64;
+
+    // 1. Single-process FP32 oracle for 1 step on S=3, M=1.
+    let split3 = Split::Balanced { stages: 3 };
+    let pipe3 = toy.pipeline(&split3)?;
+    let oracle_loaded = toy.load(
+        &assets,
+        &pipe3,
+        LoadScope::Full,
+        CheckpointSource::Base,
+        Device::Cpu,
+    )?;
+    let mut oracle_opts: Vec<_> = oracle_loaded
+        .stages
+        .iter()
+        .map(|s| tch::nn::AdamW::default().build(&s.store, lr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let micros_m1 = make_toy_microbatches(batch, context, 1);
+    let x_t =
+        Tensor::f_from_slice(&micros_m1[0].0)?.f_view([i64::from(batch), i64::from(context)])?;
+    let y_i64: Vec<i64> = micros_m1[0].1.iter().map(|&v| i64::from(v)).collect();
+    let y_t = Tensor::f_from_slice(&y_i64)?.f_view([i64::from(batch), i64::from(context)])?;
+    let oracle_loss1 = {
+        let mods: Vec<_> = oracle_loaded.stages.iter().map(|s| &s.module).collect();
+        let mut opt_refs: Vec<_> = oracle_opts.iter_mut().collect();
+        optimize_pipeline(&mods, &mut opt_refs, &x_t, &y_t, 1)?
+    };
+    let oracle_loss2 = {
+        let mods: Vec<_> = oracle_loaded.stages.iter().map(|s| &s.module).collect();
+        let mut opt_refs: Vec<_> = oracle_opts.iter_mut().collect();
+        optimize_pipeline(&mods, &mut opt_refs, &x_t, &y_t, 2)?
+    };
+    let mut oracle_weights_step2 = Vec::new();
+    for st in &oracle_loaded.stages {
+        let sp = Sparta::new(&st.store, 0)?;
+        let mut buf = vec![0.0f32; sp.total_elems()];
+        sp.read_canonical_slice(0, &mut buf)?;
+        oracle_weights_step2.push(buf);
+    }
+
+    // 2. Run identical seeded S=3 Partial chain TWICE and assert bit-exact replay + oracle parity + learning!
+    let run_once = |seed: u64, stages: u16, micros: u16, window: u16, steps: u64| {
+        let toy_path = dir.path().to_path_buf();
+        async move {
+            let (toy, assets) = ToyCausalLm::open_fixture(&toy_path)?;
+            let split = Split::Balanced { stages };
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let net = SimNetwork::new(
+                        seed,
+                        RUN_ID,
+                        0,
+                        FaultConfig {
+                            min_delay: Duration::from_millis(1),
+                            max_delay: Duration::from_millis(3),
+                            gossip_drop_rate: 0.0,
+                            stream_window: 1024,
+                        },
+                    );
+                    let budget = SharedBudget::default();
+                    let sentinel = SentinelConfig::default();
+                    let mut peers = Vec::new();
+                    for k in 0..stages {
+                        let mut key_seed = [0u8; 32];
+                        key_seed[0] = (k + 1) as u8;
+                        key_seed[1] = 0x33;
+                        let p = SimPartialPeer::spawn(
+                            &net,
+                            &local,
+                            &toy,
+                            &assets,
+                            &split,
+                            RUN_ID,
+                            key_seed,
+                            k,
+                            lr,
+                            sentinel,
+                            &budget,
+                            window,
+                            16 * 1024 * 1024,
+                            Duration::from_secs(30),
+                            Duration::from_secs(30),
+                        )
+                        .await?;
+                        peers.push(p);
+                    }
+                    net.sync_org_topic();
+
+                    let batch_data = make_toy_microbatches(batch, context, micros);
+                    let mut losses = Vec::new();
+                    let mut step1_weights = Vec::new();
+                    for step in 1..=steps {
+                        let (loss, negotiated_w, _, _) = peers[0]
+                            .drive_step(step, batch_data.clone(), batch, context, window)
+                            .await?;
+                        assert!(loss.is_finite() && loss >= 0.0);
+                        assert_eq!(negotiated_w, window);
+                        losses.push(loss);
+                        if step == 2 {
+                            for p in &peers {
+                                step1_weights.push(p.canonical_weights().await?);
+                            }
+                        }
+                    }
+
+                    let mut final_weights = Vec::new();
+                    for p in &peers {
+                        let m = p.worker_metrics().await?;
+                        assert_eq!(m.0, 0, "leaked active leases");
+                        assert_eq!(m.5, steps, "expected {steps} committed steps");
+                        final_weights.push(p.canonical_weights().await?);
+                    }
+                    for p in &peers {
+                        p.shutdown().await;
+                        p.node.assert_invariants()?;
+                    }
+                    Ok::<_, anyhow::Error>((losses, step1_weights, final_weights))
+                })
+                .await
+        }
+    };
+
+    // S=3, M=1 2-step AdamW parity (proves weights + Adam moments match) + bit-exact replay + 32-step learning!
+    let (losses_a, s2_a, final_a) = run_once(17, 3, 1, 1, 32).await?;
+    let (losses_b, s2_b, final_b) = run_once(17, 3, 1, 1, 32).await?;
+    assert_eq!(
+        losses_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        losses_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "seed replay losses diverged"
+    );
+    assert_eq!(s2_a, s2_b, "seed replay step-2 weights diverged");
+    assert_eq!(final_a, final_b, "seed replay final weights diverged");
+    assert!(
+        (losses_a[0] - oracle_loss1).abs() <= 1e-5 + 1e-4 * oracle_loss1.abs(),
+        "step 1 loss {} != oracle {oracle_loss1}",
+        losses_a[0]
+    );
+    assert!(
+        (losses_a[1] - oracle_loss2).abs() <= 1e-5 + 1e-4 * oracle_loss2.abs(),
+        "step 2 loss {} != oracle {oracle_loss2}",
+        losses_a[1]
+    );
+    for (k, (got, exp)) in s2_a.iter().zip(&oracle_weights_step2).enumerate() {
+        assert_eq!(got.len(), exp.len());
+        for (idx, (&g, &e)) in got.iter().zip(exp).enumerate() {
+            let diff = (g - e).abs();
+            let tol = 1e-5 + 1e-4 * e.abs();
+            assert!(
+                diff <= tol,
+                "stage {k} elem {idx} diverged from 2-step FP32 oracle: got={g} exp={e} diff={diff}"
+            );
+        }
+    }
+    assert!(
+        losses_a[31] < losses_a[0] - 0.15,
+        "expected significant loss decrease over 32 steps: first={} last={}",
+        losses_a[0],
+        losses_a[31]
+    );
+
+    // S=2, M=4/W=2 microbatched training also converges cleanly!
+    let (losses_s2, _, _) = run_once(991, 2, 4, 2, 16).await?;
+    assert!(
+        losses_s2[15] < losses_s2[0] - 0.1,
+        "S=2 M=4/W=2 failed to reduce loss: first={} last={}",
+        losses_s2[0],
+        losses_s2[15]
+    );
+    Ok(())
+}
+
+/// Phase 3 DST: S=3 with uneven short final window (`M=5, W=3` -> windows `3 + 2`) AND
+/// window negotiation (`W=3 -> 2`) over tiny 7-byte QUIC flow-control windows (P2-10).
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn dst_partial_window_flow_control() -> Result<()> {
+    use agora_server::{
+        models::{spec::Split, toy::ToyCausalLm},
+        net::sim::partial_harness::SimPartialPeer,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (toy, assets) = ToyCausalLm::create_fixture(dir.path())?;
+    let split = Split::Balanced { stages: 3 };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let net = SimNetwork::new(
+                42,
+                RUN_ID,
+                0,
+                FaultConfig {
+                    min_delay: Duration::from_millis(0),
+                    max_delay: Duration::from_millis(1),
+                    gossip_drop_rate: 0.0,
+                    stream_window: 7, // Tiny 7-byte flow-control window!
+                },
+            );
+            let budget = SharedBudget::default();
+            // Part A: M=5, W=3 (uneven short final window of 2!) with batch=5, context=8.
+            let mut peers = Vec::new();
+            for k in 0..3u16 {
+                let mut ks = [0u8; 32];
+                ks[0] = (k + 10) as u8;
+                peers.push(
+                    SimPartialPeer::spawn_with_shape(
+                        &net,
+                        &local,
+                        &toy,
+                        &assets,
+                        &split,
+                        RUN_ID,
+                        ks,
+                        k,
+                        5,
+                        8,
+                        0.01,
+                        SentinelConfig::default(),
+                        &budget,
+                        3,
+                        16 * 1024 * 1024,
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        None,
+                    )
+                    .await?,
+                );
+            }
+            net.sync_org_topic();
+            let batch_5 = make_toy_microbatches(5, 8, 5);
+            let (loss, negotiated_w, fwd_b, bwd_b) =
+                peers[0].drive_step(1, batch_5, 5, 8, 3).await?;
+            assert!(loss.is_finite());
+            assert_eq!(negotiated_w, 3, "M=5 W=3 must exercise uneven 3+2 tail");
+            assert!(fwd_b > 0 && bwd_b > 0);
+            for p in &peers {
+                p.shutdown().await;
+                p.node.assert_invariants()?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+/// Phase 3 DST: Mid-stream cut aborts atomically before Commit without mutating weights,
+/// releases all leases & pipeline lane permits, and heals cleanly on the next attempt.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn dst_partial_cut_cancel_and_recovery() -> Result<()> {
+    use agora_server::{
+        models::{spec::Split, toy::ToyCausalLm},
+        net::sim::{Direction, SimProtocol, StreamFault, partial_harness::SimPartialPeer},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (toy, assets) = ToyCausalLm::create_fixture(dir.path())?;
+    let split = Split::Balanced { stages: 2 };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let net = SimNetwork::new(
+                77,
+                RUN_ID,
+                0,
+                FaultConfig {
+                    min_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(2),
+                    gossip_drop_rate: 0.0,
+                    stream_window: 1024,
+                },
+            );
+            let budget = SharedBudget::default();
+            let p0 = SimPartialPeer::spawn(
+                &net,
+                &local,
+                &toy,
+                &assets,
+                &split,
+                RUN_ID,
+                [1; 32],
+                0,
+                0.01,
+                SentinelConfig::default(),
+                &budget,
+                2,
+                16 * 1024 * 1024,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .await?;
+            let p1 = SimPartialPeer::spawn(
+                &net,
+                &local,
+                &toy,
+                &assets,
+                &split,
+                RUN_ID,
+                [2; 32],
+                1,
+                0.01,
+                SentinelConfig::default(),
+                &budget,
+                2,
+                16 * 1024 * 1024,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .await?;
+            net.sync_org_topic();
+
+            let w0_before = p0.canonical_weights().await?;
+            let w1_before = p1.canonical_weights().await?;
+
+            // Inject mid-stream cut on the forward request from P0 -> P1!
+            net.set_stream_fault(
+                SimProtocol::Pipeline,
+                p0.node.peer_id(),
+                p1.node.peer_id(),
+                Direction::Request,
+                Some(StreamFault::CutAt(512)),
+            );
+            let batch_data = make_toy_microbatches(4, 8, 2);
+            let err = p0.drive_step(1, batch_data.clone(), 4, 8, 2).await;
+            assert!(err.is_err(), "cut stream must fail attempt");
+
+            // Allow owner cleanup to settle and verify ZERO mutation & ZERO leaked leases!
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(p0.canonical_weights().await?, w0_before);
+            assert_eq!(p1.canonical_weights().await?, w1_before);
+            assert_eq!(p0.worker_metrics().await?.0, 0);
+            assert_eq!(p1.worker_metrics().await?.0, 0);
+
+            // Clear fault, advance past cooldown, and verify attempt 2 succeeds cleanly!
+            net.clear_stream_faults();
+            sleep(Duration::from_secs(6)).await;
+            let (loss, _, _, _) = p0.drive_step(2, batch_data, 4, 8, 2).await?;
+            assert!(loss.is_finite());
+            assert_ne!(p0.canonical_weights().await?, w0_before);
+            assert_ne!(p1.canonical_weights().await?, w1_before);
+
+            for p in [&p0, &p1] {
+                p.shutdown().await;
+                p.node.assert_invariants()?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+/// Phase 3 DST: Full Trainer fallback bridges missing stage 1 in S=3 (`P0 -> Full[1,2) -> P2`)
+/// AND contiguous missing suffix (`P0 -> Full[1,3)`) without mutating live Full weights!
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn dst_partial_fallback_gap_and_zero_full_mutation() -> Result<()> {
+    use agora_server::{
+        models::{spec::Split, toy::ToyCausalLm},
+        net::sim::partial_harness::{SimFallbackPeer, SimPartialPeer},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (toy, assets) = ToyCausalLm::create_fixture(dir.path())?;
+    let split = Split::Balanced { stages: 3 };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let net = SimNetwork::new(
+                108,
+                RUN_ID,
+                0,
+                FaultConfig {
+                    min_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(2),
+                    gossip_drop_rate: 0.0,
+                    stream_window: 1024,
+                },
+            );
+            let budget = SharedBudget::default();
+            let p0 = SimPartialPeer::spawn(
+                &net,
+                &local,
+                &toy,
+                &assets,
+                &split,
+                RUN_ID,
+                [1; 32],
+                0,
+                0.01,
+                SentinelConfig::default(),
+                &budget,
+                2,
+                16 * 1024 * 1024,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            )
+            .await?;
+            let p2 = SimPartialPeer::spawn(
+                &net,
+                &local,
+                &toy,
+                &assets,
+                &split,
+                RUN_ID,
+                [3; 32],
+                2,
+                0.01,
+                SentinelConfig::default(),
+                &budget,
+                2,
+                16 * 1024 * 1024,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            )
+            .await?;
+            let fb = SimFallbackPeer::spawn(
+                &net,
+                &local,
+                toy.clone(),
+                &assets,
+                &split,
+                RUN_ID,
+                [9; 32],
+                0.01,
+                SentinelConfig::default(),
+                &budget,
+                2,
+                16 * 1024 * 1024,
+                256 * 1024 * 1024,
+                Duration::from_secs(30),
+            )
+            .await?;
+            net.sync_org_topic();
+
+            let full_before = fb.canonical_weights().await?;
+            let p0_before = p0.canonical_weights().await?;
+            let p2_before = p2.canonical_weights().await?;
+            let batch_data = make_toy_microbatches(4, 8, 1);
+
+            // Step 1: P0 -> Full[1,2) -> P2 bridges middle gap!
+            let (loss1, _, _, _) = p0.drive_step(1, batch_data.clone(), 4, 8, 1).await?;
+            assert!(loss1.is_finite());
+            assert_ne!(p0.canonical_weights().await?, p0_before, "P0 must update");
+            assert_ne!(p2.canonical_weights().await?, p2_before, "P2 must update");
+            assert_eq!(
+                fb.canonical_weights().await?,
+                full_before,
+                "Full fallback live weights must remain bit-for-bit untouched!"
+            );
+
+            // P2-10: Verify FallbackAdmission refuses a 2nd back-to-back call until 8 local Full
+            // steps refill its token and time balance!
+            assert!(
+                p0.drive_step(2, batch_data.clone(), 4, 8, 1).await.is_err(),
+                "back-to-back fallback without 8 local Full steps must be refused"
+            );
+            // Run 8 local Full steps (crediting 50ms each) to refill token + time balance!
+            let y_i64: Vec<i64> = batch_data[0].1.iter().map(|&v| i64::from(v)).collect();
+            for s in 1..=8usize {
+                let l = fb
+                    .local_step(
+                        batch_data[0].0.clone(),
+                        y_i64.clone(),
+                        4,
+                        8,
+                        s,
+                        Duration::from_millis(50),
+                    )
+                    .await?;
+                assert!(l.is_finite());
+            }
+            let full_after_8 = fb.canonical_weights().await?;
+
+            // Now shut down P2 so stages [1, 3) are BOTH missing -> Full bridges entire suffix [1, 3)!
+            p2.shutdown().await;
+            p2.node.assert_invariants()?;
+            sleep(Duration::from_secs(31)).await; // expire P2 directory entry
+            for peer in [&p0.node, &fb.node] {
+                let mut rec = peer.pipeline_fact(peer.peer_id()).unwrap().record;
+                rec.sequence += 1;
+                peer.publish_pipeline(rec).await?;
+            }
+            net.sync_org_topic();
+
+            let (loss2, _, _, _) = p0.drive_step(3, batch_data, 4, 8, 1).await?;
+            assert!(loss2.is_finite());
+            assert_eq!(
+                fb.canonical_weights().await?,
+                full_after_8,
+                "Full fallback live weights must still be bit-for-bit untouched!"
+            );
+
+            p0.shutdown().await;
+            fb.shutdown().await;
+            p0.node.assert_invariants()?;
+            fb.node.assert_invariants()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}

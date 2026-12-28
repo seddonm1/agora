@@ -6,12 +6,14 @@ pub(crate) mod follow;
 mod gossip;
 pub mod io;
 mod org_doc;
+pub(crate) mod pipeline;
 pub(crate) mod streams;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
 
 use crate::{
-    models::spec::{Digest, LoadScope},
+    core::server::stage_worker::AttemptCancel,
+    models::spec::{Digest, LoadScope, StageId},
     net::protocol::{
         AveragingMode, GroupId, PeerId, RunId,
         all_reduce::Evidence,
@@ -21,6 +23,12 @@ use crate::{
         ledger::{PeerLedgerStats, ReceiptAttestation, WorkLedger, WorkReceipt},
         matchmaking::{GroupInfo, JoinGroupReq, RoundLimits},
         observer::{DocOrder, ObserverDirectory, ObserverFact, ObserverRecordV1},
+        pipeline::{
+            Control as PipelineControl, OpenBody as PipelineOpenBody, PIPELINE_ALPN,
+            RESET_BANNED as PIPELINE_RESET_BANNED, RESET_OVERLOADED as PIPELINE_RESET_OVERLOADED,
+            sign_open, split_signature, verify_open_proof,
+        },
+        pipeline_directory::{PipelineDirectory, PipelineFact, PipelineRecordV1, RoutePin},
         progress::{LocalProgress, ProgressTable},
         scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
         sentinel::{Accusation, BanTable, BanUpdate, SentinelConfig, SentinelGate, SentinelMode},
@@ -33,6 +41,7 @@ pub use boundary::{
     FrozenArtifact, SelectedSnapshot, SharedCatalog, StageBlob, VerifiedDownload, VerifiedFull,
     shared_catalog,
 };
+pub(crate) use boundary::{VerifiedDownloadRich, VerifiedStageInstall};
 
 pub(crate) fn transport_boundary_build(
     expected: &ExpectedBoundary,
@@ -80,8 +89,8 @@ pub(crate) async fn transport_backoff_sleep(
 }
 pub use gossip::Invite;
 use io::{
-    CpuExecutor, IrohRecv, IrohSend, Membership, ObserverOrg, Organization, PeerNet, SpartaNet,
-    StreamTransport,
+    CpuExecutor, IrohRecv, IrohSend, Membership, ObserverOrg, Organization, PeerNet, PipelineNet,
+    PipelineOrg, SpartaNet, StreamTransport,
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
@@ -181,9 +190,17 @@ type Shutdown = watch::Receiver<Option<Result<(), String>>>;
 struct ActiveStage {
     generation: u64,
     control: StageControl,
-    /// Per-generation commit lock isolating tensor scatter from sibling stage maintenance (P1.5).
+    /// Generation cancellation latch tripped atomically under `active_generations` on invalidate.
+    cancel: CancellationToken,
+    /// Per-generation commit lock isolating tensor scatter and Partial commits from retirement (P1.5, P0-4).
     commit_lock: Arc<Mutex<()>>,
 }
+
+/// Generation-qualified registry of active `agora/pipeline/1` QUIC connections per peer.
+type PipelineConnMap = Arc<Mutex<HashMap<PeerId, Vec<(u64, Connection)>>>>;
+
+pub(super) type PipelinePinCancelEntry = (u64, AttemptCancel, Option<Arc<dyn Fn() + Send + Sync>>);
+type PipelinePinCancelMap = Mutex<HashMap<PeerId, Vec<PipelinePinCancelEntry>>>;
 
 pub(super) struct TransportInner {
     /// All shutdown callers share a single result, including after cancellation.
@@ -209,12 +226,23 @@ pub(super) struct TransportInner {
     boundary_admission: Arc<boundary::BulkAdmission>,
     /// Boundary operational deadlines and egress limits.
     boundary_limits: BoundaryLimits,
+    /// Inbound and outbound `agora/pipeline/1` connections tracked by generation ID for
+    /// atomic ban teardown and exact exit cleanup (ADR 008 §10, P1-28).
+    pipeline_conns: PipelineConnMap,
+    next_pipeline_conn_id: Arc<AtomicU64>,
+    /// Generation-tracked registered pipeline service.
+    pipeline_service: Arc<Mutex<Option<Arc<RegisteredPipelineService>>>>,
+    next_pipeline_id: AtomicU64,
+    next_edge_seq: AtomicU64,
+    bandwidth_mbps: f32,
     invite: Invite,
     pub(super) internet: bool,
     origin: Instant,
     incarnation: u64,
     seeds: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
     routes: Mutex<HashMap<(StageKey, EndpointId), EndpointAddr>>,
+    /// Source-qualified `pipeline/<peer>` endpoint addresses preserved independently of stage routes (P2-4).
+    pipeline_addrs: Mutex<HashMap<EndpointId, EndpointAddr>>,
     /// Per-stage persisted `(gossip_seq, applied_round, closed_round, highest_accepted)`.
     history: Mutex<HashMap<StageKey, (u64, u64, u64, u64)>>,
     /// Currently active stage generation ID per `StageKey` (fences stale outputs, P0.5).
@@ -226,6 +254,10 @@ pub(super) struct TransportInner {
     org: Mutex<OrgState>,
     bans_tx: watch::Sender<BTreeSet<PeerId>>,
     dir_tx: watch::Sender<u64>,
+    route_tx: watch::Sender<u64>,
+    pipeline_pin_cancels: PipelinePinCancelMap,
+    next_pin_cancel_id: AtomicU64,
+    outbound_dial_permits: Arc<tokio::sync::Semaphore>,
     org_writes_tx: mpsc::Sender<OrgWrite>,
     org_sync_tx: watch::Sender<u64>,
     org_task: Mutex<Option<JoinHandle<()>>>,
@@ -237,6 +269,7 @@ struct OrgState {
     bans: BanTable,
     ledger: WorkLedger,
     observers: ObserverDirectory,
+    pipelines: PipelineDirectory,
     pinned_observer: Option<PeerId>,
 }
 
@@ -246,6 +279,7 @@ impl OrgState {
             bans: BanTable::new(local, quorum),
             ledger: WorkLedger::new(),
             observers: ObserverDirectory::default(),
+            pipelines: PipelineDirectory::default(),
             pinned_observer: None,
         }
     }
@@ -300,7 +334,113 @@ impl TransportInner {
                 by_id.insert(addr.id, addr.clone());
             }
         }
+        {
+            let org = self.org.lock().unwrap();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let now_mono = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            for fact in org.pipelines.all() {
+                if fact.record.online
+                    && !org.bans.is_banned(&fact.record.peer)
+                    && org
+                        .pipelines
+                        .is_fresh_at(&fact.record.peer, now_unix, Some(now_mono))
+                    && let Ok(Some(addr)) =
+                        org_doc::validate_pipeline_ticket(&fact.record, self.internet)
+                {
+                    by_id.insert(addr.id, addr);
+                }
+            }
+        }
         by_id.into_values().collect()
+    }
+
+    /// Returns filtered gossip neighbor seed IDs for `stage = (run_id, stage_id)` (P2-3):
+    /// - Includes all fresh online non-banned `pipeline/<peer>` contacts covering `stage_id`.
+    /// - For upgraded multi-stage runs (`pipeline/` has entries for `run_id`), keeps unknown
+    ///   seeds restricted to org sync unless no compatible coverage exists yet; always excludes
+    ///   known incompatible contacts.
+    pub(super) fn stage_seed_ids(&self, stage: StageKey) -> BTreeSet<EndpointId> {
+        let (run_id, stage_id) = stage;
+        let me = *self.router.endpoint().id().as_bytes();
+        let mut wanted = BTreeSet::new();
+        let org = self.org.lock().unwrap();
+        let mut known_incompat = BTreeSet::new();
+        let mut has_upgraded_run_records = false;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        for fact in org.pipelines.all() {
+            if fact.record.peer == me || org.bans.is_banned(&fact.record.peer) {
+                continue;
+            }
+            if fact.record.run_id == run_id {
+                has_upgraded_run_records = true;
+                if fact.record.online
+                    && org
+                        .pipelines
+                        .is_fresh_at(&fact.record.peer, now_unix, Some(now_mono))
+                    && fact
+                        .record
+                        .role
+                        .covers_stage(stage_id, fact.record.stage_count)
+                {
+                    if let Ok(eid) = EndpointId::from_bytes(&fact.record.peer) {
+                        wanted.insert(eid);
+                    }
+                } else if let Ok(eid) = EndpointId::from_bytes(&fact.record.peer) {
+                    known_incompat.insert(eid);
+                }
+            }
+        }
+        drop(org);
+        // Include verified live stage route addresses.
+        for (s, id) in self.routes.lock().unwrap().keys() {
+            if *s == stage && !self.is_banned(id.as_bytes()) && !known_incompat.contains(id) {
+                wanted.insert(*id);
+            }
+        }
+        // Only fall back to raw invite seeds on S=1/legacy runs or before any pipeline/ directory
+        // contact for this run has been discovered (P2-3).
+        if !has_upgraded_run_records || wanted.is_empty() {
+            for &id in self.seeds.lock().unwrap().keys() {
+                if !self.is_banned(id.as_bytes()) && !known_incompat.contains(&id) {
+                    wanted.insert(id);
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Immediately cancels and wakes all active pipeline attempts pinned to any peer in `peers`
+    /// AFTER the organization lock has been released (P0-5).
+    fn cancel_pinned_attempts(&self, peers: &[PeerId]) {
+        if peers.is_empty() {
+            return;
+        }
+        let mut to_cancel = Vec::new();
+        {
+            let map = self.pipeline_pin_cancels.lock().unwrap();
+            for p in peers {
+                if let Some(list) = map.get(p) {
+                    for (_, cancel, wake) in list {
+                        to_cancel.push((cancel.clone(), wake.clone()));
+                    }
+                }
+            }
+        }
+        for (cancel, wake) in to_cancel {
+            cancel.cancel();
+            if let Some(w) = wake {
+                w();
+            }
+        }
     }
 
     /// Applies one author-verified [`OrgFact`] from `iroh-docs` or local emission
@@ -331,6 +471,39 @@ impl TransportInner {
                     self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
                 }
             }
+            OrgFact::Pipeline(pf) => {
+                let mono_us = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let peer = pf.record.peer;
+                let online = pf.record.online;
+                let addr_opt = if online && !self.is_banned(&peer) {
+                    org_doc::validate_pipeline_ticket(&pf.record, self.internet)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                // P2-4 & P0-5: Mutate lookup & cancel pinned attempts ONLY when directory wins!
+                let (changed, invalidated) = self
+                    .org
+                    .lock()
+                    .unwrap()
+                    .pipelines
+                    .observe_at_with_invalidated(*pf, Some(mono_us));
+                if changed {
+                    if let Some(addr) = addr_opt {
+                        self.pipeline_addrs
+                            .lock()
+                            .unwrap()
+                            .insert(addr.id, addr.clone());
+                        self.lookup.set_endpoint_info(addr);
+                    } else if let Ok(eid) = EndpointId::from_bytes(&peer) {
+                        self.pipeline_addrs.lock().unwrap().remove(&eid);
+                        self.recompute_lookup_addr(eid);
+                    }
+                    self.cancel_pinned_attempts(&invalidated);
+                    self.route_tx.send_modify(|v| *v = v.wrapping_add(1));
+                }
+            }
         }
     }
 
@@ -339,13 +512,20 @@ impl TransportInner {
     }
 
     fn enforce_ban(&self, target: PeerId) {
-        // Synchronized ban enforcement across dispatcher, active SPARTA & boundary connections,
-        // directory revocation counter, seeds, and lookup (P0.2, P0.3, P0.7).
+        // Synchronized ban enforcement across dispatcher, active SPARTA, boundary, and pipeline
+        // connections, directory revocation counters, seeds, and lookup.
         self.dispatcher.ban(target);
         {
-            self.org.lock().unwrap().observers.bump_revocation(target);
+            let mut org = self.org.lock().unwrap();
+            org.observers.bump_revocation(target);
+            org.pipelines.bump_revocation(target);
         }
+        if let Some(svc) = self.pipeline_service.lock().unwrap().as_ref() {
+            svc.shared.lock().unwrap().on_peer_banned(target);
+        }
+        self.cancel_pinned_attempts(&[target]);
         self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.route_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Some(conn) = self.outbound_conns.lock().unwrap().remove(&target) {
             conn.close(ERR_BANNED, b"banned");
         }
@@ -367,14 +547,47 @@ impl TransportInner {
         for conn in b_close {
             conn.close(ERR_BANNED, b"banned");
         }
+        let p_close = self
+            .pipeline_conns
+            .lock()
+            .unwrap()
+            .remove(&target)
+            .unwrap_or_default();
+        for (_, conn) in p_close {
+            conn.close(ERR_BANNED, b"banned");
+        }
         self.bans_tx.send_modify(|set| {
             set.insert(target);
         });
         self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.route_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Ok(eid) = EndpointId::from_bytes(&target) {
             self.seeds.lock().unwrap().remove(&eid);
             self.routes.lock().unwrap().retain(|(_, id), _| *id != eid);
+            self.pipeline_addrs.lock().unwrap().remove(&eid);
             self.lookup.remove_endpoint_info(eid);
+        }
+    }
+
+    /// Recomputes surviving source-qualified endpoint lookup address for `id` (P2-4).
+    fn recompute_lookup_addr(&self, id: EndpointId) {
+        if self.is_banned(id.as_bytes()) {
+            self.lookup.remove_endpoint_info(id);
+            return;
+        }
+        let surviving = self
+            .routes
+            .lock()
+            .unwrap()
+            .values()
+            .find(|a| a.id == id)
+            .cloned()
+            .or_else(|| self.pipeline_addrs.lock().unwrap().get(&id).cloned())
+            .or_else(|| self.seeds.lock().unwrap().get(&id).cloned());
+        if let Some(a) = surviving {
+            self.lookup.set_endpoint_info(a);
+        } else {
+            self.lookup.remove_endpoint_info(id);
         }
     }
 
@@ -398,16 +611,8 @@ impl TransportInner {
                 self.org_sync_tx.send_modify(|v| *v = v.wrapping_add(1));
             }
         } else {
-            let mut routes = self.routes.lock().unwrap();
-            routes.remove(&(stage, id));
-            let spare = routes.values().find(|a| a.id == id).cloned();
-            drop(routes);
-            let fallback = spare.or_else(|| self.seeds.lock().unwrap().get(&id).cloned());
-            if let Some(a) = fallback {
-                self.lookup.set_endpoint_info(a);
-            } else {
-                self.lookup.remove_endpoint_info(id);
-            }
+            self.routes.lock().unwrap().remove(&(stage, id));
+            self.recompute_lookup_addr(id);
         }
     }
 }
@@ -650,6 +855,9 @@ impl Transport {
         let boundary_service = Arc::new(Mutex::new(None));
         let boundary_admission = dispatcher.budget.bulk_admission().clone();
         let boundary_limits = BoundaryLimits::for_bandwidth(bandwidth_mbps);
+        let pipeline_conns = Arc::new(Mutex::new(HashMap::new()));
+        let next_pipeline_conn_id = Arc::new(AtomicU64::new(1));
+        let pipeline_service = Arc::new(Mutex::new(None));
 
         let weak_slot: Arc<OnceLock<std::sync::Weak<TransportInner>>> = Arc::new(OnceLock::new());
         let boundary_proto = DeferredBoundaryProtocol {
@@ -658,6 +866,13 @@ impl Transport {
             admission: boundary_admission.clone(),
             connections: boundary_conns.clone(),
             limits: boundary_limits,
+        };
+        let pipeline_proto = DeferredPipelineProtocol {
+            weak_slot: weak_slot.clone(),
+            service_slot: pipeline_service.clone(),
+            connections: pipeline_conns.clone(),
+            next_conn_id: next_pipeline_conn_id.clone(),
+            opening_permits: Arc::new(tokio::sync::Semaphore::new(8)),
         };
 
         let router = Router::builder(endpoint)
@@ -672,6 +887,7 @@ impl Transport {
                 },
             )
             .accept(BOUNDARY_ALPN, boundary_proto)
+            .accept(PIPELINE_ALPN, pipeline_proto)
             .spawn();
         let open_res = org_doc::open_org_doc(
             &docs,
@@ -698,6 +914,7 @@ impl Transport {
         let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
         let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
         let (dir_tx, _) = watch::channel(0u64);
+        let (route_tx, _) = watch::channel(0u64);
         let inner = Arc::new(TransportInner {
             shutdown: OnceLock::new(),
             subscriptions: TaskTracker::new(),
@@ -713,12 +930,19 @@ impl Transport {
             next_boundary_id: AtomicU64::new(1),
             boundary_admission,
             boundary_limits,
+            pipeline_conns,
+            next_pipeline_conn_id,
+            pipeline_service,
+            next_pipeline_id: AtomicU64::new(1),
+            next_edge_seq: AtomicU64::new(1),
+            bandwidth_mbps,
             invite,
             internet: allow_relay,
             origin: Instant::now(),
             incarnation,
             seeds,
             routes: Mutex::default(),
+            pipeline_addrs: Mutex::default(),
             history: Mutex::default(),
             active_generations: Mutex::default(),
             next_generation: AtomicU64::new(1),
@@ -726,6 +950,10 @@ impl Transport {
             org,
             bans_tx,
             dir_tx,
+            route_tx,
+            pipeline_pin_cancels: Mutex::default(),
+            next_pin_cancel_id: AtomicU64::new(1),
+            outbound_dial_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             org_writes_tx,
             org_sync_tx,
             org_task: Mutex::default(),
@@ -764,6 +992,174 @@ impl Transport {
     /// Returns a watch firing whenever the organization ban set updates.
     pub fn ban_watch(&self) -> watch::Receiver<BTreeSet<PeerId>> {
         self.inner.bans_tx.subscribe()
+    }
+
+    /// Returns a watch firing whenever the `pipeline/<peer>` directory or ban set updates.
+    pub fn route_watch(&self) -> watch::Receiver<u64> {
+        self.inner.route_tx.subscribe()
+    }
+
+    /// Looks up the latest verified [`PipelineFact`] for `peer`.
+    pub fn pipeline_fact(&self, peer: PeerId) -> Option<PipelineFact> {
+        self.inner.org.lock().unwrap().pipelines.get(&peer).cloned()
+    }
+
+    /// Returns a complete snapshot of ALL currently fresh, non-banned `pipeline/<peer>` entries
+    /// (including stage-0 `Partial(0)` drivers) for deterministic Stage-0 fallback election (P1-23).
+    pub fn pipeline_directory_snapshot(&self) -> Vec<PipelineFact> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let org = self.inner.org.lock().unwrap();
+        org.pipelines
+            .all()
+            .filter(|f| {
+                !org.bans.is_banned(&f.record.peer)
+                    && org
+                        .pipelines
+                        .is_fresh_at(&f.record.peer, now_unix, Some(now_mono))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Publishes a `pipeline/<local>` record into `iroh-docs` with local write acknowledgement.
+    pub async fn publish_pipeline(&self, row: PipelineRecordV1) -> Result<DocOrder> {
+        ensure!(!self.inner.root.is_cancelled(), "transport shut down");
+        ensure!(row.peer == self.peer_id(), "pipeline record peer mismatch");
+        org_doc::validate_pipeline_ticket(&row, self.inner.internet)?;
+        let (key, value) = org_doc::encode_pipeline_entry(&row)?;
+        let (reply, rx) = oneshot::channel();
+        self.inner
+            .org_writes_tx
+            .send(OrgWrite::Pipeline { key, value, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("org driver stopped"))?;
+        rx.await.context("pipeline publication cancelled")?
+    }
+
+    /// Creates a statically dispatched `IrohPipelineNet` handle for driving `agora/pipeline/1` RPCs.
+    pub(crate) fn pipeline_net(&self) -> IrohPipelineNet {
+        IrohPipelineNet {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Registers this node's configured bandwidth cap with the shared [`budget::PipelinePacer`]
+    /// independently of whether an inbound RPC service is active (P1-32: Stage-0 drivers too!).
+    pub(crate) fn register_pipeline_bandwidth(&self) -> budget::PipelineRateRegistration {
+        let bps = budget::PipelinePacer::bytes_per_sec_for_bandwidth(
+            (self.inner.bandwidth_mbps > 0.0).then_some(f64::from(self.inner.bandwidth_mbps)),
+        );
+        self.inner.dispatcher.budget.pipeline_pacer().register(bps)
+    }
+
+    /// Allocates the next strictly increasing positive local pipeline service epoch (P2-5).
+    pub(crate) fn next_pipeline_service_epoch(&self) -> Result<u64> {
+        let mut cur = self.inner.next_pipeline_id.load(Ordering::Relaxed);
+        loop {
+            ensure!(
+                cur > 0 && cur < u64::MAX,
+                "pipeline service epoch exhausted"
+            );
+            match self.inner.next_pipeline_id.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Returns the earliest monotonic delay until any currently fresh online `pipeline/<peer>`
+    /// entry expires (for event-driven freshness wakeups, P2-2).
+    pub(crate) fn next_pipeline_expiry_delay(&self) -> Option<Duration> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        self.inner
+            .org
+            .lock()
+            .unwrap()
+            .pipelines
+            .next_expiry_delay_us(now_unix, Some(now_mono))
+            .map(Duration::from_micros)
+    }
+
+    /// Registers an active `agora/pipeline/1` service handler for inbound stage RPCs with
+    /// atomic root/external-stop check under the registration slot lock (P0-4, P1-29).
+    pub(crate) fn register_pipeline_service(
+        &self,
+        config: pipeline::PipelineConfig,
+        owner: pipeline::LiveOwnerPort,
+        shared: Arc<Mutex<pipeline::PipelineSharedState>>,
+        report_tx: Option<mpsc::UnboundedSender<pipeline::AttemptReport>>,
+        external_stop: &CancellationToken,
+    ) -> Result<PipelineService> {
+        let id = config.service_epoch;
+        ensure!(id > 0, "pipeline service epoch must be positive");
+        let rate_guard = self.register_pipeline_bandwidth();
+        let stop = self.inner.root.child_token();
+        // P0-4: Link runtime external_stop directly into service cancellation so external stop
+        // immediately cancels inbound handlers even before transport shutdown!
+        let ext_bridge = if !external_stop.is_cancelled() {
+            let ext = external_stop.clone();
+            let svc_stop = stop.clone();
+            Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = ext.cancelled() => svc_stop.cancel(),
+                    _ = svc_stop.cancelled() => {}
+                }
+            }))
+        } else {
+            stop.cancel();
+            None
+        };
+        let tasks = TaskTracker::new();
+        let svc = Arc::new(RegisteredPipelineService {
+            id,
+            config,
+            owner,
+            shared,
+            report_tx,
+            stop: stop.clone(),
+            external_stop: external_stop.clone(),
+            tasks: tasks.clone(),
+            _rate_guard: rate_guard,
+        });
+        let mut slot = self.inner.pipeline_service.lock().unwrap();
+        ensure!(
+            !self.inner.root.is_cancelled() && !external_stop.is_cancelled(),
+            "transport or runtime shut down"
+        );
+        ensure!(slot.is_none(), "pipeline service already registered");
+        *slot = Some(svc);
+        Ok(PipelineService {
+            id,
+            slot: self.inner.pipeline_service.clone(),
+            stop,
+            tasks,
+            ext_bridge,
+        })
     }
 
     /// Returns a watch firing whenever the `observer/<peer>` directory or ban set updates.
@@ -809,16 +1205,6 @@ impl Transport {
         let mut org = self.inner.org.lock().unwrap();
         org.pinned_observer = peer;
         org.observers.set_pinned_peer(peer);
-    }
-
-    /// Returns the current directory revocation generation for `peer` (P0.2).
-    pub(crate) fn revocation_gen(&self, peer: &PeerId) -> u64 {
-        self.inner
-            .org
-            .lock()
-            .unwrap()
-            .observers
-            .revocation_gen(peer)
     }
 
     /// Reserves a bounded `Lane::BoundaryBuild` permit for frozen artifact creation (P0.4).
@@ -897,6 +1283,18 @@ impl Transport {
         run: RunId,
         snapshot_pin: Option<Digest>,
     ) -> Result<SelectedSnapshot> {
+        self.select_snapshot_with_gen(peer, run, snapshot_pin)
+            .map(|(snap, _)| snap)
+    }
+
+    /// Selects and validates a live, serving, fresh, non-banned Observer snapshot AND captures
+    /// its directory revocation generation atomically under ONE `org` lock acquisition (P1-6).
+    pub(crate) fn select_snapshot_with_gen(
+        &self,
+        peer: PeerId,
+        run: RunId,
+        snapshot_pin: Option<Digest>,
+    ) -> Result<(SelectedSnapshot, u64)> {
         ensure!(peer != self.peer_id(), "cannot bootstrap from self");
         let now_unix_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -909,7 +1307,7 @@ impl Transport {
             .elapsed()
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
-        let fact = {
+        let (fact, rev_gen) = {
             let org = self.inner.org.lock().unwrap();
             ensure!(!org.bans.is_banned(&peer), "selected observer is banned");
             ensure!(
@@ -917,10 +1315,13 @@ impl Transport {
                     .is_fresh_at(&peer, now_unix_us, Some(now_mono_us)),
                 "observer directory entry is missing or stale"
             );
-            org.observers
+            let f = org
+                .observers
                 .get(&peer)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("observer not yet discovered in directory"))?
+                .ok_or_else(|| anyhow::anyhow!("observer not yet discovered in directory"))?;
+            let g = org.observers.revocation_gen(&peer);
+            (f, g)
         };
         ensure!(
             fact.record.run_id == run && fact.record.serving,
@@ -938,11 +1339,14 @@ impl Transport {
             );
         }
         let addr = org_doc::validate_observer_ticket(&fact.record, self.inner.internet)?;
-        Ok(SelectedSnapshot {
-            snapshot_id: snap.snapshot_id,
-            fact,
-            addr,
-        })
+        Ok((
+            SelectedSnapshot {
+                snapshot_id: snap.snapshot_id,
+                fact,
+                addr,
+            },
+            rev_gen,
+        ))
     }
 
     /// Registers `catalog` to serve immutable checkpoints over `agora/boundary/2`.
@@ -998,6 +1402,22 @@ impl Transport {
         deadline: Instant,
         stop: CancellationToken,
     ) -> std::result::Result<VerifiedDownload, boundary::FetchAttemptError> {
+        self.fetch_boundary_attempt_rich(expected, pin, scope, deadline, stop)
+            .await
+            .map(boundary::VerifiedDownloadRich::into_public)
+    }
+
+    /// Internal rich single-attempt fetch preserving full verified
+    /// [`crate::models::spec::ImageStamp`] for
+    /// both Full and single-stage Partial startup installation.
+    pub(crate) async fn fetch_boundary_attempt_rich(
+        &self,
+        expected: Arc<ExpectedBoundary>,
+        pin: &SelectedSnapshot,
+        scope: LoadScope,
+        deadline: Instant,
+        stop: CancellationToken,
+    ) -> std::result::Result<boundary::VerifiedDownloadRich, boundary::FetchAttemptError> {
         let mut net = IrohBoundaryNet::new(
             self.inner.clone(),
             self.inner.boundary_admission.clone(),
@@ -1014,7 +1434,7 @@ impl Transport {
             net.set_target_addr(addr);
         }
         let io = boundary::TokioBoundaryIo(self.inner.dispatcher.budget.clone());
-        let res = boundary::fetch(&net, &io, expected, pin, scope, deadline).await;
+        let res = boundary::fetch_rich(&net, &io, expected, pin, scope, deadline).await;
         stop_watch.abort();
         res
     }
@@ -1164,6 +1584,7 @@ impl Transport {
             ActiveStage {
                 generation,
                 control: control.clone(),
+                cancel: cancel.clone(),
                 commit_lock: Arc::new(Mutex::new(())),
             },
         );
@@ -1182,7 +1603,7 @@ impl Transport {
                             rev_task.send_modify(|v| *v = v.wrapping_add(1));
                             sleep(Duration::from_millis(250 << (retry - 1))).await;
                         }
-                        let seeds = inner.seeds.lock().unwrap().keys().copied().collect::<Vec<_>>();
+                        let seeds: Vec<_> = inner.stage_seed_ids(stage).into_iter().collect();
                         let result = async {
                             let topic = inner.gossip.subscribe(inner.invite.stage_topic(stage_id), seeds).await?;
                             health_tx.send_replace(StageHealth::Live);
@@ -1219,7 +1640,7 @@ impl Transport {
             .shutdown
             .get_or_init(|| {
                 let inner = self.inner.clone();
-                let boundary_svc = {
+                let (boundary_svc, pipeline_svc) = {
                     let active = inner.active_generations.lock().unwrap();
                     inner.root.cancel();
                     inner.subscriptions.close();
@@ -1229,22 +1650,44 @@ impl Transport {
                     for stage in active.values() {
                         stage.control.cancel_pending(inner.origin.elapsed());
                     }
-                    inner.boundary_service.lock().unwrap().take()
+                    (
+                        inner.boundary_service.lock().unwrap().take(),
+                        inner.pipeline_service.lock().unwrap().take(),
+                    )
                 };
                 if let Some(ref svc) = boundary_svc {
                     svc.stop.cancel();
                     svc.tasks.close();
                 }
+                if let Some(ref svc) = pipeline_svc {
+                    svc.stop.cancel();
+                    svc.tasks.close();
+                }
+                let p_conns: Vec<Connection> = inner
+                    .pipeline_conns
+                    .lock()
+                    .unwrap()
+                    .drain()
+                    .flat_map(|(_, v)| v.into_iter().map(|(_, c)| c))
+                    .collect();
+                for conn in p_conns {
+                    conn.close(VarInt::from_u32(1), b"shutdown");
+                }
                 let org = inner.org_task.lock().unwrap().take();
                 let relay_server = inner.relay_server.lock().unwrap().take();
                 let (tx, rx) = watch::channel(None);
                 tokio::spawn(async move {
-                    let (router, _, _, _, worker) = tokio::join!(
+                    let (router, _, _, _, _, worker) = tokio::join!(
                         inner.router.shutdown(),
                         inner.subscriptions.wait(),
                         inner.dispatcher.budget.close(),
                         async {
                             if let Some(svc) = boundary_svc {
+                                svc.tasks.wait().await;
+                            }
+                        },
+                        async {
+                            if let Some(svc) = pipeline_svc {
                                 svc.tasks.wait().await;
                             }
                         },
@@ -1324,6 +1767,672 @@ impl ProtocolHandler for DeferredBoundaryProtocol {
             limits: self.limits,
         };
         proto.accept(c).await
+    }
+}
+
+/// Generation-tracked registered `agora/pipeline/1` service state.
+pub(super) struct RegisteredPipelineService {
+    pub(super) id: u64,
+    pub(super) config: pipeline::PipelineConfig,
+    pub(super) owner: pipeline::LiveOwnerPort,
+    pub(super) shared: Arc<Mutex<pipeline::PipelineSharedState>>,
+    pub(super) report_tx: Option<mpsc::UnboundedSender<pipeline::AttemptReport>>,
+    pub(super) stop: CancellationToken,
+    pub(super) external_stop: CancellationToken,
+    pub(super) tasks: TaskTracker,
+    pub(super) _rate_guard: budget::PipelineRateRegistration,
+}
+
+/// RAII handle keeping an `agora/pipeline/1` service registered until explicitly closed or dropped.
+pub(crate) struct PipelineService {
+    id: u64,
+    slot: Arc<Mutex<Option<Arc<RegisteredPipelineService>>>>,
+    stop: CancellationToken,
+    tasks: TaskTracker,
+    ext_bridge: Option<JoinHandle<()>>,
+}
+
+/// Maximum simultaneous tracked pipeline QUIC connections across all peers (P1-28).
+const MAX_PIPELINE_TRACKED_CONNS: usize = 32;
+
+/// Generation-qualified connection registry guard removing the exact `(peer, conn_id)` entry
+/// on exit and pruning empty peer keys (P1-28).
+pub(crate) struct PipelineConnGuard {
+    connections: PipelineConnMap,
+    peer: PeerId,
+    conn_id: u64,
+}
+
+impl Drop for PipelineConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.connections.lock().unwrap();
+        if let Some(list) = map.get_mut(&self.peer) {
+            list.retain(|(id, _)| *id != self.conn_id);
+            if list.is_empty() {
+                map.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// Outbound pipeline [`io::SendHalf`] wrapping [`IrohSend`] + [`PipelineConnGuard`] so connection
+/// registration is always cleaned up on stream completion, reset, or drop (P1-28).
+pub(crate) struct PipelineSend {
+    inner: IrohSend,
+    _conn_guard: Option<PipelineConnGuard>,
+}
+
+impl io::SendHalf for PipelineSend {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.inner.write(buf).await
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.inner.write_all(buf).await
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.inner.finish()
+    }
+
+    async fn stopped(&mut self) -> Result<Option<u64>> {
+        self.inner.stopped().await
+    }
+
+    fn reset(&mut self, code: u64) {
+        self.inner.reset(code);
+    }
+}
+
+impl PipelineService {
+    /// Immediately stops accepting NEW inbound pipeline calls (`tasks.close()`) while KEEPING
+    /// the registered service epoch live so already-admitted handlers pass commit authorization
+    /// during drain, then retires the slot and cancels any stragglers after `drain_budget`!
+    pub(crate) async fn drain_and_close(mut self, drain_budget: Duration) {
+        {
+            let _guard = self.slot.lock().unwrap();
+            self.tasks.close();
+        }
+        if !drain_budget.is_zero() {
+            let _ = timeout(drain_budget, self.tasks.wait()).await;
+        }
+        {
+            let mut guard = self.slot.lock().unwrap();
+            self.stop.cancel();
+            if guard.as_ref().is_some_and(|s| s.id == self.id) {
+                *guard = None;
+            }
+        }
+        if let Some(h) = self.ext_bridge.take() {
+            h.abort();
+        }
+        self.tasks.wait().await;
+    }
+
+    /// Stops accepting new pipeline streams, closes tracker atomically under slot lock (P1-29),
+    /// cancels active handlers immediately, and waits for all tasks to exit.
+    pub(crate) async fn close(mut self) {
+        {
+            let mut guard = self.slot.lock().unwrap();
+            self.stop.cancel();
+            if guard.as_ref().is_some_and(|s| s.id == self.id) {
+                *guard = None;
+            }
+            self.tasks.close();
+        }
+        if let Some(h) = self.ext_bridge.take() {
+            h.abort();
+        }
+        self.tasks.wait().await;
+    }
+}
+
+impl Drop for PipelineService {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap();
+        self.stop.cancel();
+        if guard.as_ref().is_some_and(|s| s.id == self.id) {
+            *guard = None;
+        }
+        self.tasks.close();
+        if let Some(h) = self.ext_bridge.take() {
+            h.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DeferredPipelineProtocol {
+    weak_slot: Arc<OnceLock<std::sync::Weak<TransportInner>>>,
+    service_slot: Arc<Mutex<Option<Arc<RegisteredPipelineService>>>>,
+    connections: PipelineConnMap,
+    next_conn_id: Arc<AtomicU64>,
+    opening_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl std::fmt::Debug for DeferredPipelineProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PipelineProtocol")
+    }
+}
+
+impl ProtocolHandler for DeferredPipelineProtocol {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Some(inner) = self.weak_slot.get().and_then(std::sync::Weak::upgrade) else {
+            conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"unready");
+            return Ok(());
+        };
+        let remote = *conn.remote_id().as_bytes();
+        if inner.root.is_cancelled() || inner.is_banned(&remote) {
+            conn.close(VarInt::from_u32(PIPELINE_RESET_BANNED), b"banned");
+            return Ok(());
+        }
+        // P1-29: Acquire service clone AND tracker enrollment token atomically under `service_slot`!
+        let (svc, tracker_token) = {
+            let guard = self.service_slot.lock().unwrap();
+            let Some(svc) = guard.clone() else {
+                conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"disabled");
+                return Ok(());
+            };
+            if svc.stop.is_cancelled() || svc.tasks.is_closed() {
+                conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"closing");
+                return Ok(());
+            }
+            let tok = svc.tasks.token();
+            (svc, tok)
+        };
+        let Ok(open_permit) = self.opening_permits.clone().try_acquire_owned() else {
+            conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"busy");
+            return Ok(());
+        };
+        // P1-31: Acquire pipeline scratch pair BEFORE accepting the bidirectional stream!
+        let Ok(Some(scratch_pair)) = inner.dispatcher.budget.try_reserve_pipeline_pair() else {
+            conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"budget_full");
+            return Ok(());
+        };
+        let conn_guard = {
+            let mut conns = self.connections.lock().unwrap();
+            let total: usize = conns.values().map(Vec::len).sum();
+            if inner.is_banned(&remote) || svc.stop.is_cancelled() {
+                conn.close(VarInt::from_u32(PIPELINE_RESET_BANNED), b"banned");
+                return Ok(());
+            }
+            if total >= MAX_PIPELINE_TRACKED_CONNS {
+                conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"conn_cap");
+                return Ok(());
+            }
+            let cid = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            conns.entry(remote).or_default().push((cid, conn.clone()));
+            PipelineConnGuard {
+                connections: self.connections.clone(),
+                peer: remote,
+                conn_id: cid,
+            }
+        };
+        let net = IrohPipelineNet { inner };
+        let stop = svc.stop.child_token();
+        // P1-26: Capture the single absolute acceptance start time BEFORE awaiting `accept_bi()`!
+        let accept_time = tokio::time::Instant::now();
+        let open_deadline = accept_time + Duration::from_secs(3).min(svc.config.timeout);
+        tokio::spawn(async move {
+            let _tracker = tracker_token;
+            let _permit = open_permit;
+            let _conn_guard = conn_guard;
+            let accept_res = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                r = tokio::time::timeout_at(open_deadline, conn.accept_bi()) => r,
+            };
+            let Ok(Ok((tx, rx))) = accept_res else {
+                return;
+            };
+            let res = pipeline::serve_edge(
+                &net,
+                &svc.config,
+                &svc.owner,
+                &svc.shared,
+                remote,
+                PipelineSend {
+                    inner: IrohSend(tx),
+                    _conn_guard: None,
+                },
+                IrohRecv(rx),
+                Some(scratch_pair),
+                Some(accept_time),
+                stop,
+            )
+            .await;
+            match res {
+                Ok(report) => {
+                    if let Some(rtx) = &svc.report_tx {
+                        let _ = rtx.send(report);
+                    }
+                }
+                Err(pipeline::ServeEdgeError::Uncertain(report)) => {
+                    if let Some(rtx) = &svc.report_tx {
+                        let _ = rtx.send(*report);
+                    }
+                }
+                Err(pipeline::ServeEdgeError::Aborted(_)) => {}
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Endpoint-scoped `PipelineNet` adapter over real Iroh QUIC (`PIPELINE_ALPN`).
+#[derive(Clone)]
+pub(crate) struct IrohPipelineNet {
+    inner: Arc<TransportInner>,
+}
+
+impl StreamTransport for IrohPipelineNet {
+    type Send = PipelineSend;
+    type Recv = IrohRecv;
+
+    fn peer_id(&self) -> PeerId {
+        *self.inner.router.endpoint().id().as_bytes()
+    }
+
+    async fn open_bi(&self, peer: PeerId) -> Result<(PipelineSend, IrohRecv)> {
+        let fact = self
+            .pipeline_fact(peer)
+            .ok_or_else(|| anyhow::anyhow!("missing pipeline directory fact for peer"))?;
+        let pin = self
+            .acquire_pin(peer)
+            .ok_or_else(|| anyhow::anyhow!("peer not online in pipeline directory"))?;
+        let res = self.open_pinned(&pin, &fact.record.address).await;
+        self.release_pin(peer);
+        res
+    }
+}
+
+impl Organization for IrohPipelineNet {
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        self.inner.is_banned(peer)
+    }
+
+    fn accuse(&self, acc: Accusation) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .accuse(acc);
+    }
+
+    fn record_work_receipt(&self, receipt: WorkReceipt) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .record_work_receipt(receipt);
+    }
+
+    fn attest_work_receipt(&self, attestation: ReceiptAttestation) {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .attest_work_receipt(attestation);
+    }
+}
+
+impl PipelineOrg for IrohPipelineNet {
+    type RouteWatch = watch::Receiver<u64>;
+
+    fn route_watch(&self) -> Self::RouteWatch {
+        self.inner.route_tx.subscribe()
+    }
+
+    fn routes(&self, run_id: RunId, stage_id: StageId) -> Vec<PipelineFact> {
+        let org = self.inner.org.lock().unwrap();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        org.pipelines
+            .all()
+            .filter(|f| {
+                f.record.run_id == run_id
+                    && f.record.can_serve_stage(stage_id)
+                    && !org.bans.is_banned(&f.record.peer)
+                    && org
+                        .pipelines
+                        .is_fresh_at(&f.record.peer, now_unix, Some(now_mono))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn pipeline_fact(&self, peer: PeerId) -> Option<PipelineFact> {
+        self.inner.org.lock().unwrap().pipelines.get(&peer).cloned()
+    }
+
+    fn is_eligible(&self, peer: PeerId) -> bool {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let org = self.inner.org.lock().unwrap();
+        !org.bans.is_banned(&peer)
+            && org
+                .pipelines
+                .is_eligible_at(&peer, now_unix, Some(now_mono))
+    }
+
+    fn acquire_pin(&self, peer: PeerId) -> Option<RoutePin> {
+        let mut org = self.inner.org.lock().unwrap();
+        if org.bans.is_banned(&peer) {
+            return None;
+        }
+        org.pipelines.acquire_pin(peer)
+    }
+
+    fn acquire_pin_eligible(
+        &self,
+        peer: PeerId,
+        run_id: RunId,
+        pipeline_digest: Digest,
+        stage_count: u16,
+        limits: RoundLimits,
+    ) -> Option<(RoutePin, PipelineFact)> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_mono = self
+            .inner
+            .origin
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let mut org = self.inner.org.lock().unwrap();
+        if org.bans.is_banned(&peer) {
+            return None;
+        }
+        org.pipelines.acquire_pin_eligible(
+            peer,
+            run_id,
+            pipeline_digest,
+            stage_count,
+            limits,
+            now_unix,
+            Some(now_mono),
+            |_| false,
+        )
+    }
+
+    fn release_pin(&self, peer: PeerId) {
+        self.inner.org.lock().unwrap().pipelines.release_pin(peer);
+    }
+
+    async fn publish_pipeline(&self, row: PipelineRecordV1) -> Result<DocOrder> {
+        Transport {
+            inner: self.inner.clone(),
+        }
+        .publish_pipeline(row)
+        .await
+    }
+}
+
+impl PipelineNet for IrohPipelineNet {
+    fn now(&self) -> Duration {
+        self.inner.origin.elapsed()
+    }
+
+    fn now_unix_us(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    fn budget(&self) -> &budget::ByteBudget {
+        &self.inner.dispatcher.budget
+    }
+
+    fn incarnation(&self) -> u64 {
+        self.inner.incarnation
+    }
+
+    fn next_edge_seq(&self) -> Result<u64> {
+        let mut cur = self.inner.next_edge_seq.load(Ordering::Relaxed);
+        loop {
+            ensure!(cur > 0 && cur < u64::MAX, "edge sequence exhausted");
+            match self.inner.next_edge_seq.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn sign_intent(&self, intent_hash: Digest) -> Result<[[u8; 32]; 2]> {
+        let sig = self.inner.router.endpoint().secret_key().sign(&intent_hash);
+        Ok(split_signature(sig.to_bytes()))
+    }
+
+    fn verify_intent(&self, driver: PeerId, intent_hash: Digest, sig: [[u8; 32]; 2]) -> Result<()> {
+        let key = iroh::PublicKey::from_bytes(&driver)?;
+        let mut raw = [0u8; 64];
+        raw[0..32].copy_from_slice(&sig[0]);
+        raw[32..64].copy_from_slice(&sig[1]);
+        key.verify(&intent_hash, &iroh::Signature::from_bytes(&raw))?;
+        Ok(())
+    }
+
+    fn sign_open(&self, body: PipelineOpenBody) -> Result<PipelineControl> {
+        sign_open(&self.inner.invite.key, body)
+    }
+
+    fn check_open(&self, remote: PeerId, open: &PipelineControl) -> Result<Digest> {
+        verify_open_proof(&self.inner.invite.key, remote, self.peer_id(), open)
+    }
+
+    fn check_pin(&self, pin: &RoutePin) -> bool {
+        let org = self.inner.org.lock().unwrap();
+        org.pipelines.pin_authorized(pin, |p| org.bans.is_banned(p))
+    }
+
+    fn register_pin_cancel(
+        &self,
+        peer: PeerId,
+        cancel: AttemptCancel,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> u64 {
+        let id = self
+            .inner
+            .next_pin_cancel_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .pipeline_pin_cancels
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .push((id, cancel, wake));
+        id
+    }
+
+    fn unregister_pin_cancel(&self, peer: PeerId, reg_id: u64) {
+        let mut map = self.inner.pipeline_pin_cancels.lock().unwrap();
+        if let Some(list) = map.get_mut(&peer) {
+            list.retain(|(id, _, _)| *id != reg_id);
+            if list.is_empty() {
+                map.remove(&peer);
+            }
+        }
+    }
+
+    fn authorize_commit_atomic(
+        &self,
+        pins: &[RoutePin],
+        service_epoch: Option<u64>,
+        active_stage: Option<(RunId, StageId, u64)>,
+        deadline: Instant,
+        writer_deadline: Option<Instant>,
+        stop: &CancellationToken,
+        cancel: &AttemptCancel,
+        commit_now: bool,
+        on_authorized: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<()> {
+        // P0-4: Locate the EXACT pinned stage generation's mutation fence (`commit_lock`) first
+        // without holding `active_generations` across lock acquisition (matching
+        // `StageSession::invalidate` and `AllReduceOutput::apply` lock ordering:
+        // `commit_lock` -> `active_generations` -> `pipeline_service` -> `org` -> `cancel.permit`).
+        let commit_lock = if let Some((run_id, stage_id, expected_gen)) = active_stage {
+            let gens = self.inner.active_generations.lock().unwrap();
+            let entry = gens
+                .get(&(run_id, stage_id))
+                .filter(|s| s.generation == expected_gen)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("hosted stage generation retired or replaced at commit permit")
+                })?;
+            ensure!(
+                !entry.cancel.is_cancelled(),
+                "hosted stage generation cancelled at commit permit"
+            );
+            Some(entry.commit_lock.clone())
+        } else {
+            None
+        };
+        let _commit_guard = commit_lock.as_ref().map(|l| l.lock().unwrap());
+
+        {
+            let gens = self.inner.active_generations.lock().unwrap();
+            let svc_guard = self.inner.pipeline_service.lock().unwrap();
+            let org = self.inner.org.lock().unwrap();
+            ensure!(
+                !stop.is_cancelled() && !self.inner.root.is_cancelled(),
+                "cancelled at commit permit"
+            );
+            let eff_deadline = writer_deadline.map_or(deadline, |wd| deadline.min(wd));
+            ensure!(
+                Instant::now() < eff_deadline,
+                "attempt or writer-grace deadline expired at commit permit"
+            );
+            if let Some((run_id, stage_id, expected_gen)) = active_stage {
+                ensure!(
+                    gens.get(&(run_id, stage_id))
+                        .is_some_and(|s| s.generation == expected_gen && !s.cancel.is_cancelled()),
+                    "hosted stage generation retired, replaced, or cancelled at commit permit"
+                );
+            }
+            if let Some(ep) = service_epoch {
+                ensure!(
+                    svc_guard.as_ref().is_some_and(|s| s.id == ep
+                        && !s.stop.is_cancelled()
+                        && !s.external_stop.is_cancelled()),
+                    "pipeline service withdrawn, stopped, or epoch changed at commit permit"
+                );
+            }
+            for pin in pins {
+                ensure!(
+                    org.pipelines.pin_authorized(pin, |p| org.bans.is_banned(p)),
+                    "pinned route invalidated or banned at commit permit"
+                );
+            }
+            if commit_now {
+                cancel.try_issue_commit_permit()?;
+            } else {
+                cancel.ensure_pending()?;
+            }
+        }
+        // Global transport locks are now released while `_commit_guard` STILL fences
+        // `StageSession::invalidate()` across irreversible `AdamW::step() + record_step`!
+        on_authorized()
+    }
+
+    fn open_pinned<'a>(
+        &'a self,
+        pin: &'a RoutePin,
+        address: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(PipelineSend, IrohRecv)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            ensure!(
+                !self.inner.root.is_cancelled() && self.check_pin(pin),
+                "route pin invalid or transport stopped"
+            );
+            let text = std::str::from_utf8(address)?;
+            let ticket: iroh_tickets::endpoint::EndpointTicket = text.parse()?;
+            let addr = ticket.endpoint_addr().clone();
+            ensure!(
+                *addr.id.as_bytes() == pin.peer,
+                "pipeline ticket peer mismatch"
+            );
+            Invite {
+                key: [0; 32],
+                seeds: vec![addr.clone()],
+            }
+            .validate_scope(self.inner.internet)?;
+            // P1-28/31: Acquire one of the 2 outbound dial permits BEFORE initiating QUIC connect!
+            let _dial_permit = self
+                .inner
+                .outbound_dial_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("outbound pipeline dial semaphore closed"))?;
+            ensure!(
+                !self.inner.root.is_cancelled() && self.check_pin(pin),
+                "route pin invalidated while awaiting dial permit"
+            );
+            let conn = self
+                .inner
+                .router
+                .endpoint()
+                .connect(addr, PIPELINE_ALPN)
+                .await?;
+            let conn_guard = {
+                let mut conns = self.inner.pipeline_conns.lock().unwrap();
+                let total: usize = conns.values().map(Vec::len).sum();
+                if self.inner.root.is_cancelled() || !self.check_pin(pin) {
+                    conn.close(VarInt::from_u32(PIPELINE_RESET_BANNED), b"ineligible");
+                    anyhow::bail!("route invalidated during pipeline connect");
+                }
+                if total >= MAX_PIPELINE_TRACKED_CONNS {
+                    conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"conn_cap");
+                    anyhow::bail!("outbound pipeline connection cap reached");
+                }
+                let cid = self
+                    .inner
+                    .next_pipeline_conn_id
+                    .fetch_add(1, Ordering::Relaxed);
+                conns.entry(pin.peer).or_default().push((cid, conn.clone()));
+                PipelineConnGuard {
+                    connections: self.inner.pipeline_conns.clone(),
+                    peer: pin.peer,
+                    conn_id: cid,
+                }
+            };
+            let (tx, rx) = conn.open_bi().await?;
+            Ok((
+                PipelineSend {
+                    inner: IrohSend(tx),
+                    _conn_guard: Some(conn_guard),
+                },
+                IrohRecv(rx),
+            ))
+        })
     }
 }
 
@@ -1620,6 +2729,11 @@ impl StageSession {
     /// Number of eligible remote trainers.
     pub fn live_remote_trainers(&self) -> usize {
         self.remotes().ids.len()
+    }
+
+    /// Returns the monotonically increasing local generation identifier for this subscription.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Waits for a discovery, health, or ban update without locking progress.

@@ -517,3 +517,164 @@ fn toy_two_stage_local_pair_and_offline_plan() -> Result<()> {
     }
     Ok(())
 }
+
+/// Phase 3 end-to-end binary process test for mixed `--local --local-roles` topologies
+/// (`stage=0,stage=1,observer`, `stage=0,fallback`, and `stage=0,stage=1,stage=2,observer`).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_mixed_partial_local() -> Result<()> {
+    use agora_server::models::toy::ToyCausalLm;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (_toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    let cases = [
+        ("s2-obs", 2u16, 3usize, "stage=0,stage=1,observer", 4usize),
+        ("s2-fb", 2u16, 2usize, "stage=0,fallback", 2usize),
+        ("s2-full", 2u16, 3usize, "stage=0,stage=1,full", 2usize),
+        (
+            "s3-obs",
+            3u16,
+            4usize,
+            "stage=0,stage=1,stage=2,observer",
+            4usize,
+        ),
+    ];
+
+    for (label, stages, count, roles, steps) in cases {
+        let cfg_path = dir.path().join(format!("{label}.json"));
+        let out_dir = dir.path().join(format!("out-{label}"));
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+                    "model": "toy",
+                    "model_dir": "{}",
+                    "pipeline_stages": {stages},
+                    "steps": {steps},
+                    "sync_every": 2,
+                    "batch": 4,
+                    "context": 8,
+                    "lr": 0.01,
+                    "threads": 1,
+                    "timeout_secs": 20,
+                    "startup_timeout_secs": 30,
+                    "wire_precision": "fp32",
+                    "device": "cpu"
+                }}"#,
+                model_dir.display()
+            ),
+        )?;
+        let res = watchdog::run(
+            Command::new(BINARY)
+                .args([
+                    "train",
+                    "--local",
+                    &count.to_string(),
+                    "--local-roles",
+                    roles,
+                    "--config",
+                ])
+                .arg(&cfg_path)
+                .arg("--data")
+                .arg(&parquet)
+                .arg("--out")
+                .arg(&out_dir),
+            Duration::from_secs(90),
+        )?;
+        let log = String::from_utf8(res.stdout)?;
+        let err = String::from_utf8(res.stderr)?;
+        assert!(
+            !log.contains("invite=") && !err.contains("invite="),
+            "mixed local {label} leaked private invite"
+        );
+        ensure!(
+            res.status.success(),
+            "mixed local {label} failed:\nstderr:\n{err}\nstdout:\n{log}"
+        );
+        assert!(
+            log.contains("partial_report=true") && log.contains("checkpoint="),
+            "mixed local {label} missing partial report/checkpoint:\n{log}"
+        );
+    }
+    Ok(())
+}
+
+/// Phase 3 CLI validation negative tests (conflicting role flags, uncovered stage, Solo + stage).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn partial_cli_validation_failures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (_toy, _assets) = agora_server::models::toy::ToyCausalLm::create_fixture(&model_dir)?;
+    let cfg = dir.path().join("two.json");
+    fs::write(
+        &cfg,
+        format!(
+            r#"{{"model":"toy","model_dir":"{}","pipeline_stages":2,"steps":2,"sync_every":1,"batch":2,"context":4,"device":"cpu"}}"#,
+            model_dir.display()
+        ),
+    )?;
+    let bad_invocations: &[(&[&str], &str)] = &[
+        (
+            &["train", "--stage", "0", "--serve-fallback"],
+            "cannot combine --stage with --serve-fallback",
+        ),
+        (
+            &["train", "--solo", "--stage", "0"],
+            "solo training cannot use pipeline Partial/Fallback flags",
+        ),
+        (
+            &["train", "--stage", "1"],
+            "downstream partial stage 1 requires --run-plan",
+        ),
+        (
+            &["train", "--stage", "0", "--fallback-replica-bytes", "65536"],
+            "fallback_replica_bytes requires --serve-fallback",
+        ),
+        (
+            &["train", "--local", "2", "--local-roles", "stage=0,observer"],
+            "leaves stage 1 uncovered",
+        ),
+        (
+            &[
+                "train",
+                "--local",
+                "2",
+                "--local-roles",
+                "stage=0,stage=1,observer",
+            ],
+            "--local-roles count 3 != --local 2",
+        ),
+        (
+            &["train", "--local", "2", "--stage", "0"],
+            "direct role selectors",
+        ),
+    ];
+    for (args, expected_err) in bad_invocations {
+        let res = watchdog::run(
+            Command::new(BINARY).args(*args).arg("--config").arg(&cfg),
+            Duration::from_secs(10),
+        )?;
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            !res.status.success() && stderr.contains(expected_err),
+            "expected CLI rejection containing {:?} for {:?}, got stderr:\n{}",
+            expected_err,
+            args,
+            stderr
+        );
+    }
+    Ok(())
+}

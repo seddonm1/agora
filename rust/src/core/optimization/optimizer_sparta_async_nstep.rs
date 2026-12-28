@@ -9,10 +9,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tch::{Device, Kind, Tensor, nn};
 
-use crate::models::{
-    loss::DEFAULT_LOSS_CHUNK_TOKENS,
-    pipeline::{backward_pipeline_with_target_flag, validate_pipeline_stages},
-    stage::{LossOptions, StageModule},
+use crate::{
+    models::{
+        loss::DEFAULT_LOSS_CHUNK_TOKENS,
+        pipeline::{backward_pipeline_with_target_flag, validate_pipeline_stages},
+        spec::StageId,
+        stage::{LossOptions, StageModule},
+    },
+    net::protocol::pipeline::Summary,
 };
 
 #[cfg(feature = "test-hooks")]
@@ -221,6 +225,124 @@ pub(crate) fn checked_clip_and_step_multi_with_flag(
         }
     }
     result
+}
+
+/// Computes an overflow-safe gradient [`Summary`] over `vars` belonging to `stage_id`,
+/// verifying every expected parameter has a defined, shape-valid, device-matched, finite
+/// gradient in a single packed device-to-host transfer.
+pub(crate) fn inspect_vars_grad_summary(
+    stage_id: StageId,
+    vars: &[Tensor],
+    expected_param_tensors: usize,
+    expected_device: Device,
+) -> Result<Summary> {
+    ensure!(
+        vars.len() == expected_param_tensors && !vars.is_empty(),
+        "stage {stage_id} variable count {} != expected {expected_param_tensors}",
+        vars.len()
+    );
+    let _ng = tch::no_grad_guard();
+    let mut seen_ptrs = HashSet::with_capacity(vars.len());
+    let mut grads = Vec::with_capacity(vars.len());
+    let mut total_elems = 0u64;
+    for v in vars {
+        ensure!(
+            v.device() == expected_device,
+            "stage {stage_id} variable device {:?} != {expected_device:?}",
+            v.device()
+        );
+        ensure!(
+            seen_ptrs.insert(v.data_ptr() as usize),
+            "duplicate parameter variable on stage {stage_id}"
+        );
+        let g = v.grad();
+        ensure!(g.defined(), "missing gradient on stage {stage_id}");
+        ensure!(
+            g.size() == v.size() && g.device() == expected_device && g.kind() == Kind::Float,
+            "gradient shape/device/kind mismatch on stage {stage_id}"
+        );
+        total_elems = total_elems
+            .checked_add(u64::try_from(v.numel())?)
+            .context("stage parameter element count overflow")?;
+        grads.push(g);
+    }
+
+    let reduce =
+        |f: fn(&Tensor) -> Tensor| Tensor::stack(&grads.iter().map(f).collect::<Vec<_>>(), 0);
+    let all_ok = reduce(|g| g.isfinite().all()).all().to_kind(Kind::Float);
+    let m = reduce(|g| g.abs().max()).max();
+    let d = m.where_self(&m.gt(0.), &m.ones_like());
+    let sums = grads
+        .iter()
+        .map(|g| (g / &d).square().sum(Kind::Float))
+        .collect::<Vec<_>>();
+    let s = Tensor::stack(&sums, 0).sum(Kind::Float);
+    let status = Tensor::stack(&[all_ok, d, s], 0).f_to_device(Device::Cpu)?;
+    let v = Vec::<f32>::try_from(status)?;
+    ensure!(
+        v.len() == 3 && v[0] == 1.0 && v.iter().all(|x| x.is_finite()),
+        "non-finite gradient on stage {stage_id}"
+    );
+    let d_val = f64::from(v[1]);
+    let s_val = f64::from(v[2]);
+    let end = stage_id.checked_add(1).context("stage id overflow")?;
+    Summary::new(stage_id, end, total_elems, d_val, s_val)
+}
+
+/// Inspects a trainable stage optimizer's accumulated gradients without mutating them.
+pub(crate) fn inspect_stage_grad_summary(
+    stage_id: StageId,
+    opt: &nn::Optimizer,
+    expected_param_tensors: usize,
+    expected_device: Device,
+) -> Result<Summary> {
+    let vars = opt.trainable_variables();
+    inspect_vars_grad_summary(stage_id, &vars, expected_param_tensors, expected_device)
+}
+
+/// Scales all accumulated gradients of `opt` in-place under `no_grad` by verified `scale`
+/// in `(0, 1]`, checking that every scaled gradient remains finite.
+pub(crate) fn scale_stage_grads(opt: &mut nn::Optimizer, scale: f64) -> Result<()> {
+    ensure!(
+        scale.is_finite() && scale > 0.0 && scale <= 1.0,
+        "invalid gradient scale {scale}"
+    );
+    let _ng = tch::no_grad_guard();
+    let vars = opt.trainable_variables();
+    ensure!(!vars.is_empty(), "empty optimizer variable list");
+    let mut finites = Vec::with_capacity(vars.len());
+    for v in &vars {
+        let mut g = v.grad();
+        ensure!(g.defined(), "missing gradient during scale");
+        let _ = g.f_mul_scalar_(scale)?;
+        finites.push(g.isfinite().all());
+    }
+    let ok = Tensor::stack(&finites, 0)
+        .all()
+        .to_kind(Kind::Float)
+        .f_to_device(Device::Cpu)?
+        .f_double_value(&[])?;
+    ensure!(ok == 1.0, "non-finite scaled gradient");
+    Ok(())
+}
+
+/// Executes `opt.step()` once on already-scaled gradients, verifies all resulting trainable
+/// parameter values are finite, and clears gradients.
+pub(crate) fn step_scaled_stage(opt: &mut nn::Optimizer) -> Result<()> {
+    opt.step();
+    let ok = {
+        let _ng = tch::no_grad_guard();
+        let vars = opt.trainable_variables();
+        let finites: Vec<Tensor> = vars.iter().map(|v| v.isfinite().all()).collect();
+        Tensor::stack(&finites, 0)
+            .all()
+            .to_kind(Kind::Float)
+            .f_to_device(Device::Cpu)?
+            .f_double_value(&[])?
+    };
+    opt.zero_grad();
+    ensure!(ok == 1.0, "non-finite parameter after AdamW step");
+    Ok(())
 }
 
 #[cfg(test)]

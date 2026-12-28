@@ -18,6 +18,7 @@ mod transport;
 
 pub use iroh::RelayUrl;
 pub use protocol::boundary::BOUNDARY_ALPN;
+pub use protocol::pipeline::PIPELINE_ALPN;
 pub use relay::RelayServer;
 pub use transport::io;
 #[doc(inline)]
@@ -28,7 +29,8 @@ pub use transport::{
     TransferStats, Transport, TransportOptions, VerifiedDownload, VerifiedFull, shared_catalog,
 };
 pub(crate) use transport::{
-    FetchRetryKind, transport_backoff_sleep, transport_boundary_build, transport_fetch_error_kind,
+    FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall, pipeline as transport_pipeline,
+    transport_backoff_sleep, transport_boundary_build, transport_fetch_error_kind,
 };
 
 #[cfg(feature = "test-hooks")]

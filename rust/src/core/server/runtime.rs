@@ -212,7 +212,24 @@ impl TrainingConfig {
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        self.run_inner(model, None, opts, stop, report).await
+        self.run_inner(model, None, opts, stop, false, None, report)
+            .await
+    }
+
+    /// Runs an ordinary Full Trainer inside a mixed `--local-roles` group, bypassing the
+    /// standalone all-stage peer discovery wait and pausing at `start_gate` until the parent
+    /// supervisor confirms every mixed peer has started and registered its services.
+    #[doc(hidden)]
+    pub async fn run_mixed_full_with_stop<M: ModelSpec>(
+        self,
+        model: M,
+        opts: TrainOptions,
+        stop: CancellationToken,
+        start_gate: Arc<tokio::sync::Notify>,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        self.run_inner(model, None, opts, stop, true, Some(start_gate), report)
+            .await
     }
 
     /// Runs a prebound worker for `model` under the one-time local startup gate.
@@ -227,17 +244,22 @@ impl TrainingConfig {
             Some(worker),
             TrainOptions::default(),
             CancellationToken::new(),
+            false,
+            None,
             report,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_inner<M: ModelSpec>(
         self,
         model: M,
         mut local: Option<LocalWorker>,
         opts: TrainOptions,
         stop: CancellationToken,
+        skip_discovery_wait: bool,
+        start_gate: Option<Arc<tokio::sync::Notify>>,
         report: impl Fn(Progress),
     ) -> Result<()> {
         self.validate(&model)?;
@@ -361,6 +383,7 @@ impl TrainingConfig {
 
             let discovery_start = Instant::now();
             let mut stage_sessions: Vec<Arc<StageSession>> = Vec::new();
+            let mut pipe_pub: Option<super::partial::PipelinePublisher> = None;
             if let Some(t) = &network {
                 let startup_deadline = tokio::time::Instant::now() + self.startup_timeout;
                 let join_res: Result<()> = async {
@@ -385,22 +408,46 @@ impl TrainingConfig {
                     return Err(err);
                 }
 
+                // Advertise Full mesh contacts in `pipeline/<peer>` for S >= 2 (fallback=false).
+                let mut pipe_pub_guard = if stage_count >= 2 {
+                    Some(
+                        super::partial::PipelinePublisher::start(
+                            t.clone(),
+                            &identity,
+                            crate::net::protocol::pipeline_directory::ContactRole::Full,
+                            false,
+                            1,
+                            0,
+                            0,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+
                 let peers = match self.participation {
                     Participation::Create(n) => n,
                     _ => 2,
                 };
-                if local.is_none() {
+                if local.is_none() && matches!(self.participation, Participation::Create(_)) {
                     report(Progress::Invite {
                         ticket: stage_sessions[0].invite(),
                         peers,
                     });
                 }
-                let wait = if local.is_some() {
-                    self.startup_timeout
-                } else {
-                    self.timeout.min(Duration::from_secs(30))
-                };
-                wait_for_peers_all_stages(&stage_sessions, peers - 1, wait).await;
+                if !skip_discovery_wait {
+                    let wait = if local.is_some() {
+                        self.startup_timeout
+                    } else {
+                        self.timeout.min(Duration::from_secs(30))
+                    };
+                    wait_for_peers_all_stages(&stage_sessions, peers - 1, wait, &stop).await;
+                }
+                if let Some(p) = pipe_pub_guard.take() {
+                    // Move into outer scope via Option handled below.
+                    let _ = pipe_pub.insert(p);
+                }
             }
             let discovery_ms = discovery_start.elapsed().as_millis();
 
@@ -458,6 +505,11 @@ impl TrainingConfig {
                 timings: format!("{} discovery_ms={discovery_ms}", prepared.common.timings),
             });
 
+            let discovery_sessions = if start_gate.is_some() {
+                stage_sessions.clone()
+            } else {
+                Vec::new()
+            };
             let pairs: Vec<_> = stage_sessions
                 .into_iter()
                 .enumerate()
@@ -494,6 +546,27 @@ impl TrainingConfig {
             let mut steps = JoinSet::new();
 
             let train = async {
+                if let Some(gate) = start_gate.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = gate.notified() => {}
+                    }
+                    // After the mixed start barrier fires, REQUIRE every hosted stage to observe
+                    // at least one live remote trainer in its ProgressTable before stepping (fail
+                    // closed on timeout or terminal StageHealth::Failed).
+                    let req_res = require_peers_all_stages(
+                        &discovery_sessions,
+                        1,
+                        self.startup_timeout,
+                        &stop,
+                    )
+                    .await;
+                    drop(discovery_sessions);
+                    req_res?;
+                } else {
+                    drop(discovery_sessions);
+                }
                 if let Some(w) = local.as_mut() {
                     let my_id = id.unwrap();
                     let expected_cohort = cohort.as_ref().unwrap();
@@ -632,6 +705,9 @@ impl TrainingConfig {
             .await;
 
             steps.shutdown().await;
+            if let Some(p) = pipe_pub.take() {
+                p.close().await;
+            }
             owned_sessions = coordinator.close().await;
             tokio::task::spawn_blocking(move || drop(feeder)).await?;
             train
@@ -666,10 +742,70 @@ impl TrainingConfig {
     }
 }
 
+/// Fail-closed mixed-local discovery wait: requires every stage in `sessions` to observe
+/// at least `min` live remote trainers before returning `Ok(())`, ignoring transient retries
+/// and returning an error on terminal failure or startup timeout.
+async fn require_peers_all_stages(
+    sessions: &[Arc<StageSession>],
+    min: usize,
+    wait: Duration,
+    stop: &CancellationToken,
+) -> Result<()> {
+    if min == 0 || sessions.is_empty() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut watches: Vec<_> = sessions.iter().map(|s| s.subscribe_changes()).collect();
+    let res = tokio::time::timeout_at(deadline, async {
+        loop {
+            for w in &mut watches {
+                w.mark_unchanged();
+            }
+            ensure!(!stop.is_cancelled(), "mixed startup discovery cancelled");
+            for s in sessions {
+                ensure!(
+                    s.health() != crate::net::StageHealth::Failed,
+                    "stage discovery failed terminally during mixed startup"
+                );
+            }
+            if sessions.iter().all(|s| s.live_remote_trainers() >= min) {
+                return Ok(());
+            }
+            let mut any_wake = futures_util::stream::FuturesUnordered::new();
+            for w in &mut watches {
+                any_wake.push(w.changed());
+            }
+            use futures_util::StreamExt;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => anyhow::bail!("mixed startup discovery cancelled"),
+                maybe = any_wake.next() => {
+                    if !matches!(maybe, Some(Ok(()))) {
+                        anyhow::bail!("stage discovery watch closed during mixed startup");
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => anyhow::bail!(
+            "timed out waiting for at least {min} live remote trainer(s) on all {} stages",
+            sessions.len()
+        ),
+    }
+}
+
 /// Waits up to a single shared `wait` budget for all stages `0..S` to observe at least `min`
 /// remote trainers simultaneously.
-async fn wait_for_peers_all_stages(sessions: &[Arc<StageSession>], min: usize, wait: Duration) {
-    if min == 0 || sessions.is_empty() {
+async fn wait_for_peers_all_stages(
+    sessions: &[Arc<StageSession>],
+    min: usize,
+    wait: Duration,
+    stop: &CancellationToken,
+) {
+    if min == 0 || sessions.is_empty() || stop.is_cancelled() {
         return;
     }
     let deadline = tokio::time::Instant::now() + wait;
@@ -679,7 +815,8 @@ async fn wait_for_peers_all_stages(sessions: &[Arc<StageSession>], min: usize, w
             for w in &mut watches {
                 w.mark_unchanged();
             }
-            if sessions.iter().all(|s| s.live_remote_trainers() >= min)
+            if stop.is_cancelled()
+                || sessions.iter().all(|s| s.live_remote_trainers() >= min)
                 || sessions.iter().any(|s| s.degraded())
             {
                 break;
@@ -689,7 +826,11 @@ async fn wait_for_peers_all_stages(sessions: &[Arc<StageSession>], min: usize, w
                 any_wake.push(w.changed());
             }
             use futures_util::StreamExt;
-            let _ = any_wake.next().await;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                _ = any_wake.next() => {}
+            }
         }
     })
     .await;

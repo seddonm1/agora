@@ -1631,3 +1631,395 @@ async fn live_two_stage_embedded_relay_and_boundary() -> Result<()> {
     drop(rebound);
     Ok(())
 }
+
+/// Phase 3 Live Iroh: S=2 Partial Trainers (`stage 0` + `stage 1`) + CPU Full Observer
+/// train end-to-end over real loopback QUIC, reduce cross-entropy loss, exchange real SPARTA
+/// rounds on both stages, publish a verified Observer checkpoint, and bootstrap a late-joining
+/// `stage 1` Partial Trainer via `agora/boundary/2` (`LoadScope::Stage(1)`).
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()> {
+    use agora_server::{
+        core::{
+            BootstrapFromObserver, ObserverConfig, Participation, PipelineOptions, PipelineRole,
+            Progress, RunPlanV1, TrainOptions, TrainingConfig, server::device::DevicePolicy,
+        },
+        models::{
+            spec::{ModelSpec, Split},
+            toy::ToyCausalLm,
+        },
+        net::{
+            Invite,
+            protocol::{PeerId, sentinel::SentinelConfig},
+        },
+    };
+    use parquet::basic::Compression;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, _) = ToyCausalLm::create_fixture(&model_dir)?;
+    let data = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(&data, "root", false, &rows, 64, Compression::UNCOMPRESSED)?;
+    let plan_path = dir.path().join("run.json");
+
+    let base_cfg = |out: std::path::PathBuf, steps: usize, part: Participation| TrainingConfig {
+        device: DevicePolicy::Cpu,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: part,
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: data.clone(),
+        out,
+        steps,
+        sync_every: 4,
+        batch: 4,
+        context: 8,
+        threads: 1,
+        lr: 0.01,
+        timeout: Duration::from_secs(20),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 0,
+        sentinel: SentinelConfig::default(),
+    };
+
+    // 1. Start Stage 0 driver first to write verified RunPlanV1 and emit the private invite.
+    // Wait — start Stage 0 ONLY after writing plan so Observer can create the seed group first!
+    let plan_cfg = base_cfg(dir.path().join("out-plan"), 16, Participation::Create(1));
+    let plan_identity = agora_server::core::server::descriptor::build_run_identity(
+        &toy,
+        &plan_cfg.split,
+        agora_server::core::RunInputs::from_training(&plan_cfg)?,
+        agora_server::data::CorpusIndex::inspect(&data)?.corpus_id(),
+        toy.metadata()?.base_weights_sha256,
+        plan_cfg.timeout,
+    )?;
+    let plan: RunPlanV1 = plan_identity.plan.clone();
+    std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
+
+    // 2. Spawn CPU Full Observer as group creator (`Create(1)`).
+    let (inv_tx, inv_rx) = tokio::sync::oneshot::channel::<String>();
+    let inv_tx = Arc::new(std::sync::Mutex::new(Some(inv_tx)));
+    let (obs_peer_tx, obs_peer_rx) = tokio::sync::oneshot::channel::<PeerId>();
+    let obs_peer_tx = Arc::new(std::sync::Mutex::new(Some(obs_peer_tx)));
+    let (snap_tx, snap_rx) = tokio::sync::oneshot::channel::<[u8; 32]>();
+    let snap_tx = Arc::new(std::sync::Mutex::new(Some(snap_tx)));
+    let obs_stop = CancellationToken::new();
+    let obs_stop_t = obs_stop.clone();
+    let toy_obs = toy.clone();
+    let obs_cfg = ObserverConfig {
+        plan: plan.clone(),
+        model_dir: model_dir.clone(),
+        weights: None,
+        out: dir.path().join("out-obs"),
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        sentinel: SentinelConfig::default(),
+        threads: 1,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        bootstrap_from_observer: None,
+        snapshot_interval: Duration::from_secs(1),
+        save_interval: None,
+        serve_checkpoints: true,
+    };
+    let obs_handle = tokio::spawn(async move {
+        obs_cfg
+            .run(toy_obs, obs_stop_t, move |ev| match ev {
+                Progress::Invite { ticket, .. } => {
+                    if let Some(tx) = inv_tx.lock().unwrap().take() {
+                        let _ = tx.send(ticket);
+                    }
+                }
+                Progress::ObserverStarted { peer, .. } => {
+                    if let Some(tx) = obs_peer_tx.lock().unwrap().take() {
+                        let _ = tx.send(peer);
+                    }
+                }
+                Progress::SnapshotPublished {
+                    snapshot_id, stamp, ..
+                } => {
+                    if stamp.stages.iter().all(|s| s.stage_round >= 1)
+                        && let Some(tx) = snap_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(snapshot_id);
+                    }
+                }
+                _ => {}
+            })
+            .await
+    });
+
+    let ticket = timeout(Duration::from_secs(15), inv_rx).await??;
+    let obs_peer = timeout(Duration::from_secs(15), obs_peer_rx).await??;
+    let invite = Invite::parse(&ticket)?;
+
+    // 3. Spawn Stage 1 Partial Trainer joining the Observer.
+    let (s1_ready_tx, s1_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let s1_ready_tx = Arc::new(std::sync::Mutex::new(Some(s1_ready_tx)));
+    let s1_stop = CancellationToken::new();
+    let s1_stop_t = s1_stop.clone();
+    let toy_s1 = toy.clone();
+    let s1_events = Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+    let s1_events_c = s1_events.clone();
+    let s1_cfg = base_cfg(
+        dir.path().join("out-s1"),
+        100,
+        Participation::Join(invite.clone()),
+    );
+    let mut s1_opts = PipelineOptions::for_role(PipelineRole::Partial(1));
+    s1_opts.plan = Some(plan.clone());
+    s1_opts.microbatches = 2;
+    s1_opts.max_inflight_microbatches = 2;
+    let s1_handle = tokio::spawn(async move {
+        s1_cfg
+            .run_pipeline_with_stop(
+                toy_s1,
+                TrainOptions::default(),
+                s1_opts,
+                s1_stop_t,
+                move |ev| {
+                    if matches!(ev, Progress::PartialStarted { .. })
+                        && let Some(tx) = s1_ready_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    s1_events_c.lock().unwrap().push(ev);
+                },
+            )
+            .await
+    });
+    timeout(Duration::from_secs(15), s1_ready_rx).await??;
+
+    // 4. Run Stage 0 Partial Driver for 16 steps (sync_every=4 -> real SPARTA rounds + loss drop!).
+    let s0_events = Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+    let s0_events_c = s0_events.clone();
+    let s0_stop = CancellationToken::new();
+    let s0_cfg = base_cfg(
+        dir.path().join("out-s0"),
+        16,
+        Participation::Join(invite.clone()),
+    );
+    let mut s0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    s0_opts.plan = Some(plan.clone());
+    s0_opts.microbatches = 2;
+    s0_opts.max_inflight_microbatches = 2;
+    timeout(
+        Duration::from_secs(90),
+        s0_cfg.run_pipeline_with_stop(
+            toy.clone(),
+            TrainOptions::default(),
+            s0_opts,
+            s0_stop,
+            move |ev| {
+                s0_events_c.lock().unwrap().push(ev);
+            },
+        ),
+    )
+    .await??;
+
+    // Verify Stage 0 completed 16 steps with declining loss and saved its stage-0 checkpoint!
+    let s0_log = s0_events.lock().unwrap().clone();
+    let losses: Vec<f64> = s0_log
+        .iter()
+        .filter_map(|e| match e {
+            Progress::PipelineReport { mean_loss, .. } => *mean_loss,
+            _ => None,
+        })
+        .collect();
+    assert!(
+        losses.len() >= 2,
+        "expected multiple pipeline reports: {losses:?}"
+    );
+    assert!(
+        *losses.last().unwrap() < losses[0] - 0.05,
+        "expected declining CE loss on live S=2 Partial chain: {losses:?}"
+    );
+    assert!(
+        s0_log
+            .iter()
+            .any(|e| matches!(e, Progress::Saved(p, _) if p.is_file())),
+        "expected stage-0 checkpoint saved"
+    );
+
+    // 5. Wait for Observer to publish a snapshot with stage_round >= 1 on BOTH stages, then
+    //    bootstrap a late-joining Stage 1 Partial Trainer via `agora/boundary/2` (`LoadScope::Stage(1)`)!
+    let snap_id = timeout(Duration::from_secs(30), snap_rx).await??;
+    let late_stop = CancellationToken::new();
+    let late_stop_t = late_stop.clone();
+    let late_booted = Arc::new(std::sync::Mutex::new(None::<(u16, u64, u64)>));
+    let late_booted_c = late_booted.clone();
+    let (late_done_tx, late_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let late_done_tx = Arc::new(std::sync::Mutex::new(Some(late_done_tx)));
+    let late_cfg = base_cfg(
+        dir.path().join("out-late-s1"),
+        100,
+        Participation::Join(invite),
+    );
+    let mut late_opts = PipelineOptions::for_role(PipelineRole::Partial(1));
+    late_opts.plan = Some(plan);
+    let late_train_opts = TrainOptions {
+        write_run_plan: None,
+        bootstrap_from_observer: Some(BootstrapFromObserver {
+            peer: obs_peer,
+            snapshot_id: Some(snap_id),
+            timeout: Duration::from_secs(20),
+            min_stage_rounds: Some(vec![1, 1]),
+        }),
+    };
+    let late_handle = tokio::spawn(async move {
+        late_cfg
+            .run_pipeline_with_stop(toy, late_train_opts, late_opts, late_stop_t, move |ev| {
+                if let Progress::StageBootstrapped {
+                    stage_id,
+                    stage_round,
+                    owner_version,
+                    ..
+                } = ev
+                {
+                    *late_booted_c.lock().unwrap() = Some((stage_id, stage_round, owner_version));
+                }
+                if matches!(ev, Progress::PartialStarted { .. })
+                    && let Some(tx) = late_done_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+            })
+            .await
+    });
+    timeout(Duration::from_secs(25), late_done_rx).await??;
+    let booted = late_booted
+        .lock()
+        .unwrap()
+        .expect("late stage-1 Partial must emit StageBootstrapped");
+    assert_eq!(booted.0, 1);
+    assert!(booted.1 >= 1, "expected installed stage_round >= 1");
+
+    // Clean cooperative shutdown of late joiner, stage-1 worker, and Observer!
+    late_stop.cancel();
+    s1_stop.cancel();
+    obs_stop.cancel();
+    timeout(Duration::from_secs(20), late_handle).await???;
+    timeout(Duration::from_secs(20), s1_handle).await???;
+    timeout(Duration::from_secs(20), obs_handle).await???;
+    Ok(())
+}
+
+/// Phase 3 Live Iroh: Partial Trainer (`stage 0`) + opted-in Full Trainer (`--serve-fallback`)
+/// train concurrently over real loopback QUIC on S=2.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_partial_full_fallback_end_to_end() -> Result<()> {
+    use agora_server::{
+        core::{
+            Participation, PipelineOptions, PipelineRole, Progress, TrainOptions, TrainingConfig,
+            server::device::DevicePolicy,
+        },
+        models::{spec::Split, toy::ToyCausalLm},
+        net::{Invite, protocol::sentinel::SentinelConfig},
+    };
+    use parquet::basic::Compression;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, _) = ToyCausalLm::create_fixture(&model_dir)?;
+    let data = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(&data, "root", false, &rows, 64, Compression::UNCOMPRESSED)?;
+
+    let make_cfg = |out: std::path::PathBuf, steps: usize, part: Participation| TrainingConfig {
+        device: DevicePolicy::Cpu,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: part,
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: data.clone(),
+        out,
+        steps,
+        sync_every: 4,
+        batch: 4,
+        context: 8,
+        threads: 1,
+        lr: 0.01,
+        timeout: Duration::from_secs(20),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 0,
+        sentinel: SentinelConfig::default(),
+    };
+
+    // Start opted-in Full Fallback Trainer as seed (`Create(1)`), running 24 local steps so it
+    // stays live and refills fallback quota while Partial 0 completes 4 steps!
+    let (inv_tx, inv_rx) = tokio::sync::oneshot::channel::<String>();
+    let inv_tx = Arc::new(std::sync::Mutex::new(Some(inv_tx)));
+    let fb_stop = CancellationToken::new();
+    let fb_stop_t = fb_stop.clone();
+    let toy_fb = toy.clone();
+    let fb_cfg = make_cfg(dir.path().join("out-fb"), 16, Participation::Create(1));
+    let mut fb_opts = PipelineOptions::for_role(PipelineRole::FullFallback);
+    fb_opts.idle_drain_until_stop = true;
+    let fb_handle = tokio::spawn(async move {
+        fb_cfg
+            .run_pipeline_with_stop(
+                toy_fb,
+                TrainOptions::default(),
+                fb_opts,
+                fb_stop_t,
+                move |ev| {
+                    if let Progress::Invite { ticket, .. } = ev
+                        && let Some(tx) = inv_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(ticket);
+                    }
+                },
+            )
+            .await
+    });
+
+    let ticket = timeout(Duration::from_secs(15), inv_rx).await??;
+    let invite = Invite::parse(&ticket)?;
+
+    let p0_events = Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+    let p0_events_c = p0_events.clone();
+    let p0_cfg = make_cfg(dir.path().join("out-p0"), 4, Participation::Join(invite));
+    let p0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    timeout(
+        Duration::from_secs(60),
+        p0_cfg.run_pipeline_with_stop(
+            toy,
+            TrainOptions::default(),
+            p0_opts,
+            CancellationToken::new(),
+            move |ev| {
+                p0_events_c.lock().unwrap().push(ev);
+            },
+        ),
+    )
+    .await??;
+
+    assert!(
+        p0_events.lock().unwrap().iter().any(
+            |e| matches!(e, Progress::PartialReport { step, final_report: true, .. } if *step >= 4)
+        ),
+        "Partial 0 must complete 4 steps via Full fallback"
+    );
+
+    fb_stop.cancel();
+    timeout(Duration::from_secs(20), fb_handle).await???;
+    Ok(())
+}

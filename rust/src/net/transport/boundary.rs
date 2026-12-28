@@ -164,6 +164,38 @@ pub struct VerifiedFull {
     pub set: ValidatedBoundarySet,
 }
 
+/// Completely verified single-stage boundary download preserving full image stamp and
+/// expected identity for transactional Partial Trainer startup installation (ADR 008 §2).
+pub(crate) struct VerifiedStageInstall {
+    pub(crate) identity: Arc<ExpectedBoundary>,
+    pub(crate) source: PeerId,
+    pub(crate) snapshot_id: Digest,
+    pub(crate) image: ImageStamp,
+    pub(crate) selected: StageId,
+    pub(crate) stage: ValidatedBoundary,
+}
+
+/// Internal rich download result preserving full verified image metadata for both scopes.
+pub(crate) enum VerifiedDownloadRich {
+    Full(VerifiedFull),
+    Stage(VerifiedStageInstall),
+}
+
+impl VerifiedDownloadRich {
+    /// Projects into the public [`VerifiedDownload`] representation.
+    pub(crate) fn into_public(self) -> VerifiedDownload {
+        match self {
+            Self::Full(f) => VerifiedDownload::Full(f),
+            Self::Stage(s) => VerifiedDownload::Stage {
+                source: s.source,
+                snapshot_id: s.snapshot_id,
+                stamp: s.image.stages[usize::from(s.selected)],
+                stage: s.stage,
+            },
+        }
+    }
+}
+
 /// Result of a verified `agora/boundary/2` download (`Full` or single `Stage`).
 pub enum VerifiedDownload {
     /// Full `0..S` verified stage set.
@@ -924,6 +956,21 @@ pub(crate) async fn fetch<N: BoundaryNet, D: BoundaryIo>(
     scope: LoadScope,
     deadline: Instant,
 ) -> std::result::Result<VerifiedDownload, FetchAttemptError> {
+    fetch_rich(net, io, expected, pin, scope, deadline)
+        .await
+        .map(VerifiedDownloadRich::into_public)
+}
+
+/// Internal rich fetch preserving full [`ImageStamp`] and [`ExpectedBoundary`] for both
+/// `Full` and single-stage Partial startup installation.
+pub(crate) async fn fetch_rich<N: BoundaryNet, D: BoundaryIo>(
+    net: &N,
+    io: &D,
+    expected: Arc<ExpectedBoundary>,
+    pin: &SelectedSnapshot,
+    scope: LoadScope,
+    deadline: Instant,
+) -> std::result::Result<VerifiedDownloadRich, FetchAttemptError> {
     let server = pin.peer();
     let limits = *net.boundary_limits();
     let stop = net.boundary_stop();
@@ -1406,7 +1453,7 @@ pub(crate) async fn fetch<N: BoundaryNet, D: BoundaryIo>(
                         })
                         .collect();
                     let set = BoundaryReader::read_all(&expected_manifest, readers)?;
-                    Ok(VerifiedDownload::Full(VerifiedFull {
+                    Ok(VerifiedDownloadRich::Full(VerifiedFull {
                         identity: expected,
                         source: server,
                         snapshot_id,
@@ -1426,12 +1473,14 @@ pub(crate) async fn fetch<N: BoundaryNet, D: BoundaryIo>(
                         &expected_manifest.stages[usize::from(k)],
                         reader,
                     )?;
-                    Ok(VerifiedDownload::Stage {
+                    Ok(VerifiedDownloadRich::Stage(VerifiedStageInstall {
+                        identity: expected,
                         source: server,
                         snapshot_id,
-                        stamp: stamp.stages[usize::from(k)],
+                        image: stamp,
+                        selected: k,
                         stage,
-                    })
+                    }))
                 }
             }
         })

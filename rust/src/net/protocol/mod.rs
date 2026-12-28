@@ -12,12 +12,18 @@
 //! - [`ledger`]: Post-SENTINEL attested contribution ledger CRDT.
 //! - [`observer`]: Authenticated `observer/<peer>` directory CRDT.
 //! - [`boundary`]: Authenticated `agora/boundary/2` checkpoint request/reply protocol.
+//! - [`pipeline`]: Authenticated `agora/pipeline/1` forward/backward/commit protocol.
+//! - [`pipeline_directory`]: Authenticated `pipeline/<peer>` directory CRDT and route ranking.
+//! - [`pipeline_sentinel`]: Pipeline SENTINEL activation/gradient anomaly gating.
 
 pub mod all_reduce;
 pub mod boundary;
 pub mod ledger;
 pub mod matchmaking;
 pub mod observer;
+pub mod pipeline;
+pub mod pipeline_directory;
+pub mod pipeline_sentinel;
 pub mod progress;
 pub mod scheduling;
 pub mod sentinel;

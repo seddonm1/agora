@@ -170,5 +170,117 @@ pub(super) fn report(event: Progress) {
         }
         Progress::Leaving(n) => println!("leaving step={n}"),
         Progress::Saved(path, ms) => println!("checkpoint={} save_ms={ms}", path.display()),
+        Progress::PartialStarted {
+            role,
+            peer,
+            run,
+            pipeline_digest,
+            stages,
+            stage_id,
+            layout,
+            device,
+            parameters,
+            owner_version,
+            stage_stamp,
+            live_stage_normals,
+            max_active_leases,
+            max_activation_bytes,
+            documents,
+            timings,
+        } => {
+            let docs = documents.map_or_else(|| "none".into(), |d| d.to_string());
+            println!(
+                "role={role} peer={} run={} pipeline={} stages={stages} stage={stage_id} layout={} device={device} params={parameters} owner_version={owner_version} stage_round={} param_version={} live_normals={live_stage_normals} max_leases={max_active_leases} max_act_bytes={max_activation_bytes} documents={docs} {timings}",
+                hex(&peer),
+                hex(&run),
+                hex(&pipeline_digest),
+                hex(&layout),
+                stage_stamp.stage_round,
+                stage_stamp.param_version,
+            )
+        }
+        Progress::StageBootstrapped {
+            source,
+            snapshot_id,
+            stage_id,
+            stage_round,
+            param_version,
+            owner_version,
+        } => println!(
+            "stage_bootstrapped=true source={} snapshot_id={} stage={stage_id} stage_round={stage_round} param_version={param_version} owner_version={owner_version}",
+            hex(&source),
+            hex(&snapshot_id),
+        ),
+        Progress::PipelineReport {
+            role,
+            step,
+            attempts,
+            prepared,
+            local_commits,
+            confirmed_chains,
+            unknown_decisions,
+            aborts,
+            micros,
+            window,
+            tokens_per_second,
+            mean_loss,
+            forward_bytes,
+            backward_bytes,
+        } => {
+            let loss = mean_loss.map_or_else(|| "none".into(), |v| format!("{v:.8}"));
+            println!(
+                "pipeline_report=true role={role} step={step} attempts={attempts} prepared={prepared} local_commits={local_commits} confirmed={confirmed_chains} unknown={unknown_decisions} aborts={aborts} micros={micros} window={window} tokens/s={tokens_per_second:.3} loss={loss} fwd_bytes={forward_bytes} bwd_bytes={backward_bytes}"
+            )
+        }
+        Progress::PipelineHealth {
+            active_leases,
+            peak_leases,
+            active_bytes,
+            peak_bytes,
+            ttl_evictions,
+            cancellations,
+            replay_mismatches,
+            sentinel_rejected_forward,
+            sentinel_rejected_backward,
+            sentinel_strikes,
+            sentinel_votes,
+        } => println!(
+            "pipeline_health=true active_leases={active_leases} peak_leases={peak_leases} active_bytes={active_bytes} peak_bytes={peak_bytes} ttl_evictions={ttl_evictions} cancellations={cancellations} replay_mismatches={replay_mismatches} sentinel_rej_fwd={sentinel_rejected_forward} sentinel_rej_bwd={sentinel_rejected_backward} sentinel_strikes={sentinel_strikes} sentinel_votes={sentinel_votes}"
+        ),
+        Progress::PartialReport {
+            peer,
+            stage_id,
+            step,
+            owner_version,
+            param_version,
+            stage_round,
+            credit_tokens,
+            attempts,
+            applied,
+            exchanges,
+            sent,
+            raw,
+            train_loss,
+            final_report,
+        } => {
+            let loss = train_loss.map_or_else(|| "none".into(), |v| format!("{v:.8}"));
+            println!(
+                "partial_report=true peer={peer} stage={stage_id} step={step} owner_version={owner_version} param_version={param_version} stage_round={stage_round} credit_tokens={credit_tokens} attempts={attempts} applied={applied} exchanges={exchanges} payload_bytes={sent} raw_fp32_bytes={raw} train_loss={loss} final={final_report}"
+            )
+        }
+        Progress::PipelineAttemptTerminal {
+            attempt_seq,
+            local_updated,
+            applied_delivered,
+            commit_unknown,
+            ..
+        } => {
+            if commit_unknown || !applied_delivered {
+                println!(
+                    "pipeline_outcome_warning=true attempt_seq={attempt_seq} local_updated={local_updated} applied_delivered={applied_delivered} commit_unknown={commit_unknown}"
+                );
+            }
+        }
+        Progress::LocalTrainingDone { .. } => {}
     }
 }

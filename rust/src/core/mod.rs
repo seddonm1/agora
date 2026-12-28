@@ -12,6 +12,7 @@ pub use server::{
     bootstrap::BootstrapFromObserver,
     descriptor::{RunIdentity, RunInputs, RunPlanV1},
     observer::ObserverConfig,
+    partial::{PipelineOptions, PipelineRole},
     runtime::{Participation, TrainOptions, TrainingConfig},
 };
 
@@ -35,6 +36,8 @@ pub mod server {
     pub mod device;
     pub mod observer;
     pub(crate) mod owner;
+    pub mod partial;
     pub mod runtime;
     pub(crate) mod snapshot;
+    pub(crate) mod stage_worker;
 }

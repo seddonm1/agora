@@ -219,6 +219,21 @@ pub fn encode_into(values: &[f32], codec: WireCodec, dst: &mut Vec<u8>) -> Resul
     }
     Ok(())
 }
+/// Appends one canonical `WireCodec::Raw(WirePrecision::Fp32)` frame directly onto `dst`
+/// without clearing or creating a secondary framing buffer (ADR 008 §10, P1-30).
+pub fn append_raw_fp32(values: &[f32], dst: &mut Vec<u8>) -> Result<usize> {
+    let n = values.len();
+    let frame_len = encoded_bound(n, WireCodec::Raw(WirePrecision::Fp32))?;
+    dst.push(flags(WireCodec::Raw(WirePrecision::Fp32)));
+    dst.extend_from_slice(&(n as u32).to_le_bytes());
+    dst.extend_from_slice(&0u32.to_le_bytes());
+    for &x in values {
+        ensure!(x.is_finite(), "non-finite float in raw FP32 append");
+        dst.extend_from_slice(&x.to_le_bytes());
+    }
+    Ok(frame_len)
+}
+
 /// Validates all size and encoding bindings before allocating a body.
 pub fn validate_header(header: &[u8], size: usize, n: usize, codec: WireCodec) -> Result<usize> {
     ensure!(
@@ -261,6 +276,21 @@ pub fn decode(frame: &[u8], n: usize, codec: WireCodec) -> Result<Vec<f32>> {
     decode_into(frame, n, codec, &mut dst)?;
     Ok(dst)
 }
+/// Decodes a `WireCodec::Raw(WirePrecision::Fp32)` frame directly into a preallocated
+/// destination slice, checking flag byte `6`, `exp_len == 0`, exact count/length, and
+/// rejecting any NaN or infinite scalar while preserving `-0.0` and subnormals.
+pub fn decode_raw_fp32_into_slice(frame: &[u8], dst: &mut [f32]) -> Result<()> {
+    let n = dst.len();
+    let e = validate_header(frame, frame.len(), n, WireCodec::Raw(WirePrecision::Fp32))?;
+    ensure!(e == 0, "raw FP32 frame must have zero exponent length");
+    for (slot, bytes) in dst.iter_mut().zip(frame[9..].as_chunks::<4>().0) {
+        let x = f32::from_le_bytes(*bytes);
+        ensure!(x.is_finite(), "nonfinite raw FP32 value");
+        *slot = x;
+    }
+    Ok(())
+}
+
 /// Decodes into an exclusively held destination, checking every scalar.
 pub fn decode_into(frame: &[u8], n: usize, codec: WireCodec, dst: &mut Vec<f32>) -> Result<()> {
     let e = validate_header(frame, frame.len(), n, codec)?;

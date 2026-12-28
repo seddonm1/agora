@@ -46,6 +46,10 @@ use crate::net::protocol::{
         DocOrder, MAX_DIRECTORY_ENTRIES, MAX_OBSERVER_ENTRY_BYTES, ObserverFact, ObserverRecordV1,
         decode_observer, encode_observer, observer_key, parse_observer_key,
     },
+    pipeline_directory::{
+        MAX_PIPELINE_DIRECTORY_ENTRIES, PipelineFact, PipelineRecordV1, decode_pipeline_record,
+        encode_pipeline_record, parse_pipeline_key, pipeline_key,
+    },
     sentinel::Accusation,
 };
 
@@ -61,6 +65,7 @@ pub(super) enum OrgFact {
     Receipt(WorkReceipt),
     Attestation(ReceiptAttestation),
     Observer(Box<ObserverFact>),
+    Pipeline(Box<PipelineFact>),
 }
 
 /// Outbound write command handled by [`run_org_doc`].
@@ -69,6 +74,12 @@ pub(super) enum OrgWrite {
     FireAndForget(Vec<u8>, Vec<u8>),
     /// Acknowledged latest-value publication for `observer/<local>` returning its [`DocOrder`].
     Observer {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        reply: oneshot::Sender<Result<DocOrder>>,
+    },
+    /// Acknowledged latest-value publication for `pipeline/<local>` returning its [`DocOrder`].
+    Pipeline {
         key: Vec<u8>,
         value: Vec<u8>,
         reply: oneshot::Sender<Result<DocOrder>>,
@@ -135,6 +146,41 @@ pub(super) fn encode_attestation(att: &ReceiptAttestation) -> Result<(Vec<u8>, V
 /// Encodes an [`ObserverRecordV1`] into `(key, value)` for `iroh-docs`.
 pub(super) fn encode_observer_entry(record: &ObserverRecordV1) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((observer_key(&record.peer), encode_observer(record)?))
+}
+
+/// Encodes a [`PipelineRecordV1`] into `(key, value)` for `iroh-docs`.
+pub(super) fn encode_pipeline_entry(record: &PipelineRecordV1) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((pipeline_key(&record.peer), encode_pipeline_record(record)?))
+}
+
+/// Validates an online pipeline record's embedded `EndpointTicket` against its peer identity
+/// and the local endpoint's relay/loopback scope policy.
+pub(super) fn validate_pipeline_ticket(
+    record: &PipelineRecordV1,
+    allow_relay: bool,
+) -> Result<Option<iroh::EndpointAddr>> {
+    if !record.online {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&record.address)?;
+    ensure!(!text.contains("agora4."), "pipeline ticket contains invite");
+    let ticket: EndpointTicket = text.parse()?;
+    let canonical = ticket.to_string();
+    ensure!(
+        canonical.as_bytes() == record.address.as_slice(),
+        "noncanonical pipeline EndpointTicket"
+    );
+    let addr = ticket.endpoint_addr().clone();
+    ensure!(
+        *addr.id.as_bytes() == record.peer,
+        "pipeline ticket EndpointId disagrees with record peer"
+    );
+    super::Invite {
+        key: [0; 32],
+        seeds: vec![addr.clone()],
+    }
+    .validate_scope(allow_relay)?;
+    Ok(Some(addr))
 }
 
 /// Validates a serving observer's embedded `EndpointTicket` against its peer identity
@@ -219,6 +265,19 @@ pub(super) fn decode_org_entry_with_order(
             return None;
         }
         Some(OrgFact::Observer(Box::new(ObserverFact { order, record })))
+    } else if key.starts_with(b"pipeline/") {
+        let key_peer = parse_pipeline_key(key).ok()?;
+        if &key_peer != author {
+            return None;
+        }
+        let record = decode_pipeline_record(value).ok()?;
+        if &record.peer != author {
+            return None;
+        }
+        if validate_pipeline_ticket(&record, allow_relay).is_err() {
+            return None;
+        }
+        Some(OrgFact::Pipeline(Box::new(PipelineFact { order, record })))
     } else {
         None
     }
@@ -264,6 +323,7 @@ pub(super) async fn open_org_doc(
         FilterKind::Prefix(Bytes::from_static(b"receipt/")),
         FilterKind::Prefix(Bytes::from_static(b"attest/")),
         FilterKind::Prefix(Bytes::from_static(b"observer/")),
+        FilterKind::Prefix(Bytes::from_static(b"pipeline/")),
     ]))
     .await?;
 
@@ -284,15 +344,16 @@ async fn read_bounded_blob(
     blobs: &iroh_blobs::api::Store,
     hash: Hash,
     expected_len: u64,
+    max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    if expected_len > MAX_ORG_ENTRY_BYTES {
+    if expected_len > max_bytes {
         return None;
     }
-    // Stream at most MAX_ORG_ENTRY_BYTES + 1 bytes instead of unbounded get_bytes (P0.10).
-    let mut reader = blobs.blobs().reader(hash).take(MAX_ORG_ENTRY_BYTES + 1);
+    // Stream at most max_bytes + 1 bytes instead of unbounded get_bytes (P0.10, P2-5).
+    let mut reader = blobs.blobs().reader(hash).take(max_bytes + 1);
     let mut bytes = Vec::with_capacity(expected_len as usize);
     reader.read_to_end(&mut bytes).await.ok()?;
-    if bytes.len() as u64 != expected_len || bytes.len() as u64 > MAX_ORG_ENTRY_BYTES {
+    if bytes.len() as u64 != expected_len || bytes.len() as u64 > max_bytes {
         return None;
     }
     if iroh_blobs::Hash::new(&bytes) != hash {
@@ -320,11 +381,27 @@ fn record_observer_order(
     }
 }
 
+fn record_pipeline_order(
+    pipeline_orders: &mut BTreeMap<PeerId, DocOrder>,
+    peer: PeerId,
+    order: DocOrder,
+) {
+    pipeline_orders.insert(peer, order);
+    while pipeline_orders.len() > MAX_PIPELINE_DIRECTORY_ENTRIES {
+        if let Some(&highest) = pipeline_orders.keys().next_back() {
+            pipeline_orders.remove(&highest);
+        } else {
+            break;
+        }
+    }
+}
+
 async fn ingest_entry(
     inner: &super::TransportInner,
     blobs: &iroh_blobs::api::Store,
     ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
     observer_orders: &mut BTreeMap<PeerId, DocOrder>,
+    pipeline_orders: &mut BTreeMap<PeerId, DocOrder>,
     entry: &Entry,
 ) {
     if entry.content_len() > MAX_ORG_ENTRY_BYTES {
@@ -343,7 +420,13 @@ async fn ingest_entry(
         {
             return;
         }
-        let Some(bytes) = read_bounded_blob(blobs, entry.content_hash(), entry.content_len()).await
+        let Some(bytes) = read_bounded_blob(
+            blobs,
+            entry.content_hash(),
+            entry.content_len(),
+            MAX_ORG_ENTRY_BYTES,
+        )
+        .await
         else {
             return;
         };
@@ -356,11 +439,47 @@ async fn ingest_entry(
         }
         return;
     }
+    if entry.key().starts_with(b"pipeline/") {
+        let author = *entry.author().as_bytes();
+        if parse_pipeline_key(entry.key()).ok() != Some(author) {
+            return;
+        }
+        if pipeline_orders
+            .get(&author)
+            .is_some_and(|prev| *prev >= order)
+        {
+            return;
+        }
+        // P2-5: Enforce the pipeline-specific 4 KiB cap BEFORE reading blob bytes!
+        let Some(bytes) = read_bounded_blob(
+            blobs,
+            entry.content_hash(),
+            entry.content_len(),
+            crate::net::protocol::pipeline_directory::MAX_PIPELINE_ENTRY_BYTES as u64,
+        )
+        .await
+        else {
+            return;
+        };
+        if let Some(fact) =
+            decode_org_entry_with_order(&author, entry.key(), &bytes, order, inner.internet)
+        {
+            record_pipeline_order(pipeline_orders, author, order);
+            inner.apply_org_fact(fact);
+        }
+        return;
+    }
     let dedup_key = (entry.author(), entry.key().to_vec(), entry.content_hash());
     if ingested.contains(&dedup_key) {
         return;
     }
-    let Some(bytes) = read_bounded_blob(blobs, entry.content_hash(), entry.content_len()).await
+    let Some(bytes) = read_bounded_blob(
+        blobs,
+        entry.content_hash(),
+        entry.content_len(),
+        MAX_ORG_ENTRY_BYTES,
+    )
+    .await
     else {
         return;
     };
@@ -382,13 +501,22 @@ async fn scan_doc(
     blobs: &iroh_blobs::api::Store,
     ingested: &mut HashSet<(AuthorId, Vec<u8>, Hash)>,
     observer_orders: &mut BTreeMap<PeerId, DocOrder>,
+    pipeline_orders: &mut BTreeMap<PeerId, DocOrder>,
 ) {
     let Ok(stream) = doc.get_many(Query::all()).await else {
         return;
     };
     tokio::pin!(stream);
     while let Some(Ok(entry)) = stream.next().await {
-        ingest_entry(inner, blobs, ingested, observer_orders, &entry).await;
+        ingest_entry(
+            inner,
+            blobs,
+            ingested,
+            observer_orders,
+            pipeline_orders,
+            &entry,
+        )
+        .await;
     }
 }
 
@@ -422,6 +550,7 @@ where
     } = driver;
     let mut ingested: HashSet<(AuthorId, Vec<u8>, Hash)> = HashSet::new();
     let mut observer_orders: BTreeMap<PeerId, DocOrder> = BTreeMap::new();
+    let mut pipeline_orders: BTreeMap<PeerId, DocOrder> = BTreeMap::new();
     let mut pending_hashes: HashMap<Hash, Vec<Entry>> = HashMap::new();
     let mut pending_total: usize = 0;
     let mut known_peers: HashSet<EndpointId> = HashSet::new();
@@ -469,6 +598,46 @@ where
                             .await;
                             let _ = reply.send(res);
                         }
+                        OrgWrite::Pipeline { key, value, reply } => {
+                            let res = async {
+                                ensure!(
+                                    value.len()
+                                        <= crate::net::protocol::pipeline_directory::MAX_PIPELINE_ENTRY_BYTES,
+                                    "pipeline entry exceeds 4 KiB cap"
+                                );
+                                let hash = doc.set_bytes(author_id, key.clone(), value.clone()).await?;
+                                let entry = doc
+                                    .get_exact(author_id, key.clone(), false)
+                                    .await?
+                                    .ok_or_else(|| anyhow::anyhow!("pipeline entry missing after write"))?;
+                                ensure!(entry.content_hash() == hash, "pipeline entry hash mismatch");
+                                ensure!(
+                                    entry.content_len() == value.len() as u64,
+                                    "pipeline entry readback length mismatch"
+                                );
+                                let order = entry_order(&entry);
+                                // P2-5: Require successful local decode and application before acknowledging!
+                                let inner = weak
+                                    .upgrade()
+                                    .ok_or_else(|| anyhow::anyhow!("transport closed during pipeline write"))?;
+                                let author = *author_id.as_bytes();
+                                let fact = decode_org_entry_with_order(
+                                    &author,
+                                    &key,
+                                    &value,
+                                    order,
+                                    inner.internet,
+                                )
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("published pipeline entry failed local decode/validation")
+                                })?;
+                                record_pipeline_order(&mut pipeline_orders, author, order);
+                                inner.apply_org_fact(fact);
+                                Ok(order)
+                            }
+                            .await;
+                            let _ = reply.send(res);
+                        }
                     }
                 }
                 Ok(()) = sync_wake_rx.changed() => {
@@ -502,7 +671,7 @@ where
                     if !to_sync.is_empty() {
                         let _ = doc.start_sync(to_sync).await;
                     }
-                    scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
+                    scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders, &mut pipeline_orders).await;
                     next_sync = Instant::now() + Duration::from_secs(1);
                 }
                 maybe = events.next() => {
@@ -519,7 +688,7 @@ where
                                 continue;
                             }
                             if content_status == ContentStatus::Complete {
-                                ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &entry).await;
+                                ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &mut pipeline_orders, &entry).await;
                             } else if pending_total < MAX_PENDING_ENTRIES {
                                 pending_total += 1;
                                 pending_hashes
@@ -532,14 +701,14 @@ where
                             if let Some(entries) = pending_hashes.remove(&hash) {
                                 pending_total = pending_total.saturating_sub(entries.len());
                                 for entry in entries {
-                                    ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &entry).await;
+                                    ingest_entry(&inner, &blobs, &mut ingested, &mut observer_orders, &mut pipeline_orders, &entry).await;
                                 }
                             } else {
-                                scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
+                                scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders, &mut pipeline_orders).await;
                             }
                         }
                         LiveEvent::PendingContentReady | LiveEvent::SyncFinished(_) => {
-                            scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders).await;
+                            scan_doc(&inner, &doc, &blobs, &mut ingested, &mut observer_orders, &mut pipeline_orders).await;
                         }
                         LiveEvent::NeighborUp(_) | LiveEvent::NeighborDown(_) => {}
                     }

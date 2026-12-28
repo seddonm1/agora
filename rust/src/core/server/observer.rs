@@ -236,6 +236,24 @@ impl ObserverConfig {
                 s.wait_ready(rem).await?;
             }
 
+            // Advertise Observer mesh contacts in `pipeline/<peer>` for S >= 2 (zero RPC capacity).
+            let mut pipe_pub = if stage_count >= 2 {
+                Some(
+                    super::partial::PipelinePublisher::start(
+                        net.clone(),
+                        &identity,
+                        crate::net::protocol::pipeline_directory::ContactRole::Observer,
+                        false,
+                        1,
+                        0,
+                        0,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
             // Emit one reusable invite (via stage 0) after all subscriptions are live.
             if matches!(self.participation, Participation::Create(_)) {
                 report(Progress::Invite {
@@ -534,6 +552,9 @@ impl ObserverConfig {
 
                 // Graceful shutdown sequence (ADR 007 §7.2, P0.5):
                 // 1. Stop new boundary admission and publisher, then publish offline tombstone (<= 2s).
+                if let Some(p) = pipe_pub.take() {
+                    p.close().await;
+                }
                 pub_stop.cancel();
                 let _ = pub_task.await;
                 if let Some(svc) = boundary_service.take() {

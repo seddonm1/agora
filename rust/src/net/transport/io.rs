@@ -12,13 +12,20 @@ use anyhow::Result;
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::sync::watch;
 
-use super::streams::SpartaDispatcher;
-use crate::net::protocol::{
-    AveragingMode, GroupId, PeerId,
-    ledger::{ReceiptAttestation, WorkReceipt},
-    observer::{DocOrder, ObserverFact, ObserverRecordV1},
-    scheduling::Remotes,
-    sentinel::Accusation,
+use super::{budget::ByteBudget, streams::SpartaDispatcher};
+use crate::{
+    core::server::stage_worker::AttemptCancel,
+    models::spec::{Digest, StageId},
+    net::protocol::{
+        AveragingMode, GroupId, PeerId, RunId,
+        ledger::{ReceiptAttestation, WorkReceipt},
+        matchmaking::RoundLimits,
+        observer::{DocOrder, ObserverFact, ObserverRecordV1},
+        pipeline::{Control as PipelineControl, OpenBody as PipelineOpenBody},
+        pipeline_directory::{PipelineFact, PipelineRecordV1, RoutePin},
+        scheduling::Remotes,
+        sentinel::Accusation,
+    },
 };
 
 /// Send half of an ordered, reliable byte stream with QUIC-style half-close and reset.
@@ -191,6 +198,128 @@ pub trait ObserverOrg: Organization {
         &self,
         row: ObserverRecordV1,
     ) -> impl Future<Output = Result<DocOrder>> + Send;
+}
+
+/// Capability for observing and publishing `pipeline/<peer>` directory records (ADR 008 §10).
+pub trait PipelineOrg: Organization {
+    /// Watch handle waking whenever the pipeline directory or ban table changes.
+    type RouteWatch: MembershipWatch;
+
+    /// Clones a route/ban change watch handle.
+    fn route_watch(&self) -> Self::RouteWatch;
+
+    /// Returns all currently eligible [`PipelineFact`]s for `(run_id, stage_id)`.
+    fn routes(&self, run_id: RunId, stage_id: StageId) -> Vec<PipelineFact>;
+
+    /// Looks up the latest verified [`PipelineFact`] for `peer`.
+    fn pipeline_fact(&self, peer: PeerId) -> Option<PipelineFact>;
+
+    /// Unified eligibility check (online + wall-clock + monotonic freshness, P2-2).
+    fn is_eligible(&self, peer: PeerId) -> bool;
+
+    /// Atomically acquires a pin reference capturing `peer`'s current revocation generation (P0-5).
+    fn acquire_pin(&self, peer: PeerId) -> Option<RoutePin>;
+
+    /// Atomically verifies ban, freshness, `online`, and full `matches_run(...)` compatibility
+    /// before acquiring a [`RoutePin`] and returning the exact pinned [`PipelineFact`] (P0-5).
+    fn acquire_pin_eligible(
+        &self,
+        peer: PeerId,
+        run_id: RunId,
+        pipeline_digest: Digest,
+        stage_count: u16,
+        limits: RoundLimits,
+    ) -> Option<(RoutePin, PipelineFact)>;
+
+    /// Releases a previously acquired pin reference on `peer` (P0-5).
+    fn release_pin(&self, peer: PeerId);
+
+    /// Publishes a `pipeline/<peer>` record with local acknowledgement of its [`DocOrder`].
+    fn publish_pipeline(
+        &self,
+        row: PipelineRecordV1,
+    ) -> impl Future<Output = Result<DocOrder>> + Send;
+}
+
+/// Boxed future returned by [`PipelineNet::open_pinned`] to avoid recursive opaque-type cycles.
+pub(crate) type OpenPinnedFuture<'a, S, R> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(S, R)>> + Send + 'a>>;
+
+/// Composite statically dispatched capability driving `agora/pipeline/1` RPCs identically
+/// over real Iroh QUIC (`IrohPipelineNet`) and virtual-time DST (`SimPipelineNet`).
+pub(crate) trait PipelineNet: StreamTransport + PipelineOrg {
+    /// Monotonic elapsed duration on this endpoint's clock.
+    fn now(&self) -> std::time::Duration;
+
+    /// Current Unix wall-clock timestamp in microseconds (for docs freshness checks).
+    fn now_unix_us(&self) -> u64;
+
+    /// Shared 14-lane process byte budget.
+    fn budget(&self) -> &ByteBudget;
+
+    /// Local transport process incarnation.
+    fn incarnation(&self) -> u64;
+
+    /// Mints the next strictly increasing positive edge sequence for outbound `Open`.
+    fn next_edge_seq(&self) -> Result<u64>;
+
+    /// Signs a driver intent digest `H("intent", ...)` using the local Ed25519 endpoint key.
+    fn sign_intent(&self, intent_hash: Digest) -> Result<[[u8; 32]; 2]>;
+
+    /// Verifies an Ed25519 driver signature against `driver`'s public key.
+    fn verify_intent(&self, driver: PeerId, intent_hash: Digest, sig: [[u8; 32]; 2]) -> Result<()>;
+
+    /// Signs `body` into an invite-authenticated [`PipelineControl::Open`].
+    fn sign_open(&self, body: PipelineOpenBody) -> Result<PipelineControl>;
+
+    /// Verifies an incoming [`PipelineControl::Open`] MAC proof and peer identities.
+    fn check_open(&self, remote: PeerId, open: &PipelineControl) -> Result<Digest>;
+
+    /// Verifies that `pin` is still authorized (not banned, not withdrawn/evicted, matching
+    /// epoch and revocation generation — P0-5).
+    fn check_pin(&self, pin: &RoutePin) -> bool;
+
+    /// Registers an active attempt's cancellation latch + owner waker against pinned `peer`
+    /// so directory withdrawal, update, eviction, or ban IMMEDIATELY cancels and wakes the
+    /// active attempt (P0-5).
+    fn register_pin_cancel(
+        &self,
+        peer: PeerId,
+        cancel: AttemptCancel,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> u64;
+
+    /// Unregisters a previously registered pin cancellation latch for `peer`.
+    fn unregister_pin_cancel(&self, peer: PeerId, reg_id: u64);
+
+    /// Atomic linearization check immediately prior to irreversible local `AdamW::step()` or
+    /// downstream `Commit` transmission (P0-4):
+    /// acquires locks in ADR order (`commit_lock` -> `active_generations` -> `service` -> `org`
+    /// -> `cancel.permit`), validates active stage generation, direct external stop, effective
+    /// attempt + writer-grace deadline, active service epoch, bans, and EVERY direct [`RoutePin`]
+    /// (parent + driver + child), transitions `cancel`'s permit `Pending -> Committing` when
+    /// `commit_now` is `true`, drops global transport locks, and executes `on_authorized` while
+    /// STILL holding the generation's mutation fence (`commit_lock`)!
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_commit_atomic(
+        &self,
+        pins: &[RoutePin],
+        service_epoch: Option<u64>,
+        active_stage: Option<(RunId, StageId, u64)>,
+        deadline: tokio::time::Instant,
+        writer_deadline: Option<tokio::time::Instant>,
+        stop: &tokio_util::sync::CancellationToken,
+        cancel: &AttemptCancel,
+        commit_now: bool,
+        on_authorized: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<()>;
+
+    /// Opens an `agora/pipeline/1` stream to the explicitly pinned route target.
+    fn open_pinned<'a>(
+        &'a self,
+        pin: &'a RoutePin,
+        address: &'a [u8],
+    ) -> OpenPinnedFuture<'a, Self::Send, Self::Recv>;
 }
 
 /// Capability for bounded synchronous file I/O off Tokio async workers (or inline in DST).

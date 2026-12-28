@@ -53,12 +53,22 @@ impl MultiStageCoordinator {
         let mut watchers = JoinSet::new();
         let mut stages = Vec::with_capacity(sessions.len());
 
-        for (idx, (session, binding)) in sessions.into_iter().enumerate() {
+        let mut prev_stage: Option<StageId> = None;
+        for (session, binding) in sessions {
             ensure!(
-                usize::from(binding.stage) == idx && session.stage_id() == binding.stage,
-                "out-of-order stage session {} at index {idx}",
+                session.stage_id() == binding.stage,
+                "stage session {} disagrees with binding {}",
+                session.stage_id(),
                 binding.stage
             );
+            if let Some(prev) = prev_stage {
+                ensure!(
+                    binding.stage > prev,
+                    "stage sessions must be strictly ascending ({} after {prev})",
+                    binding.stage
+                );
+            }
+            prev_stage = Some(binding.stage);
             let mut rx = session.subscribe_changes();
             let tx = changes_tx.clone();
             let stage_id = binding.stage;
@@ -190,7 +200,8 @@ impl MultiStageCoordinator {
         let (stage, event) = res.context("sparta stage task panicked")??;
         let slot = self
             .stages
-            .get_mut(usize::from(stage))
+            .iter_mut()
+            .find(|s| s.binding.stage == stage)
             .context("completion for unknown stage")?;
         slot.busy = false;
         if let Progress::RoundCompleted {
@@ -231,6 +242,22 @@ impl MultiStageCoordinator {
         self.pending.shutdown().await;
         self.watchers.shutdown().await;
         self.stages.into_iter().map(|s| s.session).collect()
+    }
+
+    /// Returns SPARTA `(attempts, applied, exchanges, sent_bytes, raw_bytes)` counters for `stage`.
+    pub(crate) fn stage_counters(&self, stage: StageId) -> Option<(usize, usize, usize, u64, u64)> {
+        self.stages
+            .iter()
+            .find(|s| s.binding.stage == stage)
+            .map(|s| {
+                (
+                    s.counters.attempts,
+                    s.counters.applied,
+                    s.counters.exchanges,
+                    s.counters.sent,
+                    s.counters.raw,
+                )
+            })
     }
 
     /// Builds an aggregate [`Progress::Report`] summing attempts/applied/exchanges/bytes across stages.

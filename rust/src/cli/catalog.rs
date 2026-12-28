@@ -5,7 +5,7 @@ use std::path::Path;
 
 use agora_server::{
     core::{
-        ObserverConfig, Progress, TrainOptions, TrainingConfig,
+        ObserverConfig, PipelineOptions, Progress, RunPlanV1, TrainOptions, TrainingConfig,
         server::{
             descriptor::{RunInputs, build_run_identity},
             runtime::{LocalWorker, write_run_plan_atomic},
@@ -219,6 +219,144 @@ impl ModelId {
             identity.pipeline.stage_count()
         );
         Ok(())
+    }
+
+    /// Validates `cfg` and `opts` against the chosen model specification.
+    pub(super) fn validate_pipeline(
+        self,
+        cfg: &TrainingConfig,
+        opts: &PipelineOptions,
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => {
+                cfg.validate(&Olmicro)?;
+                opts.validate(cfg, &Olmicro)
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) = agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)
+                    .with_context(|| {
+                        format!("opening toy fixture at {}", cfg.model_dir.display())
+                    })?;
+                cfg.validate(&toy)?;
+                opts.validate(cfg, &toy)
+            }
+        }
+    }
+
+    /// Validates that a required contiguous fallback interval `[first, end)` fits in
+    /// `opts.fallback_replica_bytes` and `opts.max_activation_bytes` (P1-5/9).
+    pub(super) fn validate_fallback_interval(
+        self,
+        cfg: &TrainingConfig,
+        opts: &PipelineOptions,
+        first: u16,
+        end: u16,
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => opts.validate_fallback_interval(cfg, &Olmicro, first, end),
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) = agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)
+                    .with_context(|| {
+                        format!("opening toy fixture at {}", cfg.model_dir.display())
+                    })?;
+                opts.validate_fallback_interval(cfg, &toy, first, end)
+            }
+        }
+    }
+
+    /// Computes a verified [`RunPlanV1`] in memory for mixed `--local-roles` supervision.
+    pub(super) fn build_plan(self, cfg: &TrainingConfig) -> Result<RunPlanV1> {
+        self.validate(cfg)?;
+        let index = CorpusIndex::inspect(&cfg.data)?;
+        let inputs = RunInputs::from_training(cfg)?;
+        let corpus_id = index.corpus_id();
+        let initial_sha = match &cfg.weights {
+            Some(path) => sha256_file(path)?,
+            None => match self {
+                Self::Olmicro => Olmicro.metadata()?.base_weights_sha256,
+                #[cfg(feature = "test-hooks")]
+                Self::Toy => {
+                    let (toy, _) =
+                        agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                    toy.metadata()?.base_weights_sha256
+                }
+            },
+        };
+        let identity = match self {
+            Self::Olmicro => build_run_identity(
+                &Olmicro,
+                &cfg.split,
+                inputs,
+                corpus_id,
+                initial_sha,
+                cfg.timeout,
+            )?,
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                build_run_identity(
+                    &toy,
+                    &cfg.split,
+                    inputs,
+                    corpus_id,
+                    initial_sha,
+                    cfg.timeout,
+                )?
+            }
+        };
+        Ok(identity.plan)
+    }
+
+    /// Runs a direct Partial Trainer or Full-Fallback Trainer honoring cooperative shutdown.
+    pub(super) async fn run_pipeline_with_stop(
+        self,
+        cfg: TrainingConfig,
+        train: TrainOptions,
+        pipeline: PipelineOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => {
+                cfg.run_pipeline_with_stop(Olmicro, train, pipeline, stop, report)
+                    .await
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                cfg.run_pipeline_with_stop(toy, train, pipeline, stop, report)
+                    .await
+            }
+        }
+    }
+
+    /// Runs an ordinary Full Trainer inside a mixed `--local-roles` group using the supervisor
+    /// start barrier (bypassing standalone all-stage peer discovery wait).
+    pub(super) async fn run_mixed_full_with_stop(
+        self,
+        cfg: TrainingConfig,
+        opts: TrainOptions,
+        stop: CancellationToken,
+        start_gate: std::sync::Arc<tokio::sync::Notify>,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        match self {
+            Self::Olmicro => {
+                cfg.run_mixed_full_with_stop(Olmicro, opts, stop, start_gate, report)
+                    .await
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) =
+                    agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
+                cfg.run_mixed_full_with_stop(toy, opts, stop, start_gate, report)
+                    .await
+            }
+        }
     }
 
     /// Runs a direct trainer for this model honoring cooperative shutdown via `stop` (P0.13).

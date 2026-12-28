@@ -368,7 +368,7 @@ pub(super) async fn announce(
         }
         if reconcile <= Instant::now() {
             let now_inst = Instant::now();
-            let mut wanted: BTreeSet<_> = inner.seeds.lock().unwrap().keys().copied().collect();
+            let mut wanted = inner.stage_seed_ids(stage);
             wanted.extend(table_tx.borrow().live_peers(now).map(|p| p.address.id));
             wanted.retain(|id| !inner.is_banned(id.as_bytes()));
             confirmed.retain(|id| wanted.contains(id));

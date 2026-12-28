@@ -8,8 +8,15 @@ use std::{fs, io::Read, net::SocketAddr, path::Path, path::PathBuf, time::Durati
 
 use agora_server::{
     core::{
-        BootstrapFromObserver, ObserverConfig, Participation, RunPlanV1, TrainOptions,
-        TrainingConfig, server::descriptor::parse_hex_digest,
+        BootstrapFromObserver, ObserverConfig, Participation, PipelineOptions, PipelineRole,
+        RunPlanV1, TrainOptions, TrainingConfig,
+        server::{
+            descriptor::parse_hex_digest,
+            partial::{
+                DEFAULT_FALLBACK_REPLICA_BYTES, DEFAULT_PIPELINE_ACTIVATION_BYTES,
+                DEFAULT_PIPELINE_TIMEOUT,
+            },
+        },
     },
     models::spec::Split,
     net::{
@@ -18,10 +25,10 @@ use agora_server::{
     },
     tch::{DEFAULT_PARTITION_SEED, WirePrecision},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use catalog::ModelId;
 use clap::{ArgGroup, Args, Parser};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_DATA: &str = "data";
@@ -173,6 +180,28 @@ struct FileConfig {
     ban_quorum: Option<usize>,
     /// Optional explicit trusted Observer pin for startup catch-up bootstrap.
     bootstrap_from_observer: Option<BootstrapJson>,
+    /// Optional single hosted Partial stage ID (`0..S`, `S >= 2`).
+    stage: Option<u16>,
+    /// Optional verified `RunPlanV1` JSON file (required for direct `stage > 0`).
+    run_plan: Option<PathBuf>,
+    /// Opt-in Full Trainer frozen-CPU fallback serving (`S >= 2`).
+    serve_fallback: Option<bool>,
+    /// Number of microbatches `M` dividing `batch`.
+    pipeline_microbatches: Option<u16>,
+    /// Maximum offered in-flight microbatch window (`1..=8`).
+    pipeline_max_inflight: Option<u16>,
+    /// Maximum simultaneously held activation leases (`1..=8`).
+    pipeline_max_leases: Option<u16>,
+    /// Maximum activation lease byte ceiling (`65536..=8589934592`).
+    pipeline_max_activation_bytes: Option<u64>,
+    /// Whole-attempt timeout in milliseconds (`100..=600000`).
+    pipeline_timeout_ms: Option<u64>,
+    /// Per-item lease TTL in milliseconds (`100..=pipeline_timeout_ms`).
+    pipeline_lease_ttl_ms: Option<u64>,
+    /// Full Trainer CPU fallback replica memory ceiling in bytes (`65536..=68719476736`).
+    fallback_replica_bytes: Option<u64>,
+    /// Mixed `--local` worker role list (`["stage=0", "stage=1", "observer"]`).
+    local_roles: Option<Vec<String>>,
 }
 
 /// Optional JSON configuration file for `agora-server observe`.
@@ -230,6 +259,38 @@ struct PlanArgs {
     out: PathBuf,
 }
 
+/// Worker role entry parsed from `--local-roles` / `local_roles` (ADR 008 §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum LocalRoleSpec {
+    /// Partial Trainer hosting stage `k`.
+    Stage(u16),
+    /// Ordinary Full Trainer (no fallback serving).
+    Full,
+    /// Full Trainer with opt-in frozen-CPU fallback serving.
+    Fallback,
+    /// CPU-only Full Observer.
+    Observer,
+}
+
+fn parse_local_role(token: &str) -> Result<LocalRoleSpec> {
+    let trimmed = token.trim();
+    if let Some(rest) = trimmed.strip_prefix("stage=") {
+        let k: u16 = rest
+            .parse()
+            .with_context(|| format!("invalid stage index in local role '{trimmed}'"))?;
+        Ok(LocalRoleSpec::Stage(k))
+    } else {
+        match trimmed {
+            "full" => Ok(LocalRoleSpec::Full),
+            "fallback" => Ok(LocalRoleSpec::Fallback),
+            "observer" => Ok(LocalRoleSpec::Observer),
+            _ => bail!(
+                "unknown local role '{trimmed}' (expected stage=K, full, fallback, or observer)"
+            ),
+        }
+    }
+}
+
 /// Minimal launch settings for a trainer or local group.
 #[derive(Args)]
 #[command(group(ArgGroup::new("mode").required(false).args(["solo", "local", "join"])))]
@@ -246,6 +307,39 @@ struct TrainArgs {
     /// Write the verified `RunPlanV1` JSON to this file before emitting an invite.
     #[arg(long, value_name = "FILE", conflicts_with = "local")]
     write_run_plan: Option<PathBuf>,
+    /// Verified `RunPlanV1` JSON file (required for direct `--stage K` with `K > 0`).
+    #[arg(long, value_name = "FILE")]
+    run_plan: Option<PathBuf>,
+    /// Run as a Partial Trainer hosting a single pipeline stage `K` (`0 <= K < S`, `S >= 2`).
+    #[arg(long, value_name = "K")]
+    stage: Option<u16>,
+    /// Opt-in Full Trainer frozen-CPU fallback serving for missing Partial stages.
+    #[arg(long)]
+    serve_fallback: bool,
+    /// Number of microbatches `M` dividing `batch` (driver choice, default 1).
+    #[arg(long, value_name = "M")]
+    pipeline_microbatches: Option<u16>,
+    /// Maximum offered in-flight microbatches per window (`1..=8`, default 1).
+    #[arg(long, value_name = "W")]
+    pipeline_max_inflight: Option<u16>,
+    /// Maximum active activation leases (`1..=8`, default 2).
+    #[arg(long, value_name = "L")]
+    pipeline_max_leases: Option<u16>,
+    /// Maximum simultaneous activation lease bytes (`65536..=8589934592`, default 256 MiB).
+    #[arg(long, value_name = "A")]
+    pipeline_max_activation_bytes: Option<u64>,
+    /// Whole pipeline attempt timeout in milliseconds (`100..=600000`, default 30000).
+    #[arg(long, value_name = "D")]
+    pipeline_timeout_ms: Option<u64>,
+    /// Per-item activation lease TTL in milliseconds (`100..=D`, default D).
+    #[arg(long, value_name = "T")]
+    pipeline_lease_ttl_ms: Option<u64>,
+    /// Full Trainer CPU fallback replica memory ceiling in bytes (default 4 GiB).
+    #[arg(long, value_name = "C")]
+    fallback_replica_bytes: Option<u64>,
+    /// Comma-separated worker roles for `--local N` (e.g. `stage=0,stage=1,observer`).
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    local_roles: Option<Vec<String>>,
     /// Join an existing group with an `agora4` invite or `@path`. Omit to start a new group.
     #[arg(long, value_name = "INVITE")]
     join: Option<String>,
@@ -259,7 +353,17 @@ struct TrainArgs {
     #[arg(long, conflicts_with_all = ["solo", "local"])]
     internet: bool,
     /// Receive the local launcher's bootstrap message on stdin.
-    #[arg(long, conflicts_with_all = ["solo", "join", "local", "internet", "config", "out", "data", "write_run_plan"], hide = true)]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "solo", "join", "local", "internet", "config", "out", "data",
+            "write_run_plan", "run_plan", "stage", "serve_fallback",
+            "pipeline_microbatches", "pipeline_max_inflight", "pipeline_max_leases",
+            "pipeline_max_activation_bytes", "pipeline_timeout_ms", "pipeline_lease_ttl_ms",
+            "fallback_replica_bytes", "local_roles"
+        ],
+        hide = true
+    )]
     worker: bool,
 }
 
@@ -287,7 +391,9 @@ struct ResolvedTrain {
     model: ModelId,
     config: TrainingConfig,
     options: TrainOptions,
+    pipeline: Option<PipelineOptions>,
     local: Option<usize>,
+    local_roles: Option<Vec<LocalRoleSpec>>,
 }
 
 struct ResolvedObserve {
@@ -344,6 +450,20 @@ impl PlanArgs {
         ensure!(
             file.role != Some(RoleConfig::Observer),
             "plan requires a trainer config, not role=observer"
+        );
+        ensure!(
+            file.stage.is_none()
+                && file.run_plan.is_none()
+                && file.serve_fallback.is_none()
+                && file.local_roles.is_none()
+                && file.pipeline_microbatches.is_none()
+                && file.pipeline_max_inflight.is_none()
+                && file.pipeline_max_leases.is_none()
+                && file.pipeline_max_activation_bytes.is_none()
+                && file.pipeline_timeout_ms.is_none()
+                && file.pipeline_lease_ttl_ms.is_none()
+                && file.fallback_replica_bytes.is_none(),
+            "plan rejects stage, run_plan, serve_fallback, local_roles, and pipeline serving options"
         );
         let model = file.model.unwrap_or_default();
         let split = split_from_file(file.pipeline_stages, file.pipeline_cuts)?;
@@ -413,24 +533,135 @@ impl TrainArgs {
             "config specifies role=observer; use `agora-server observe`"
         );
         let model = file.model.unwrap_or_default();
-        let split = split_from_file(file.pipeline_stages, file.pipeline_cuts)?;
-        if self.local.is_some() {
+
+        let stage = self.stage.or(file.stage);
+        let serve_fallback = self.serve_fallback || file.serve_fallback.unwrap_or(false);
+        let run_plan_path = self.run_plan.or(file.run_plan);
+        let local_roles_raw = self.local_roles.or(file.local_roles);
+        let has_pipeline_tuning = self.pipeline_microbatches.is_some()
+            || file.pipeline_microbatches.is_some()
+            || self.pipeline_max_inflight.is_some()
+            || file.pipeline_max_inflight.is_some()
+            || self.pipeline_max_leases.is_some()
+            || file.pipeline_max_leases.is_some()
+            || self.pipeline_max_activation_bytes.is_some()
+            || file.pipeline_max_activation_bytes.is_some()
+            || self.pipeline_timeout_ms.is_some()
+            || file.pipeline_timeout_ms.is_some()
+            || self.pipeline_lease_ttl_ms.is_some()
+            || file.pipeline_lease_ttl_ms.is_some()
+            || self.fallback_replica_bytes.is_some()
+            || file.fallback_replica_bytes.is_some();
+
+        ensure!(
+            !(stage.is_some() && serve_fallback),
+            "cannot combine --stage with --serve-fallback"
+        );
+        if self.solo {
+            ensure!(
+                stage.is_none()
+                    && !serve_fallback
+                    && run_plan_path.is_none()
+                    && local_roles_raw.is_none()
+                    && !has_pipeline_tuning,
+                "solo training cannot use pipeline Partial/Fallback flags"
+            );
+        }
+        if let Some(count) = self.local {
             ensure!(
                 !self.internet && file.relay.is_none() && file.serve_relay.is_none(),
                 "local mode cannot enable internet, relay, or serve_relay"
             );
+            ensure!(
+                stage.is_none() && !serve_fallback && run_plan_path.is_none(),
+                "direct role selectors (--stage, --serve-fallback, --run-plan) are invalid with --local; use --local-roles"
+            );
+            if let Some(ref raw) = local_roles_raw {
+                ensure!(
+                    raw.len() == count,
+                    "--local-roles count {} != --local {count}",
+                    raw.len()
+                );
+            }
+        } else {
+            ensure!(
+                local_roles_raw.is_none(),
+                "--local-roles requires --local N"
+            );
         }
+        if stage.is_none() && !serve_fallback && local_roles_raw.is_none() {
+            ensure!(
+                !has_pipeline_tuning && run_plan_path.is_none(),
+                "pipeline tuning flags and --run-plan require --stage, --serve-fallback, or --local-roles"
+            );
+        }
+        if let Some(k) = stage
+            && k > 0
+        {
+            ensure!(
+                self.data.is_none() && file.data.is_none(),
+                "downstream partial stage {k} must not specify --data"
+            );
+            ensure!(
+                run_plan_path.is_some(),
+                "downstream partial stage {k} requires --run-plan"
+            );
+        }
+        if run_plan_path.is_some() {
+            ensure!(
+                self.write_run_plan.is_none(),
+                "cannot combine --run-plan with --write-run-plan"
+            );
+        }
+
+        let imported_plan = match &run_plan_path {
+            Some(path) => {
+                let bytes = bounded_bytes(path, 1 << 20)
+                    .with_context(|| format!("reading run plan from {}", path.display()))?;
+                Some(
+                    RunPlanV1::from_json_bytes(&bytes)
+                        .with_context(|| format!("parsing RunPlanV1 {}", path.display()))?,
+                )
+            }
+            None => None,
+        };
+
+        let split = if file.pipeline_stages.is_none() && file.pipeline_cuts.is_none() {
+            imported_plan
+                .as_ref()
+                .map(|p| p.split.clone())
+                .unwrap_or_default()
+        } else {
+            split_from_file(file.pipeline_stages, file.pipeline_cuts)?
+        };
         let bootstrap_from_observer = file
             .bootstrap_from_observer
             .map(BootstrapJson::resolve)
             .transpose()?;
-        if let Some(boot) = &bootstrap_from_observer {
+        if bootstrap_from_observer.is_some() {
             ensure!(
                 matches!(participation, Participation::Join(_)) && self.local.is_none(),
                 "bootstrap_from_observer is only valid with direct `train --join`"
             );
-            let _ = boot;
+            if stage.is_some() {
+                ensure!(
+                    imported_plan.is_some(),
+                    "Partial Observer bootstrap requires --run-plan"
+                );
+            }
         }
+
+        let plan_inputs = imported_plan.as_ref().map(|p| &p.inputs);
+        // P1-2: Preserve exact millisecond precision from imported RunPlanV1 limits!
+        let timeout_dur = file
+            .timeout_secs
+            .map(Duration::from_secs)
+            .or_else(|| {
+                imported_plan
+                    .as_ref()
+                    .map(|p| Duration::from_millis(p.limits.round_ms))
+            })
+            .unwrap_or_else(|| Duration::from_secs(600));
         let config = TrainingConfig {
             participation,
             model_dir: file
@@ -451,14 +682,33 @@ impl TrainArgs {
             serve_relay: file.serve_relay,
             leave_at: file.leave_at,
             steps: file.steps.unwrap_or(400),
-            sync_every: file.sync_every.unwrap_or(20),
-            batch: file.batch.unwrap_or(1),
-            context: file.context.unwrap_or(64),
+            sync_every: file
+                .sync_every
+                .or_else(|| plan_inputs.map(|i| i.sync_every as usize))
+                .unwrap_or(20),
+            batch: file
+                .batch
+                .or_else(|| plan_inputs.map(|i| i.batch as usize))
+                .unwrap_or(1),
+            context: file
+                .context
+                .or_else(|| plan_inputs.map(|i| i.context as usize))
+                .unwrap_or(64),
             threads: file.threads.unwrap_or(2),
-            lr: file.lr.unwrap_or(0.0001),
-            timeout: Duration::from_secs(file.timeout_secs.unwrap_or(600)),
-            wire_precision: file.wire_precision.unwrap_or_default().into(),
-            partition_seed: file.partition_seed.unwrap_or(DEFAULT_PARTITION_SEED),
+            lr: file
+                .lr
+                .or_else(|| plan_inputs.map(|i| f64::from_bits(i.lr_bits)))
+                .unwrap_or(0.0001),
+            timeout: timeout_dur,
+            wire_precision: file
+                .wire_precision
+                .map(Into::into)
+                .or_else(|| plan_inputs.map(|i| i.wire_precision))
+                .unwrap_or(WirePrecision::Fp24),
+            partition_seed: file
+                .partition_seed
+                .or_else(|| plan_inputs.map(|i| i.partition_seed))
+                .unwrap_or(DEFAULT_PARTITION_SEED),
             device: file.device.as_deref().unwrap_or("auto").parse()?,
             bandwidth_mbps: file.bandwidth_mbps.unwrap_or(0.),
             startup_timeout: Duration::from_secs(file.startup_timeout_secs.unwrap_or(180)),
@@ -471,6 +721,122 @@ impl TrainArgs {
             },
         };
         model.validate(&config)?;
+
+        let local_roles = local_roles_raw
+            .map(|list| {
+                list.iter()
+                    .map(|s| parse_local_role(s))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+
+        // P2-9: Reject explicit fallback_replica_bytes unless serve_fallback or a Fallback mixed role is active!
+        let explicit_fb_bytes =
+            self.fallback_replica_bytes.is_some() || file.fallback_replica_bytes.is_some();
+        let has_mixed_fallback = local_roles
+            .as_ref()
+            .is_some_and(|r| r.contains(&LocalRoleSpec::Fallback));
+        if explicit_fb_bytes {
+            ensure!(
+                serve_fallback || has_mixed_fallback,
+                "fallback_replica_bytes requires --serve-fallback or a fallback role in --local-roles"
+            );
+        }
+
+        let timeout = Duration::from_millis(
+            self.pipeline_timeout_ms
+                .or(file.pipeline_timeout_ms)
+                .unwrap_or(DEFAULT_PIPELINE_TIMEOUT.as_millis() as u64),
+        );
+        let lease_ttl = Duration::from_millis(
+            self.pipeline_lease_ttl_ms
+                .or(file.pipeline_lease_ttl_ms)
+                .unwrap_or(timeout.as_millis() as u64),
+        );
+        let pipeline_role = if let Some(k) = stage {
+            Some(PipelineRole::Partial(k))
+        } else if serve_fallback {
+            Some(PipelineRole::FullFallback)
+        } else if local_roles.is_some() {
+            Some(PipelineRole::Partial(0))
+        } else {
+            None
+        };
+        let pipeline = if let Some(role) = pipeline_role {
+            let opts = PipelineOptions {
+                role,
+                plan: imported_plan,
+                microbatches: self
+                    .pipeline_microbatches
+                    .or(file.pipeline_microbatches)
+                    .unwrap_or(1),
+                max_inflight_microbatches: self
+                    .pipeline_max_inflight
+                    .or(file.pipeline_max_inflight)
+                    .unwrap_or(1),
+                max_active_leases: self
+                    .pipeline_max_leases
+                    .or(file.pipeline_max_leases)
+                    .unwrap_or(2),
+                max_activation_bytes: self
+                    .pipeline_max_activation_bytes
+                    .or(file.pipeline_max_activation_bytes)
+                    .unwrap_or(DEFAULT_PIPELINE_ACTIVATION_BYTES),
+                timeout,
+                lease_ttl,
+                fallback_replica_bytes: self
+                    .fallback_replica_bytes
+                    .or(file.fallback_replica_bytes)
+                    .unwrap_or(DEFAULT_FALLBACK_REPLICA_BYTES),
+                idle_drain_until_stop: false,
+                worker_index: 0,
+                attempt_gate: None,
+                start_gate: None,
+                min_stage_peers: 0,
+            };
+            model.validate_pipeline(&config, &opts)?;
+            if let Some(ref roles) = local_roles {
+                // P1-5: Validate every declared mixed role AND every required contiguous fallback
+                // gap (consecutive missing stages covered only by Fallback) up front!
+                let stage_count = model.expected_identity(&config)?.2.len() as u16;
+                for &r in roles {
+                    match r {
+                        LocalRoleSpec::Stage(k) => {
+                            let mut ro = opts.clone();
+                            ro.role = PipelineRole::Partial(k);
+                            if k > 0 {
+                                ro.plan = Some(model.build_plan(&config)?);
+                            }
+                            model.validate_pipeline(&config, &ro)?;
+                        }
+                        LocalRoleSpec::Fallback => {
+                            let mut ro = opts.clone();
+                            ro.role = PipelineRole::FullFallback;
+                            model.validate_pipeline(&config, &ro)?;
+                        }
+                        LocalRoleSpec::Full | LocalRoleSpec::Observer => {}
+                    }
+                }
+                if roles.contains(&LocalRoleSpec::Fallback) {
+                    let mut k = 1u16;
+                    while k < stage_count {
+                        if !roles.contains(&LocalRoleSpec::Stage(k)) {
+                            let start = k;
+                            while k < stage_count && !roles.contains(&LocalRoleSpec::Stage(k)) {
+                                k += 1;
+                            }
+                            model.validate_fallback_interval(&config, &opts, start, k)?;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            Some(opts)
+        } else {
+            None
+        };
+
         let options = TrainOptions {
             write_run_plan: self.write_run_plan,
             bootstrap_from_observer,
@@ -479,7 +845,9 @@ impl TrainArgs {
             model,
             config,
             options,
+            pipeline,
             local: self.local,
+            local_roles,
         })
     }
 
@@ -608,11 +976,29 @@ pub(super) async fn run() -> Result<()> {
                 model,
                 config,
                 options,
+                pipeline,
                 local,
+                local_roles,
             } = args.resolve()?;
             let stop = install_shutdown_signals();
             if let Some(peers) = local {
-                local::launch(model, peers, config, stop).await
+                if let Some(roles) = local_roles {
+                    local::launch_mixed(
+                        model,
+                        peers,
+                        roles,
+                        config,
+                        pipeline.expect("mixed local always constructs pipeline options"),
+                        stop,
+                    )
+                    .await
+                } else {
+                    local::launch(model, peers, config, stop).await
+                }
+            } else if let Some(pipe_opts) = pipeline {
+                model
+                    .run_pipeline_with_stop(config, options, pipe_opts, stop, output::report)
+                    .await
             } else {
                 model
                     .run_with_stop(config, options, stop, output::report)
