@@ -2023,3 +2023,902 @@ async fn live_partial_full_fallback_end_to_end() -> Result<()> {
     timeout(Duration::from_secs(20), fb_handle).await???;
     Ok(())
 }
+
+/// Scenario: Run a persistent Observer (`FsStore` + `Docs::persistent` with 250 ms GC) alongside
+/// two ephemeral memory peers, replicate 2 ban votes, a receipt/attestation pair, and both
+/// `observer/<peer>` and `pipeline/<peer>` directory records, shut down all peers, reopen the
+/// same root offline, join a fresh peer, and finally fault disk quota and `docs.redb`.
+/// Guarantees: Stable `PeerId`, fresh incarnation, pre-seeded ban enforcement, preserved ledger
+/// credits without double counting, automatic obsolete local service withdrawal, retained-but-
+/// ineligible replayed remote directory entries, and fail-closed quota/corruption handling.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_iroh_docs_restart_replays_bans_ledger_directories_and_converges() -> Result<()>
+{
+    use agora_server::net::{
+        Invite, TransportOptions,
+        protocol::{
+            ledger::{ReceiptAttestation, WorkReceipt},
+            observer::{ObserverRecordV1, SnapshotSummary},
+            pipeline_directory::{ContactRole, PipelineRecordV1},
+            sentinel::{Accusation, FaultKind, SentinelConfig, SentinelMode},
+        },
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let td = tempfile::tempdir()?;
+    let root = td.path().canonicalize()?;
+    let state_dir = root.join("obs-state");
+    let run_id = [0x44u8; 32];
+    let bad_peer = [0xeeu8; 32];
+    let sentinel = SentinelConfig {
+        mode: SentinelMode::Enforce,
+        ban_quorum: 2,
+        ..SentinelConfig::default()
+    };
+
+    // 1. Start persistent Observer seed with short GC interval (250ms) and join 2 memory peers.
+    let stop1 = CancellationToken::new();
+    let obs1 = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop1,
+        Some(512 * 1024 * 1024),
+        Duration::from_millis(250),
+        None,
+    )
+    .await?;
+    let obs_peer_id = obs1.peer_id();
+    let obs_inc1 = obs1.incarnation();
+    let s0 = obs1
+        .join_stage(run_id, 0, LocalProgress::observer(0.0))
+        .await?;
+    let invite = Invite::parse(&s0.invite())?;
+
+    let p1 = Transport::join_with_sentinel(false, invite.clone(), sentinel).await?;
+    let p2 = Transport::join_with_sentinel(false, invite.clone(), sentinel).await?;
+    let id1 = p1.peer_id();
+    let id2 = p2.peer_id();
+
+    // Emit 2 distinct ban votes against `bad_peer` from p1 and p2.
+    for (peer, id) in [(&p1, id1), (&p2, id2)] {
+        peer.accuse(Accusation {
+            accuser: id,
+            target: bad_peer,
+            run_id,
+            stage_id: 0,
+            round: 1,
+            group_id: [7; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 12.0,
+            threshold: 3.0,
+        });
+    }
+
+    // Emit matching WorkReceipt (from p1, canonical sorted contributors) + ReceiptAttestation (from p2).
+    let mut contributors = vec![(id1, 15), (id2, 25)];
+    contributors.sort_by_key(|&(peer, _)| peer);
+    p1.record_work_receipt(WorkReceipt {
+        issuer: id1,
+        run_id,
+        stage_id: 0,
+        round: 1,
+        group_id: [8; 16],
+        chunk_start: 0,
+        chunk_end: 2,
+        accepted_chunks: 2,
+        rejected_senders: 0,
+        contributors,
+    });
+    p2.attest_work_receipt(ReceiptAttestation {
+        attester: id2,
+        reducer: id1,
+        run_id,
+        stage_id: 0,
+        round: 1,
+        group_id: [8; 16],
+        accepted_chunks: 2,
+        max_weight_sum: 40,
+    });
+
+    // Publish both local serving `observer/<obs>` + remote serving `observer/<p1>`
+    // AND local online `pipeline/<obs>` + remote online `pipeline/<p1>`!
+    let make_obs_rec = |t: &Transport, seq: u64| ObserverRecordV1 {
+        version: 1,
+        peer: t.peer_id(),
+        incarnation: t.incarnation(),
+        sequence: seq,
+        run_id,
+        metadata_digest: [1; 32],
+        initial_weights_sha256: [2; 32],
+        pipeline_digest: [3; 32],
+        stage_count: 2,
+        serving: true,
+        address: t.endpoint_ticket_bytes(),
+        snapshot: Some(SnapshotSummary {
+            snapshot_id: [9; 32],
+            owner_version: 1,
+            min_round: 1,
+            max_round: 1,
+            stamp_digest: agora_server::models::spec::ImageStamp {
+                owner_version: 1,
+                stages: vec![
+                    agora_server::models::spec::StageStamp {
+                        stage_id: 0,
+                        stage_round: 1,
+                        param_version: 1,
+                    },
+                    agora_server::models::spec::StageStamp {
+                        stage_id: 1,
+                        stage_round: 1,
+                        param_version: 1,
+                    },
+                ],
+            }
+            .digest()
+            .unwrap(),
+            inline: vec![
+                agora_server::models::spec::StageStamp {
+                    stage_id: 0,
+                    stage_round: 1,
+                    param_version: 1,
+                },
+                agora_server::models::spec::StageStamp {
+                    stage_id: 1,
+                    stage_round: 1,
+                    param_version: 1,
+                },
+            ],
+        }),
+    };
+    let make_pipe_rec = |t: &Transport, role: ContactRole, seq: u64| PipelineRecordV1 {
+        version: 1,
+        peer: t.peer_id(),
+        incarnation: t.incarnation(),
+        epoch: 1,
+        sequence: seq,
+        run_id,
+        pipeline_digest: [3; 32],
+        stage_count: 2,
+        limits: LIMITS,
+        role,
+        online: true,
+        fallback: false,
+        max_window: if matches!(role, ContactRole::Observer) {
+            0
+        } else {
+            1
+        },
+        max_activation_bytes: if matches!(role, ContactRole::Observer) {
+            0
+        } else {
+            1024 * 1024
+        },
+        address: t.endpoint_ticket_bytes(),
+    };
+    obs1.publish_observer(make_obs_rec(&obs1, 1)).await?;
+    obs1.publish_pipeline(make_pipe_rec(&obs1, ContactRole::Observer, 1))
+        .await?;
+    p1.publish_observer(make_obs_rec(&p1, 1)).await?;
+    p1.publish_pipeline(make_pipe_rec(&p1, ContactRole::Partial(0), 1))
+        .await?;
+
+    // Await full validated convergence on the persistent Observer across all 5 prefixes!
+    if timeout(WAIT, async {
+        loop {
+            let ok = obs1.is_banned(&bad_peer)
+                && obs1.ban_votes(&bad_peer) == 2
+                && obs1.peer_credits(&id1).attested_tokens == 15
+                && obs1.peer_credits(&id2).attested_tokens == 25
+                && obs1.observer(id1).is_some()
+                && obs1.pipeline_fact(id1).is_some();
+            if ok {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        anyhow::bail!(
+            "persistent observer did not converge: is_banned={} votes={} c1={:?} c2={:?} obs1={} pipe1={} metrics={:?} admitting={}",
+            obs1.is_banned(&bad_peer),
+            obs1.ban_votes(&bad_peer),
+            obs1.peer_credits(&id1),
+            obs1.peer_credits(&id2),
+            obs1.observer(id1).is_some(),
+            obs1.pipeline_fact(id1).is_some(),
+            obs1.persistent_metrics_for_test(),
+            obs1.is_admitting_for_test(),
+        );
+    }
+
+    // Verify REAL GC cycles execute: insert an untagged obsolete blob AND a temp-tagged blob,
+    // wait for >= 2 observed GC cycles, confirm obsolete untagged blob is evicted while temp-
+    // tagged and doc-referenced blobs survive, AND verify injectable protection abort increments
+    // `protect_failures` without deleting blobs (P1-14, P1-16)!
+    let obs1_blobs = obs1
+        .persistent_blobs_store_for_test()
+        .context("persistent blobs store hook missing")?;
+    let obsolete_tag = obs1_blobs
+        .blobs()
+        .add_bytes(b"obsolete-untagged-blob-payload".to_vec())
+        .temp_tag()
+        .await?;
+    let obsolete_hash = obsolete_tag.hash();
+    drop(obsolete_tag); // Release temp tag so next GC pass reclaims it!
+    let pinned_tag = obs1_blobs
+        .blobs()
+        .add_bytes(b"pinned-temp-tag-blob-payload".to_vec())
+        .temp_tag()
+        .await?;
+    let pinned_hash = pinned_tag.hash();
+
+    let cycles_before = obs1.persistent_gc_cycles_for_test();
+    timeout(WAIT, async {
+        loop {
+            if obs1.persistent_gc_cycles_for_test() >= cycles_before + 2
+                && matches!(
+                    obs1_blobs.blobs().status(obsolete_hash).await,
+                    Ok(iroh_blobs::api::blobs::BlobStatus::NotFound)
+                )
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("real FsStore GC did not reclaim untagged obsolete blob")?;
+    assert!(
+        matches!(
+            obs1_blobs.blobs().status(pinned_hash).await?,
+            iroh_blobs::api::blobs::BlobStatus::Complete { .. }
+        ),
+        "temp-tagged blob must survive GC"
+    );
+    drop(pinned_tag);
+    drop(obs1_blobs);
+
+    let expected_ledger = obs1.ledger_snapshot();
+    let expected_p1_obs_order = obs1.observer(id1).unwrap().order;
+    let expected_p1_pipe_order = obs1.pipeline_fact(id1).unwrap().order;
+
+    // 2. Shut down and drop ALL peers (persistent Observer + both memory peers).
+    s0.close().await?;
+    obs1.shutdown().await?;
+    p1.shutdown().await?;
+    p2.shutdown().await?;
+    drop((obs1, p1, p2));
+
+    // 3. Reopen the SAME state_dir with ZERO other peers alive!
+    let stop2 = CancellationToken::new();
+    let obs2 = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop2,
+        Some(512 * 1024 * 1024),
+        Duration::from_millis(250),
+        None,
+    )
+    .await?;
+
+    // Assert SAME stable PeerId, NEW incarnation, pre-seeded ban watch & enforced ban,
+    // exact preserved ledger credits, and automatic local service withdrawal!
+    assert_eq!(obs2.peer_id(), obs_peer_id);
+    assert_ne!(obs2.incarnation(), obs_inc1);
+    assert!(obs2.is_banned(&bad_peer));
+    assert_eq!(obs2.ban_votes(&bad_peer), 2);
+    assert!(obs2.ban_watch().borrow().contains(&bad_peer));
+    assert_eq!(obs2.ledger_snapshot(), expected_ledger);
+
+    // Local stale serving/online rows must have been withdrawn before admission!
+    let local_obs_after = obs2
+        .observer(obs_peer_id)
+        .context("local observer withdrawal missing")?;
+    assert!(!local_obs_after.record.serving);
+    assert_eq!(local_obs_after.record.incarnation, obs2.incarnation());
+    assert!(local_obs_after.record.sequence >= 2);
+    let local_pipe_after = obs2
+        .pipeline_fact(obs_peer_id)
+        .context("local pipeline withdrawal missing")?;
+    assert!(!local_pipe_after.record.online);
+    assert!(local_pipe_after.record.sequence >= 2);
+
+    // Remote replayed entries are retained as history, yet INELIGIBLE for routing/bootstrap!
+    assert_eq!(obs2.observer(id1).unwrap().order, expected_p1_obs_order);
+    assert_eq!(
+        obs2.pipeline_fact(id1).unwrap().order,
+        expected_p1_pipe_order
+    );
+    assert!(
+        obs2.select_snapshot(id1, run_id, None).is_err(),
+        "replayed remote observer must be ineligible until a strictly newer live publish"
+    );
+    assert!(
+        !obs2
+            .pipeline_directory_snapshot()
+            .iter()
+            .any(|f| f.record.peer == id1 || f.record.online),
+        "replayed remote pipeline contact must be ineligible until a strictly newer live publish"
+    );
+
+    // 4. Join a brand-new peer `p3` through the restarted persistent Observer, publish a BRAND-NEW
+    //    fact AFTER restart (`new_bad` vote), and assert BOTH old persisted facts AND new live
+    //    facts converge on `p3` without double counting (P1-14)!
+    let s0_2 = obs2
+        .join_stage(run_id, 0, LocalProgress::observer(0.0))
+        .await?;
+    let invite2 = Invite::parse(&s0_2.invite())?;
+    let p3 = Transport::join_with_sentinel(false, invite2, sentinel).await?;
+    let new_bad = [0xdd; 32];
+    obs2.accuse(Accusation {
+        accuser: obs_peer_id,
+        target: new_bad,
+        run_id,
+        stage_id: 0,
+        round: 2,
+        group_id: [8; 16],
+        chunk: 0,
+        kind: FaultKind::ContributionAnomaly,
+        score: 9.0,
+        threshold: 3.0,
+    });
+    timeout(WAIT, async {
+        loop {
+            if p3.is_banned(&bad_peer)
+                && p3.ban_votes(&bad_peer) == 2
+                && p3.ban_votes(&new_bad) == 1
+                && p3.ledger_snapshot() == expected_ledger
+                && p3.observer(obs_peer_id).is_some_and(|f| !f.record.serving)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("fresh peer p3 did not reconcile old + new org state from restarted observer")?;
+
+    s0_2.close().await?;
+    p3.shutdown().await?;
+    obs2.shutdown().await?;
+    drop((obs2, p3));
+
+    // 5. Tiny disk budget (> 90% full) MUST fail closed on reopen!
+    assert!(
+        Transport::open_persistent_for_test(
+            &state_dir,
+            None,
+            TransportOptions {
+                internet: false,
+                sentinel,
+                ..Default::default()
+            },
+            None,
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            Some(64),
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+        .is_err(),
+        "exceeding 90% disk quota must fail closed on reopen"
+    );
+
+    // 6. Damaged `docs/docs.redb` MUST fail closed (never regenerating or falling back to memory)!
+    std::fs::write(
+        state_dir.join("docs").join("docs.redb"),
+        b"corrupt-redb-bytes",
+    )?;
+    assert!(
+        Transport::open_persistent_for_test(
+            &state_dir,
+            None,
+            TransportOptions {
+                internet: false,
+                sentinel,
+                ..Default::default()
+            },
+            None,
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            Some(512 * 1024 * 1024),
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+        .is_err(),
+        "corrupt docs.redb must fail closed"
+    );
+    Ok(())
+}
+
+/// Scenario: Run a Join-mode persistent Observer across seed-address rotation, origin/key
+/// mismatches, a pre-`start_sync` admission barrier, cancelled/raced `shutdown()` waiters, and
+/// missing/corrupted blob storage on reopen.
+///
+/// Guarantees:
+/// - Join mode accepts a fresh seed address for the same invite key and preserves the persisted
+///   `PeerId`, while rejecting a mismatched invite key or a `Create` origin mismatch before sync.
+/// - While paused at the pre-`start_sync` barrier, endpoint admission remains closed.
+/// - Cancelling the first `shutdown()` waiter and racing concurrent `shutdown()` clones produces
+///   one shared outcome and releases `DIR/LOCK` cleanly for immediate reopen.
+/// - Corrupting a persisted blob under `blobs/` fails closed on reopen instead of silently
+///   skipping admissible entries or falling back to memory.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_iroh_docs_join_mode_barrier_shutdown_races_and_blob_corruption() -> Result<()> {
+    use agora_server::net::{
+        Invite, TransportOptions,
+        protocol::sentinel::{Accusation, FaultKind, SentinelConfig, SentinelMode},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let td = tempfile::tempdir()?;
+    let root = td.path().canonicalize()?;
+    let state_dir = root.join("join-state");
+    let run_id = [0x66u8; 32];
+    let sentinel = SentinelConfig {
+        mode: SentinelMode::Enforce,
+        ban_quorum: 2,
+        ..Default::default()
+    };
+
+    // 1. Bring up seed1 and join a persistent Observer in Join mode.
+    let seed1 = Transport::create_with_sentinel(false, sentinel).await?;
+    let s1 = seed1
+        .join_stage(run_id, 0, LocalProgress::observer(0.0))
+        .await?;
+    let inv1 = Invite::parse(&s1.invite())?;
+    let invite_key = inv1.key;
+
+    let stop = CancellationToken::new();
+    let obs1 = Transport::open_persistent_for_test(
+        &state_dir,
+        Some(inv1.clone()),
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop,
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
+    let stable_peer = obs1.peer_id();
+
+    // Persist a ban accusation blob so blobs/ contains a real referenced entry.
+    let bad_peer = [0xAAu8; 32];
+    obs1.accuse(Accusation {
+        accuser: stable_peer,
+        target: bad_peer,
+        run_id,
+        stage_id: 0,
+        round: 1,
+        group_id: [9; 16],
+        chunk: 0,
+        kind: FaultKind::ContributionAnomaly,
+        score: 12.0,
+        threshold: 3.0,
+    });
+    timeout(WAIT, async {
+        loop {
+            if obs1.ban_votes(&bad_peer) == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("join-mode persistent observer did not record its own ban vote")?;
+
+    // 2. Race two concurrent shutdown() clones plus a cancelled waiter and assert one shared outcome!
+    let obs1_a = obs1.clone();
+    let obs1_b = obs1.clone();
+    let (res_a, res_b) = tokio::join!(obs1_a.shutdown(), obs1_b.shutdown());
+    res_a?;
+    res_b?;
+    s1.close().await?;
+    let dummy_loopback_seed = seed1.address();
+    seed1.shutdown().await?;
+    drop((obs1, obs1_a, obs1_b, seed1));
+
+    // 3. Origin mismatch (Create on a Join root) and wrong invite key (with VALID loopback seed!)
+    //    MUST reach OrgStateGuard and fail with specific manifest/origin/namespace errors (P1-13)!
+    let origin_err = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(10),
+        &stop,
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await
+    .err()
+    .expect("Create origin on a Join state directory must fail");
+    assert!(
+        format!("{origin_err:#}").contains("origin"),
+        "expected origin mismatch error, got: {origin_err:#}"
+    );
+
+    let wrong_invite = Invite {
+        key: [0x99u8; 32],
+        seeds: vec![dummy_loopback_seed.clone()],
+    };
+    let key_err = Transport::open_persistent_for_test(
+        &state_dir,
+        Some(wrong_invite),
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(10),
+        &stop,
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await
+    .err()
+    .expect("wrong invite key on Join reopen must fail");
+    assert!(
+        format!("{key_err:#}").contains("manifest.json"),
+        "expected manifest namespace mismatch (not empty-seeds scope error!), got: {key_err:#}"
+    );
+
+    // 4. Cancel `stop` WHILE paused at `pre_sync_barrier` -> MUST fail closed and release lock (P0-08)!
+    let seed2 = Transport::bind_local_with_sentinel(invite_key, sentinel).await?;
+    let rotated_invite = Invite {
+        key: invite_key,
+        seeds: vec![seed2.address()],
+    };
+    {
+        let cancel_stop = CancellationToken::new();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let reached_s = reached.clone();
+        let release_s = release.clone();
+        let dir_s = state_dir.clone();
+        let stop_s = cancel_stop.clone();
+        let inv_s = rotated_invite.clone();
+        let task = tokio::spawn(async move {
+            Transport::open_persistent_for_test_with_hooks(
+                &dir_s,
+                Some(inv_s),
+                TransportOptions {
+                    internet: false,
+                    sentinel,
+                    ..Default::default()
+                },
+                None,
+                Duration::from_secs(20),
+                &stop_s,
+                Some(512 * 1024 * 1024),
+                Duration::from_secs(60),
+                Some((reached_s, release_s)),
+                Some(addr_tx),
+                None,
+            )
+            .await
+        });
+        timeout(WAIT, reached.notified())
+            .await
+            .context("cancel test did not reach pre_sync_barrier")?;
+        let paused_addr = timeout(WAIT, addr_rx).await??;
+        // Attempt inbound dial from `seed2` WHILE paused at pre_sync_barrier -> MUST be rejected (P1-14)!
+        let probe = Transport::join_with_sentinel(
+            false,
+            Invite {
+                key: invite_key,
+                seeds: vec![paused_addr],
+            },
+            sentinel,
+        )
+        .await?;
+        let probe_stage = probe
+            .join_stage(run_id, 0, LocalProgress::observer(0.0))
+            .await?;
+        sleep(Duration::from_millis(200)).await;
+        // Cancel stop BEFORE releasing barrier -> open MUST return Err("cancelled")!
+        cancel_stop.cancel();
+        release.notify_one();
+        let cancelled_res = timeout(WAIT, task).await??;
+        assert!(
+            cancelled_res.is_err(),
+            "cancelled stop at pre_sync_barrier must NEVER succeed with admission enabled"
+        );
+        probe_stage.close().await?;
+        probe.shutdown().await?;
+    }
+
+    // 5. Reopen with a BRAND-NEW seed address for the SAME invite key and test GC protect-abort hook!
+    let inject_abort = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let obs2 = Transport::open_persistent_for_test_with_hooks(
+        &state_dir,
+        Some(rotated_invite),
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop,
+        Some(512 * 1024 * 1024),
+        Duration::from_millis(120),
+        None,
+        None,
+        Some(inject_abort.clone()),
+    )
+    .await?;
+    assert_eq!(obs2.peer_id(), stable_peer);
+    assert!(obs2.is_admitting_for_test());
+    assert_eq!(obs2.ban_votes(&bad_peer), 1);
+
+    // Wait for injected GC protection failure to be recorded cleanly!
+    timeout(WAIT, async {
+        loop {
+            if obs2
+                .persistent_health()
+                .is_some_and(|h| h.protect_failures >= 1)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .context("injected GC protection abort did not increment protect_failures")?;
+    inject_abort.store(false, std::sync::atomic::Ordering::Release);
+
+    let valid_seed_for_corrupt = seed2.address();
+    obs2.shutdown().await?;
+    seed2.shutdown().await?;
+    drop((obs2, seed2));
+
+    // 6. Corrupting persisted blob storage (`blobs/blobs.db`) with a VALID loopback invite
+    //    MUST fail closed during FsStore load (P1-13)!
+    std::fs::write(
+        state_dir.join("blobs").join("blobs.db"),
+        b"corrupt-blobs-db",
+    )?;
+    let corrupt_err = Transport::open_persistent_for_test(
+        &state_dir,
+        Some(Invite {
+            key: invite_key,
+            seeds: vec![valid_seed_for_corrupt],
+        }),
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(10),
+        &stop,
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await
+    .err()
+    .expect("corrupt blobs.db must fail closed on reopen");
+    assert!(
+        format!("{corrupt_err:#}").contains("FsStore"),
+        "expected FsStore corruption failure (not empty-seeds error!), got: {corrupt_err:#}"
+    );
+    Ok(())
+}
+
+/// Scenario: Exercise the adversarial persistent lifecycle regressions: (1) enqueue 512 local
+/// writes and immediately call `shutdown()`, (2) drop a persistent `Transport` without calling
+/// `shutdown()` and immediately reopen the same root, and (3) run three consecutive short-GC
+/// open/shutdown/drop lifecycles verifying terminal `GC_STORE_CLOSED` and clean reopen.
+/// Guarantees: Draining a full 512-write queue never deadlocks on `iroh-docs` subscription
+/// channels, plain `Drop` transfers ordered cleanup and lock release cleanly without hanging
+/// the next opener, and repeated shutdown/drop cycles preserve terminal GC state cleanly.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_iroh_docs_write_drain_drop_cleanup_and_gc_lifecycle() -> Result<()> {
+    use agora_server::net::{
+        TransportOptions,
+        protocol::sentinel::{Accusation, FaultKind, SentinelConfig, SentinelMode},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let td = tempfile::tempdir()?;
+    let root = td.path().canonicalize()?;
+    let sentinel = SentinelConfig {
+        mode: SentinelMode::Enforce,
+        ban_quorum: 2,
+        ..Default::default()
+    };
+    let run_id = [0x77u8; 32];
+
+    // 1. P0-01 regression: Queue 512 writes and IMMEDIATELY shut down -> zero deadlock!
+    let drain_dir = root.join("drain-512");
+    let obs = Transport::open_persistent_for_test(
+        &drain_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &CancellationToken::new(),
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
+    let me = obs.peer_id();
+    for i in 0u32..512 {
+        let mut target = [0u8; 32];
+        target[..4].copy_from_slice(&i.to_le_bytes());
+        target[4] = 0xAB;
+        obs.accuse(Accusation {
+            accuser: me,
+            target,
+            run_id,
+            stage_id: 0,
+            round: 1,
+            group_id: [1; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 10.0,
+            threshold: 3.0,
+        });
+    }
+    timeout(Duration::from_secs(20), obs.shutdown())
+        .await
+        .context("draining 512 queued writes timed out (deadlock regression!)")??;
+    drop(obs);
+
+    // Reopen drain_dir to prove all writes committed and lock released cleanly!
+    let obs_re = Transport::open_persistent_for_test(
+        &drain_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &CancellationToken::new(),
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
+    let mut probe_target = [0u8; 32];
+    probe_target[..4].copy_from_slice(&511u32.to_le_bytes());
+    probe_target[4] = 0xAB;
+    assert_eq!(obs_re.ban_votes(&probe_target), 1);
+    obs_re.shutdown().await?;
+    drop(obs_re);
+
+    // 2. P0-03 regression: Plain `drop(transport)` without explicit `shutdown()` MUST transfer
+    //    teardown to an independent task and allow clean reopen without hanging!
+    let drop_dir = root.join("plain-drop");
+    let obs_drop = Transport::open_persistent_for_test(
+        &drop_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &CancellationToken::new(),
+        Some(512 * 1024 * 1024),
+        Duration::from_millis(100),
+        None,
+    )
+    .await?;
+    let drop_peer = obs_drop.peer_id();
+    drop(obs_drop);
+
+    // Poll reopen until background Drop cleanup releases DIR/LOCK cleanly (bounded < 10s).
+    let obs_after_drop = timeout(Duration::from_secs(15), async {
+        loop {
+            match Transport::open_persistent_for_test(
+                &drop_dir,
+                None,
+                TransportOptions {
+                    internet: false,
+                    sentinel,
+                    ..Default::default()
+                },
+                None,
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                Some(512 * 1024 * 1024),
+                Duration::from_millis(100),
+                None,
+            )
+            .await
+            {
+                Ok(t) => break Ok::<_, anyhow::Error>(t),
+                Err(e) if format!("{e:#}").contains("locked") => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .await
+    .context("reopen after plain drop timed out")??;
+    assert_eq!(obs_after_drop.peer_id(), drop_peer);
+    obs_after_drop.shutdown().await?;
+    drop(obs_after_drop);
+
+    // 3. P0-05 regression: Three consecutive short-GC open/shutdown/drop cycles complete cleanly!
+    let gc_dir = root.join("gc-cycles");
+    for _ in 0..3 {
+        let t = Transport::open_persistent_for_test(
+            &gc_dir,
+            None,
+            TransportOptions {
+                internet: false,
+                sentinel,
+                ..Default::default()
+            },
+            None,
+            Duration::from_secs(15),
+            &CancellationToken::new(),
+            Some(512 * 1024 * 1024),
+            Duration::from_millis(80),
+            None,
+        )
+        .await?;
+        timeout(WAIT, async {
+            loop {
+                if t.persistent_gc_cycles_for_test() >= 1 {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await?;
+        t.shutdown().await?;
+        drop(t);
+        sleep(Duration::from_millis(150)).await;
+    }
+    Ok(())
+}

@@ -1130,6 +1130,11 @@ mod tests {
         Ok(Sha256::digest(&out).into())
     }
 
+    /// Scenario: Scan mixed BF16/F32 safetensors fixtures with padded headers, chunk boundaries
+    /// above `STREAM_CHUNK_ELEMS`, skipped-stage NaN/±Inf in both dtypes, bad scope/shape/EOF,
+    /// zero-stage-build counting, and a 192-parameter OLMicro sparse-file header.
+    /// Guarantees: `verify_full` matches full/selective load SHA-256 digests with zero stage
+    /// builds and rejects every schema, EOF, and non-finite violation including skipped stages.
     #[test]
     fn verify_full_mixed_bf16_f32_chunk_boundary_and_rejections() -> Result<()> {
         use crate::models::{pipeline::PipelineSpec, spec::Split, toy::ToyCausalLm};

@@ -8,8 +8,8 @@ use std::{fs, io::Read, net::SocketAddr, path::Path, path::PathBuf, time::Durati
 
 use agora_server::{
     core::{
-        BootstrapFromObserver, ObserverConfig, Participation, PipelineOptions, PipelineRole,
-        RunPlanV1, TrainOptions, TrainingConfig,
+        BootstrapFromObserver, ObserverConfig, ObserverOptions, Participation, PipelineOptions,
+        PipelineRole, RunPlanV1, TrainOptions, TrainingConfig,
         server::{
             descriptor::parse_hex_digest,
             partial::{
@@ -259,6 +259,8 @@ struct ObserverFileConfig {
     serve_checkpoints: Option<bool>,
     /// Optional explicit trusted Observer pin for startup catch-up bootstrap.
     bootstrap_from_observer: Option<BootstrapJson>,
+    /// Optional private directory for persistent `iroh-docs` + `FsStore` state (ADR 010).
+    org_state_dir: Option<PathBuf>,
 }
 
 /// Offline `RunPlanV1` generator arguments.
@@ -410,6 +412,9 @@ struct ObserveArgs {
     /// Directory for periodic and graceful-shutdown checkpoints.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Optional private directory for persistent `iroh-docs` + `FsStore` state (ADR 010).
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
     /// Enable public Iroh address discovery and default relays.
     #[arg(long)]
     internet: bool,
@@ -427,6 +432,7 @@ struct ResolvedTrain {
 struct ResolvedObserve {
     model: ModelId,
     config: ObserverConfig,
+    options: ObserverOptions,
 }
 
 fn bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -951,8 +957,15 @@ impl ObserveArgs {
             save_interval: file.save_interval_secs.map(Duration::from_secs),
             serve_checkpoints: file.serve_checkpoints.unwrap_or(true),
         };
-        model.validate_observer(&config)?;
-        Ok(ResolvedObserve { model, config })
+        let options = ObserverOptions {
+            org_state_dir: self.state_dir.or(file.org_state_dir),
+        };
+        model.validate_observer_with_options(&config, &options)?;
+        Ok(ResolvedObserve {
+            model,
+            config,
+            options,
+        })
     }
 }
 
@@ -1038,9 +1051,15 @@ pub(super) async fn run() -> Result<()> {
             }
         }
         Cli::Observe(args) => {
-            let ResolvedObserve { model, config } = args.resolve()?;
+            let ResolvedObserve {
+                model,
+                config,
+                options,
+            } = args.resolve()?;
             let stop = install_shutdown_signals();
-            model.observe(config, stop, output::report).await
+            model
+                .observe_with_options(config, options, stop, output::report)
+                .await
         }
     }
 }
@@ -1311,6 +1330,11 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Parse `fetch --revision`/`--weights-sha256` options, Toy revision rejection,
+    /// `--worker --weights` exclusion, and `--weights` precedence across `plan`, `train`,
+    /// direct `--stage 0`/`--stage 1`, and `observe`.
+    /// Guarantees: Malformed pins and Toy revisions fail before I/O, and CLI `--weights` always
+    /// overrides JSON `weights` over `None` across every consumer.
     #[tokio::test]
     async fn fetch_cli_options_and_weights_precedence() -> Result<()> {
         let parse_fetch = |args: &[&str]| -> Result<(ModelId, Option<PathBuf>, FetchOptions)> {
@@ -1576,6 +1600,196 @@ mod tests {
             .config
             .weights,
             Some(PathBuf::from("obs_cli.safetensors"))
+        );
+        Ok(())
+    }
+
+    /// Scenario: Parse `observe --state-dir` and `org_state_dir` JSON options across missing,
+    /// null, JSON-only, CLI-override, duplicate, unsafe/overlapping paths, and non-observe commands.
+    /// Guarantees: CLI overrides JSON over ephemeral memory default, unsafe or overlapping paths
+    /// and non-observer uses are rejected, and legacy `ObserverConfig` struct literals still compile.
+    #[test]
+    fn observe_state_dir_precedence_validation_and_exclusions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let base_s2 = train(&["--solo"])?.config;
+        let meta = Olmicro.metadata()?;
+        let identity = build_run_identity(
+            &Olmicro,
+            &Split::Balanced { stages: 2 },
+            RunInputs::from_training(&base_s2)?,
+            [0x33; 32],
+            meta.base_weights_sha256,
+            base_s2.timeout,
+        )?;
+        let plan_path = root.join("plan.json");
+        fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
+
+        let json_state = root.join("json-state");
+        let cli_state = root.join("cli-state");
+        let obs_null = root.join("obs_null.json");
+        fs::write(&obs_null, r#"{"org_state_dir": null}"#)?;
+        let obs_json = root.join("obs_json.json");
+        fs::write(
+            &obs_json,
+            format!(r#"{{"org_state_dir": "{}"}}"#, json_state.display()),
+        )?;
+
+        // Missing or null selects ephemeral memory mode.
+        assert_eq!(
+            observe(&["--run-plan", plan_path.to_str().unwrap()])?
+                .options
+                .org_state_dir,
+            None
+        );
+        assert_eq!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_null.to_str().unwrap(),
+            ])?
+            .options
+            .org_state_dir,
+            None
+        );
+        // JSON-only sets org_state_dir.
+        assert_eq!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_json.to_str().unwrap(),
+            ])?
+            .options
+            .org_state_dir,
+            Some(json_state.clone())
+        );
+        // CLI `--state-dir` overrides JSON `org_state_dir`.
+        assert_eq!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_json.to_str().unwrap(),
+                "--state-dir",
+                cli_state.to_str().unwrap(),
+            ])?
+            .options
+            .org_state_dir,
+            Some(cli_state.clone())
+        );
+
+        // Reject duplicate `--state-dir`, empty, relative, `..`, and overlapping `--out`.
+        assert!(
+            Cli::try_parse_from([
+                "agora-server",
+                "observe",
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--state-dir",
+                cli_state.to_str().unwrap(),
+                "--state-dir",
+                json_state.to_str().unwrap(),
+            ])
+            .is_err()
+        );
+        for bad in ["", "relative/state", &root.join("a/../b").to_string_lossy()] {
+            assert!(
+                observe(&[
+                    "--run-plan",
+                    plan_path.to_str().unwrap(),
+                    "--state-dir",
+                    bad,
+                ])
+                .is_err(),
+                "must reject unsafe state-dir {bad:?}"
+            );
+        }
+        assert!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--out",
+                cli_state.to_str().unwrap(),
+                "--state-dir",
+                cli_state.to_str().unwrap(),
+            ])
+            .is_err(),
+            "must reject --state-dir overlapping --out"
+        );
+
+        // Reject `--state-dir` on train (including --solo, --local, --local-roles, --worker),
+        // plan, fetch, and `org_state_dir` in trainer JSON.
+        for cmd in [
+            vec!["agora-server", "train", "--state-dir", "/tmp/x"],
+            vec!["agora-server", "train", "--solo", "--state-dir", "/tmp/x"],
+            vec![
+                "agora-server",
+                "train",
+                "--local",
+                "2",
+                "--state-dir",
+                "/tmp/x",
+            ],
+            vec![
+                "agora-server",
+                "train",
+                "--local-roles",
+                "full,observer",
+                "--state-dir",
+                "/tmp/x",
+            ],
+            vec!["agora-server", "train", "--worker", "--state-dir", "/tmp/x"],
+            vec![
+                "agora-server",
+                "plan",
+                "--out",
+                "p.json",
+                "--state-dir",
+                "/tmp/x",
+            ],
+            vec!["agora-server", "fetch", "--state-dir", "/tmp/x"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&cmd).is_err(),
+                "must reject --state-dir on {cmd:?}"
+            );
+        }
+        let bad_train_json = root.join("train_state.json");
+        fs::write(&bad_train_json, r#"{"org_state_dir":"/tmp/x"}"#)?;
+        assert!(train(&["--solo", "--config", bad_train_json.to_str().unwrap()]).is_err());
+
+        // Verify legacy ObserverConfig struct literal (without org_state_dir) still compiles,
+        // and that persistent library validation rejects `Create(2)` while accepting `Create(1)` (P1-12)!
+        let mut legacy = ObserverConfig {
+            plan: identity.plan,
+            model_dir: PathBuf::from("models/olmicro-275m-base"),
+            weights: None,
+            out: PathBuf::from("runs/olmicro"),
+            participation: Participation::Create(1),
+            internet: false,
+            relay: None,
+            serve_relay: None,
+            sentinel: SentinelConfig::default(),
+            threads: 2,
+            bandwidth_mbps: 0.0,
+            startup_timeout: Duration::from_secs(60),
+            bootstrap_from_observer: None,
+            snapshot_interval: Duration::from_secs(60),
+            save_interval: None,
+            serve_checkpoints: true,
+        };
+        let opts_persist = ObserverOptions {
+            org_state_dir: Some(cli_state.clone()),
+        };
+        legacy.validate_with_options(&Olmicro, &opts_persist)?;
+        legacy.participation = Participation::Create(2);
+        assert!(
+            legacy
+                .validate_with_options(&Olmicro, &opts_persist)
+                .is_err(),
+            "persistent library ObserverConfig must reject Create(2)"
         );
         Ok(())
     }

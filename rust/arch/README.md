@@ -18,6 +18,7 @@ evolves cleanly into Phase 2 (Full Observer + multi-topic directory) and Phase 3
 | [007-multi-stage-observer.md](007-multi-stage-observer.md) | Concurrent stage sessions, CPU Full Observers, streaming checkpoint bootstrap and verification plan | Implemented (Slice 2C) |
 | [008-partial-trainers.md](008-partial-trainers.md) | Partial Trainers, stateless `agora/pipeline/1` RPCs, bounded activation leases, Full fallback, and pipeline SENTINEL | Implemented (Phase 3) |
 | [009-olmicro-intermediate-checkpoints.md](009-olmicro-intermediate-checkpoints.md) | Verified OLMicro intermediate weights, initial checkpoint identity and fresh AdamW state | Implemented |
+| [010-persistent-iroh-docs.md](010-persistent-iroh-docs.md) | Persistent `iroh-docs` and `FsStore` for long-running Observers | Implemented |
 
 ## Phased Roadmap
 

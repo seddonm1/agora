@@ -679,9 +679,11 @@ fn partial_cli_validation_failures() -> Result<()> {
     Ok(())
 }
 
-/// ADR 009 end-to-end `--weights` test: distinct finite full Toy checkpoint passed via CLI
-/// `--weights` across `plan`, mixed `--local --local-roles` (`stage=0,stage=1,observer`),
-/// plan-vs-weights mismatch rejection, and downstream `--stage 1` / bootstrap exclusions.
+/// Scenario: Pass a distinct finite full Toy checkpoint via CLI `--weights` across `plan`,
+/// mixed `--local --local-roles` (`observer`, `full`, `fallback`), mismatched `observe`/Partial/
+/// FullFallback launches, and downstream `--stage 1` / `bootstrap_from_observer` exclusions.
+/// Guarantees: `plan` binds the alternate checkpoint SHA-256, all compatible roles agree,
+/// mismatched checkpoints are rejected fail-closed, and invalid flag combinations fail.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
@@ -991,5 +993,275 @@ fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
             "expected exact weights/bootstrap conflict for {label}, got:\n{boot_err}"
         );
     }
+    Ok(())
+}
+
+/// Scenario: Launch `agora-server observe --state-dir` as OS process 1, race a second OS
+/// process against the same `--state-dir`, gracefully stop process 1 with SIGTERM, inspect
+/// Unix directory/file permissions, and restart process 3 on the same `--state-dir`.
+/// Guarantees: Concurrent processes are rejected via `DIR/LOCK`, state files stay `0700`/`0600`,
+/// and the restarted Observer cleanly reopens and preserves the exact same `peer=` identity.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn persistent_observer_cli_state_dir_lock_contention_and_restart() -> Result<()> {
+    use agora_server::models::toy::ToyCausalLm;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let model_dir = root.join("toy-model");
+    let (_toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = root.join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    let train_cfg = root.join("train.json");
+    fs::write(
+        &train_cfg,
+        format!(
+            r#"{{"model":"toy","model_dir":"{}","pipeline_stages":2,"steps":2,"sync_every":1,"batch":2,"context":4,"device":"cpu"}}"#,
+            model_dir.display()
+        ),
+    )?;
+    let plan_path = root.join("plan.json");
+    let plan_out = watchdog::run(
+        Command::new(BINARY)
+            .args(["plan", "--config"])
+            .arg(&train_cfg)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&plan_path),
+        Duration::from_secs(30),
+    )?;
+    ensure!(
+        plan_out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    let obs_cfg = root.join("obs.json");
+    fs::write(
+        &obs_cfg,
+        format!(
+            r#"{{"model":"toy","model_dir":"{}","startup_timeout_secs":30}}"#,
+            model_dir.display()
+        ),
+    )?;
+    let state_dir = root.join("obs-state");
+    let out_dir = root.join("obs-out");
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+        fn id(&self) -> u32 {
+            self.0.as_ref().unwrap().id()
+        }
+        fn wait_bounded(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+            let child = self.0.as_mut().unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    self.0 = None;
+                    return Ok(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.0 = None;
+                    anyhow::bail!("persistent observer subprocess did not exit within {timeout:?}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let spawn_and_read_peer = || -> Result<(ChildGuard, String)> {
+        let mut child = Command::new(BINARY)
+            .args(["observe", "--run-plan"])
+            .arg(&plan_path)
+            .arg("--config")
+            .arg(&obs_cfg)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_buf_bg = stderr_buf.clone();
+        // Drain stderr continuously so a verbose child can never block on a full pipe (P1-15).
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let mut s = stderr_buf_bg.lock().unwrap();
+                if s.len() < 16_384 {
+                    s.push_str(&line);
+                    s.push('\n');
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            let mut sent = false;
+            // Keep draining stdout until EOF so the child never receives SIGPIPE!
+            for line in reader.lines().map_while(Result::ok) {
+                if !sent
+                    && line.starts_with("role=observer ")
+                    && let Some(peer) = line
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("peer="))
+                {
+                    let _ = tx.send(peer.to_string());
+                    sent = true;
+                }
+            }
+        });
+        let mut guard = ChildGuard::new(child);
+        let peer = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = guard.wait_bounded(Duration::from_secs(2));
+                anyhow::bail!(
+                    "observer did not emit role=observer; stderr:\n{}",
+                    stderr_buf.lock().unwrap()
+                );
+            }
+        };
+        Ok((guard, peer))
+    };
+
+    // 1. Launch process 1 and wait until it is live (holding DIR/LOCK).
+    let (mut child1, peer1) = spawn_and_read_peer()?;
+
+    // 2. Race process 2 against the SAME `--state-dir` -> MUST fail immediately on LOCK!
+    let contender = watchdog::run(
+        Command::new(BINARY)
+            .args(["observe", "--run-plan"])
+            .arg(&plan_path)
+            .arg("--config")
+            .arg(&obs_cfg)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--state-dir")
+            .arg(&state_dir),
+        Duration::from_secs(15),
+    )?;
+    let contender_err = String::from_utf8_lossy(&contender.stderr);
+    assert!(
+        !contender.status.success() && contender_err.contains("locked"),
+        "second process must fail with lock contention, got:\n{contender_err}"
+    );
+
+    // 3. Stop process 1 gracefully via SIGTERM and wait with a bounded watchdog (P1-15).
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child1.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status1 = child1.wait_bounded(Duration::from_secs(20))?;
+    ensure!(
+        status1.success(),
+        "persistent observer process 1 did not exit cleanly on SIGTERM: {status1}"
+    );
+
+    // Verify private Unix permissions (`0700` dirs, `0600` files including DBs & default-author)
+    // and capture DIR/LOCK inode to prove it is never unlinked across crashes (P1-15)!
+    #[cfg(unix)]
+    let lock_ino_before = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for d in [
+            state_dir.clone(),
+            state_dir.join("docs"),
+            state_dir.join("blobs"),
+            state_dir.join("blobs/data"),
+            state_dir.join("blobs/temp"),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(&d)?.permissions().mode() & 0o777,
+                0o700,
+                "expected 0700 on {}",
+                d.display()
+            );
+        }
+        for f in [
+            "LOCK",
+            "manifest.json",
+            "endpoint.key",
+            "seed.key",
+            "docs/docs.redb",
+            "docs/default-author",
+            "blobs/blobs.db",
+        ] {
+            let p = state_dir.join(f);
+            assert_eq!(
+                fs::symlink_metadata(&p)?.permissions().mode() & 0o777,
+                0o600,
+                "expected 0600 on {}",
+                p.display()
+            );
+        }
+        fs::symlink_metadata(state_dir.join("LOCK"))?.ino()
+    };
+
+    // 4. Restart process 3 on the SAME `--state-dir` -> MUST preserve the EXACT SAME `peer=` ID,
+    //    then abruptly SIGKILL it to simulate crash and verify LOCK inode survives & reacquires!
+    let (mut child3, peer3) = spawn_and_read_peer()?;
+    assert_eq!(
+        peer3, peer1,
+        "restarted persistent observer must keep stable peer ID"
+    );
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child3.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _status3 = child3.wait_bounded(Duration::from_secs(10))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::symlink_metadata(state_dir.join("LOCK"))?.ino(),
+            lock_ino_before,
+            "DIR/LOCK inode must remain permanent across graceful and abrupt exits"
+        );
+    }
+
+    // 5. Immediately launch process 4 after SIGKILL -> reacquires permanent LOCK & keeps peer ID!
+    let (mut child4, peer4) = spawn_and_read_peer()?;
+    assert_eq!(
+        peer4, peer1,
+        "observer restarted after SIGKILL must reacquire lock and preserve stable peer ID"
+    );
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child4.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status4 = child4.wait_bounded(Duration::from_secs(20))?;
+    ensure!(
+        status4.success(),
+        "persistent observer process 4 did not exit cleanly on SIGTERM: {status4}"
+    );
     Ok(())
 }

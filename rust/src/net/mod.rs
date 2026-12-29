@@ -25,12 +25,15 @@ pub use transport::io;
 pub use transport::{
     AcceptedRound, AllReduceOutput, ArtifactPermit, BoundaryCatalog, BoundaryLimits,
     BoundaryService, ExpectedBoundary, FrozenArtifact, GroupOffer, Invite, OfferStaleError,
-    SPARTA_ALPN, SelectedSnapshot, SharedCatalog, StageBlob, StageHealth, StageSession,
-    TransferStats, Transport, TransportOptions, VerifiedDownload, VerifiedFull, shared_catalog,
+    PersistentOrgHealth, SPARTA_ALPN, SelectedSnapshot, SharedCatalog, StageBlob, StageHealth,
+    StageSession, TransferStats, Transport, TransportOptions, VerifiedDownload, VerifiedFull,
+    shared_catalog,
 };
 pub(crate) use transport::{
-    FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall, pipeline as transport_pipeline,
-    transport_backoff_sleep, transport_boundary_build, transport_fetch_error_kind,
+    FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall,
+    org_store::{StateOrigin, validate_state_dir_path as transport_validate_state_dir},
+    pipeline as transport_pipeline, transport_backoff_sleep, transport_boundary_build,
+    transport_fetch_error_kind,
 };
 
 #[cfg(feature = "test-hooks")]

@@ -1568,6 +1568,10 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Validate default OLMicro manifest constants, `Revision::parse` acceptance/rejection
+    /// rules, HTTPS-only `curl` argv construction, and strict HTTP header block parsing.
+    /// Guarantees: Default base pins stay unchanged and invalid revisions or malformed/duplicate
+    /// headers fail closed before any I/O.
     #[test]
     fn default_manifest_and_revision_parser_rules() -> Result<()> {
         // Default pinned commit and four files() entries remain unchanged.
@@ -1796,6 +1800,11 @@ mod tests {
         out
     }
 
+    /// Scenario: Run real `curl` against a loopback HTTP server across fresh fetch with base
+    /// sentinel, partial-body retry, cache hit, commit alias, moved branch, remote ABI mutations,
+    /// orphan weights/manifest recovery, symlinks, fault modes, and concurrent races.
+    /// Guarantees: Explicit revisions resolve once via HEAD, prove ABI compatibility before
+    /// downloading weights, never touch `DIR/model.safetensors`, and leave zero leaked temps.
     #[tokio::test]
     async fn intermediate_loopback_end_to_end_cache_branch_move_and_failures() -> Result<()> {
         let pipe = tiny_pipeline()?;
@@ -2560,6 +2569,10 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Compare exact production HTTPS `curl` argv for HEAD and GET and exercise
+    /// default `fetch_one` cache hit against an isolated copy with an unavailable binary.
+    /// Guarantees: Production `curl` flags match ADR 009 verbatim and default cache hits require
+    /// zero network access and create no sidecar directories.
     #[tokio::test]
     async fn default_fetch_offline_cache_hit_and_exact_curl_argv() -> Result<()> {
         // Exact complete curl argv equality for HEAD and GET in production HTTPS mode.
@@ -2629,6 +2642,11 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Exercise HTTP retry counts (404, 501, 503), `103 Early Hints` interim responses,
+    /// immediate post-HEAD branch movement, ordered commit-only requests, oversize headers, GET
+    /// timeout, two-block redirect conflicts, and exit-23/exit-52/truncated-conflict classification.
+    /// Guarantees: Only allowlisted transient failures retry, conflicting identity metadata is
+    /// rejected without retry, and GETs strictly follow the resolved commit sequence.
     #[tokio::test]
     async fn intermediate_http_retry_allowlist_interim_headers_and_timeouts() -> Result<()> {
         let pipe = tiny_pipeline()?;
@@ -2997,6 +3015,10 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Feed positional JSON arrays, wrong ref/commit/digest fields, duplicate/missing
+    /// keys to manifest verification, and trigger a local tokenizer ABI mismatch.
+    /// Guarantees: Non-object and tampered manifests are rejected fail-closed and local ABI
+    /// mismatch errors identify both the asset filename and the resolved commit.
     #[tokio::test]
     async fn intermediate_manifest_validation_and_local_abi_diagnostics() -> Result<()> {
         let pipe = tiny_pipeline()?;
@@ -3142,6 +3164,11 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Inject directory sync failures on manifest publication and parent/ancestor creation
+    /// (both via hook and real Unix `chmod 0o300`, including `denied/new/../../model`) and inject
+    /// competing invalid winners before all five real publication targets plus pre-manifest abort.
+    /// Guarantees: Retries keep failing until directory sync succeeds, invalid winners are never
+    /// clobbered, orphan weights recover without re-downloading, and zero temp files leak.
     #[tokio::test]
     async fn intermediate_publication_sync_durability_and_real_invalid_winners() -> Result<()> {
         let pipe = tiny_pipeline()?;

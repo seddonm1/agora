@@ -6,6 +6,7 @@ pub(crate) mod follow;
 mod gossip;
 pub mod io;
 mod org_doc;
+pub(crate) mod org_store;
 pub(crate) mod pipeline;
 pub(crate) mod streams;
 #[cfg(feature = "test-hooks")]
@@ -42,6 +43,7 @@ pub use boundary::{
     shared_catalog,
 };
 pub(crate) use boundary::{VerifiedDownloadRich, VerifiedStageInstall};
+pub use org_doc::PersistentOrgHealth;
 
 pub(crate) fn transport_boundary_build(
     expected: &ExpectedBoundary,
@@ -93,15 +95,19 @@ use io::{
     PipelineOrg, SpartaNet, StreamTransport,
 };
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
     address_lookup::memory::MemoryLookup,
-    endpoint::{Connection, QuicTransportConfig, VarInt, presets},
+    endpoint::{
+        AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks,
+        QuicTransportConfig, VarInt, presets,
+    },
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_blobs::{
     BlobsProtocol,
     store::{
-        GcConfig,
+        GcConfig, ProtectOutcome,
+        fs::{FsStore, options::Options as FsStoreOptions},
         mem::{MemStore, Options as MemStoreOptions},
     },
 };
@@ -111,9 +117,10 @@ use org_doc::{OrgFact, OrgWrite};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -127,7 +134,86 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const ERR_BANNED: VarInt = VarInt::from_u32(2);
+const ERR_NOT_ADMITTING: VarInt = VarInt::from_u32(3);
 const MAX_ORG_ENVELOPES: usize = 512;
+
+const GC_GATED: u8 = 0;
+const GC_ENABLED: u8 = 1;
+pub(super) const GC_SHUTTING_DOWN: u8 = 2;
+const GC_STORE_CLOSED: u8 = 3;
+
+/// Advances the persistent GC lifecycle state monotonically (`0 -> 1 -> 2 -> 3`) so
+/// `GC_STORE_CLOSED` is strictly terminal and `Drop` can never revert it to `GC_SHUTTING_DOWN` (P0-05).
+pub(super) fn advance_gc_state(atom: &AtomicU8, target: u8) {
+    let _ = atom.fetch_max(target, Ordering::AcqRel);
+}
+
+/// Accept-only delegate for `BlobsProtocol` in persistent mode so `Router::shutdown()` shuts down
+/// `Docs` and closes connections FIRST before our shutdown task runs `blobs.sync_db()` and ONE
+/// explicit `blobs.shutdown()` (ADR 010 §Shutdown step 4).
+#[derive(Clone, Debug)]
+struct AcceptOnlyBlobsProtocol(BlobsProtocol);
+
+impl ProtocolHandler for AcceptOnlyBlobsProtocol {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        self.0.accept(conn).await
+    }
+}
+
+/// Endpoint-level admission & ban gate for persistent Observers (ADR 010 §Startup step 5).
+///
+/// Filters remembered `iroh-docs` sync peers and inbound/outbound QUIC connections before
+/// readiness and whenever a peer is banned, without holding any strong `Endpoint` reference.
+#[derive(Clone, Debug)]
+struct AdmissionEndpointHooks {
+    admitting: Arc<AtomicBool>,
+    bans: watch::Receiver<BTreeSet<PeerId>>,
+}
+
+impl EndpointHooks for AdmissionEndpointHooks {
+    async fn before_connect<'a>(
+        &'a self,
+        remote_addr: &'a EndpointAddr,
+        _alpn: &'a [u8],
+    ) -> BeforeConnectOutcome {
+        if !self.admitting.load(Ordering::Acquire) {
+            return BeforeConnectOutcome::Reject;
+        }
+        if self.bans.borrow().contains(remote_addr.id.as_bytes()) {
+            return BeforeConnectOutcome::Reject;
+        }
+        BeforeConnectOutcome::Accept
+    }
+
+    async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
+        if !self.admitting.load(Ordering::Acquire) {
+            return AfterHandshakeOutcome::Reject {
+                error_code: ERR_NOT_ADMITTING,
+                reason: b"not-ready".to_vec(),
+            };
+        }
+        if self.bans.borrow().contains(conn.remote_id().as_bytes()) {
+            return AfterHandshakeOutcome::Reject {
+                error_code: ERR_BANNED,
+                reason: b"banned".to_vec(),
+            };
+        }
+        AfterHandshakeOutcome::Accept
+    }
+}
+
+struct PersistentRuntime {
+    blobs: iroh_blobs::api::Store,
+    drain: CancellationToken,
+    admitting: Arc<AtomicBool>,
+    relay_admitting: Arc<AtomicBool>,
+    gc_state: Arc<AtomicU8>,
+    fatal_tx: watch::Sender<Option<String>>,
+    org_task: Mutex<Option<JoinHandle<Result<()>>>>,
+    guard: Arc<Mutex<Option<org_store::OrgStateGuard>>>,
+    metrics: Arc<org_doc::PersistentOrgMetrics>,
+    floors: org_doc::StartupServiceFloors,
+}
 
 pub(crate) type StageKey = (RunId, u16);
 
@@ -261,27 +347,54 @@ pub(super) struct TransportInner {
     org_writes_tx: mpsc::Sender<OrgWrite>,
     org_sync_tx: watch::Sender<u64>,
     org_task: Mutex<Option<JoinHandle<()>>>,
+    persistent: Option<PersistentRuntime>,
     relay_server: Mutex<Option<crate::net::RelayServer>>,
     pub(super) root: CancellationToken,
 }
 
-struct OrgState {
-    bans: BanTable,
-    ledger: WorkLedger,
-    observers: ObserverDirectory,
-    pipelines: PipelineDirectory,
-    pinned_observer: Option<PeerId>,
+pub(super) struct OrgState {
+    pub(super) bans: BanTable,
+    pub(super) ledger: WorkLedger,
+    pub(super) observers: ObserverDirectory,
+    pub(super) pipelines: PipelineDirectory,
+    pub(super) pinned_observer: Option<PeerId>,
+    /// Replayed `observer/<peer>` winning orders retained as history; ineligible for bootstrap
+    /// until a strictly newer validated live publication arrives (ADR 010).
+    pub(super) replayed_observer_orders: HashMap<PeerId, DocOrder>,
+    /// Replayed `pipeline/<peer>` winning orders retained as history; ineligible for routing,
+    /// lookup, or seeds until a strictly newer validated live publication arrives (ADR 010).
+    pub(super) replayed_pipeline_orders: HashMap<PeerId, DocOrder>,
 }
 
 impl OrgState {
-    fn new(local: PeerId, quorum: usize) -> Self {
+    pub(super) fn new(local: PeerId, quorum: usize) -> Self {
         Self {
             bans: BanTable::new(local, quorum),
             ledger: WorkLedger::new(),
             observers: ObserverDirectory::default(),
             pipelines: PipelineDirectory::default(),
             pinned_observer: None,
+            replayed_observer_orders: HashMap::new(),
+            replayed_pipeline_orders: HashMap::new(),
         }
+    }
+
+    pub(super) fn is_observer_live_eligible(&self, peer: &PeerId) -> bool {
+        let Some(fact) = self.observers.get(peer) else {
+            return false;
+        };
+        self.replayed_observer_orders
+            .get(peer)
+            .is_none_or(|replayed| fact.order > *replayed)
+    }
+
+    pub(super) fn is_pipeline_live_eligible(&self, peer: &PeerId) -> bool {
+        let Some(fact) = self.pipelines.get(peer) else {
+            return false;
+        };
+        self.replayed_pipeline_orders
+            .get(peer)
+            .is_none_or(|replayed| fact.order > *replayed)
     }
 }
 
@@ -323,14 +436,15 @@ impl TransportInner {
     }
 
     pub(super) fn org_candidate_addrs(&self) -> Vec<EndpointAddr> {
+        let me = self.router.endpoint().id();
         let mut by_id: BTreeMap<EndpointId, EndpointAddr> = BTreeMap::new();
         for (id, addr) in self.seeds.lock().unwrap().iter() {
-            if !self.is_banned(id.as_bytes()) {
+            if *id != me && !self.is_banned(id.as_bytes()) {
                 by_id.insert(*id, addr.clone());
             }
         }
         for addr in self.routes.lock().unwrap().values() {
-            if !self.is_banned(addr.id.as_bytes()) {
+            if addr.id != me && !self.is_banned(addr.id.as_bytes()) {
                 by_id.insert(addr.id, addr.clone());
             }
         }
@@ -345,16 +459,19 @@ impl TransportInner {
             for fact in org.pipelines.all() {
                 if fact.record.online
                     && !org.bans.is_banned(&fact.record.peer)
+                    && org.is_pipeline_live_eligible(&fact.record.peer)
                     && org
                         .pipelines
                         .is_fresh_at(&fact.record.peer, now_unix, Some(now_mono))
                     && let Ok(Some(addr)) =
                         org_doc::validate_pipeline_ticket(&fact.record, self.internet)
+                    && addr.id != me
                 {
                     by_id.insert(addr.id, addr);
                 }
             }
         }
+        by_id.remove(&me);
         by_id.into_values().collect()
     }
 
@@ -380,7 +497,7 @@ impl TransportInner {
             if fact.record.peer == me || org.bans.is_banned(&fact.record.peer) {
                 continue;
             }
-            if fact.record.run_id == run_id {
+            if fact.record.run_id == run_id && org.is_pipeline_live_eligible(&fact.record.peer) {
                 has_upgraded_run_records = true;
                 if fact.record.online
                     && org
@@ -461,12 +578,21 @@ impl TransportInner {
             }
             OrgFact::Observer(obs) => {
                 let mono_us = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                let changed = self
-                    .org
-                    .lock()
-                    .unwrap()
-                    .observers
-                    .observe_at(*obs, Some(mono_us));
+                let peer = obs.record.peer;
+                let ord = obs.order;
+                let changed = {
+                    let mut org = self.org.lock().unwrap();
+                    let ch = org.observers.observe_at(*obs, Some(mono_us));
+                    if ch
+                        && org
+                            .replayed_observer_orders
+                            .get(&peer)
+                            .is_some_and(|rep| ord > *rep)
+                    {
+                        org.replayed_observer_orders.remove(&peer);
+                    }
+                    ch
+                };
                 if changed {
                     self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
                 }
@@ -474,6 +600,7 @@ impl TransportInner {
             OrgFact::Pipeline(pf) => {
                 let mono_us = self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let peer = pf.record.peer;
+                let ord = pf.order;
                 let online = pf.record.online;
                 let addr_opt = if online && !self.is_banned(&peer) {
                     org_doc::validate_pipeline_ticket(&pf.record, self.internet)
@@ -483,12 +610,21 @@ impl TransportInner {
                     None
                 };
                 // P2-4 & P0-5: Mutate lookup & cancel pinned attempts ONLY when directory wins!
-                let (changed, invalidated) = self
-                    .org
-                    .lock()
-                    .unwrap()
-                    .pipelines
-                    .observe_at_with_invalidated(*pf, Some(mono_us));
+                let (changed, invalidated) = {
+                    let mut org = self.org.lock().unwrap();
+                    let res = org
+                        .pipelines
+                        .observe_at_with_invalidated(*pf, Some(mono_us));
+                    if res.0
+                        && org
+                            .replayed_pipeline_orders
+                            .get(&peer)
+                            .is_some_and(|rep| ord > *rep)
+                    {
+                        org.replayed_pipeline_orders.remove(&peer);
+                    }
+                    res
+                };
                 if changed {
                     if let Some(addr) = addr_opt {
                         self.pipeline_addrs
@@ -615,6 +751,51 @@ impl TransportInner {
             self.recompute_lookup_addr(id);
         }
     }
+
+    /// Immediately closes all active peer, boundary, and pipeline connections when a persistent
+    /// org-doc failure terminates admission (P0-07).
+    pub(super) fn close_all_active_connections(&self) {
+        let out: Vec<Connection> = self
+            .outbound_conns
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for conn in out {
+            conn.close(ERR_NOT_ADMITTING, b"org-store-failed");
+        }
+        let inb: Vec<Connection> = self
+            .inbound_conns
+            .lock()
+            .unwrap()
+            .drain()
+            .flat_map(|(_, v)| v)
+            .collect();
+        for conn in inb {
+            conn.close(ERR_NOT_ADMITTING, b"org-store-failed");
+        }
+        let bnd: Vec<Connection> = self
+            .boundary_conns
+            .lock()
+            .unwrap()
+            .drain()
+            .flat_map(|(_, v)| v)
+            .collect();
+        for conn in bnd {
+            conn.close(ERR_NOT_ADMITTING, b"org-store-failed");
+        }
+        let pip: Vec<Connection> = self
+            .pipeline_conns
+            .lock()
+            .unwrap()
+            .drain()
+            .flat_map(|(_, v)| v.into_iter().map(|(_, c)| c))
+            .collect();
+        for conn in pip {
+            conn.close(ERR_NOT_ADMITTING, b"org-store-failed");
+        }
+    }
 }
 
 impl Drop for TransportInner {
@@ -622,6 +803,82 @@ impl Drop for TransportInner {
         self.root.cancel();
         if let Some(h) = self.org_task.lock().unwrap().take() {
             h.abort();
+        }
+        if let Some(p) = &self.persistent {
+            p.admitting.store(false, Ordering::Release);
+            p.relay_admitting.store(false, Ordering::Release);
+            // Monotonic transition: NEVER reverts `GC_STORE_CLOSED` back to `GC_SHUTTING_DOWN` (P0-05)!
+            advance_gc_state(&p.gc_state, GC_SHUTTING_DOWN);
+            p.drain.cancel();
+
+            // If explicit shutdown() was NEVER initiated, transfer persistent teardown to an
+            // independent Tokio task instead of aborting `org_task` or dropping `DIR/LOCK` early (P0-03)!
+            if self.shutdown.get().is_none() {
+                self.subscriptions.close();
+                self.close_all_active_connections();
+                let org_task = p.org_task.lock().unwrap().take();
+                let guard = p.guard.lock().unwrap().take();
+                let relay_server = self.relay_server.lock().unwrap().take();
+                let boundary_svc = self.boundary_service.lock().unwrap().take();
+                let pipeline_svc = self.pipeline_service.lock().unwrap().take();
+                if let Some(ref svc) = boundary_svc {
+                    svc.stop.cancel();
+                    svc.tasks.close();
+                }
+                if let Some(ref svc) = pipeline_svc {
+                    svc.stop.cancel();
+                    svc.tasks.close();
+                }
+                let router = self.router.clone();
+                let blobs = p.blobs.clone();
+                let gc_state = p.gc_state.clone();
+                let subscriptions = self.subscriptions.clone();
+                let budget = self.dispatcher.budget.clone();
+
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let driver_closed_ok = match org_task {
+                            Some(h) => matches!(h.await, Ok(Ok(()))),
+                            None => true,
+                        };
+                        let (router_res, _, _, _, _) = tokio::join!(
+                            router.shutdown(),
+                            subscriptions.wait(),
+                            budget.close(),
+                            async {
+                                if let Some(svc) = boundary_svc {
+                                    svc.tasks.wait().await;
+                                }
+                            },
+                            async {
+                                if let Some(svc) = pipeline_svc {
+                                    svc.tasks.wait().await;
+                                }
+                            }
+                        );
+                        let router_closed_ok = router_res.is_ok();
+                        let _ = blobs.sync_db().await;
+                        let blobs_closed_ok = blobs.shutdown().await.is_ok();
+                        if blobs_closed_ok {
+                            advance_gc_state(&gc_state, GC_STORE_CLOSED);
+                        }
+                        if let Some(srv) = relay_server {
+                            let _ = srv.shutdown().await;
+                        }
+                        drop(blobs);
+                        if let Some(g) = guard {
+                            if driver_closed_ok && router_closed_ok && blobs_closed_ok {
+                                drop(g);
+                            } else {
+                                g.leak_lock_until_exit();
+                            }
+                        }
+                    });
+                } else if let Some(g) = guard {
+                    // Cannot run async store teardown outside Tokio: never release DIR/LOCK early!
+                    g.leak_lock_until_exit();
+                }
+            }
         }
     }
 }
@@ -957,6 +1214,7 @@ impl Transport {
             org_writes_tx,
             org_sync_tx,
             org_task: Mutex::default(),
+            persistent: None,
             relay_server: Mutex::new(relay_server),
             root: CancellationToken::new(),
         });
@@ -977,6 +1235,931 @@ impl Transport {
         }));
         *inner.org_task.lock().unwrap() = Some(org_handle);
         Ok(Self { inner })
+    }
+
+    /// Returns starting monotonic sequence/epoch floors after persistent startup withdrawal.
+    pub(crate) fn startup_service_floors(&self) -> org_doc::StartupServiceFloors {
+        self.inner
+            .persistent
+            .as_ref()
+            .map(|p| p.floors)
+            .unwrap_or_default()
+    }
+
+    /// Returns a consolidated production health snapshot for persistent `iroh-docs` mode (P1-11).
+    pub fn persistent_health(&self) -> Option<org_doc::PersistentOrgHealth> {
+        self.inner
+            .persistent
+            .as_ref()
+            .map(|p| p.metrics.snapshot(p.admitting.load(Ordering::Acquire)))
+    }
+
+    /// Returns a watch firing immediately if the persistent org-doc driver hits a fatal storage,
+    /// subscription, quota, or row-limit error (P0-07).
+    pub(crate) fn persistent_fatal_watch(&self) -> Option<watch::Receiver<Option<String>>> {
+        self.inner
+            .persistent
+            .as_ref()
+            .map(|p| p.fatal_tx.subscribe())
+    }
+
+    /// Crate-private Observer transport constructor supporting optional persistent
+    /// `iroh-docs` + `FsStore` storage (ADR 010).
+    ///
+    /// When `state_dir` is `None`, delegates directly to the unchanged ephemeral constructors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_observer(
+        origin: org_store::StateOrigin,
+        join_invite: Option<Invite>,
+        opts: TransportOptions,
+        state_dir: Option<&Path>,
+        forbidden_paths: &[&Path],
+        pinned_observer: Option<PeerId>,
+        startup_timeout: Duration,
+        stop: &CancellationToken,
+    ) -> Result<Self> {
+        let Some(dir) = state_dir else {
+            return match origin {
+                org_store::StateOrigin::Create => Self::create_with_options(opts).await,
+                org_store::StateOrigin::Join => {
+                    let invite =
+                        join_invite.context("Join participation requires an invite ticket")?;
+                    Self::join_with_options(invite, opts).await
+                }
+            };
+        };
+        Self::bind_persistent(
+            dir,
+            forbidden_paths,
+            origin,
+            join_invite,
+            opts,
+            pinned_observer,
+            startup_timeout,
+            stop,
+            None,
+            Duration::from_secs(60),
+            #[cfg(feature = "test-hooks")]
+            None,
+            #[cfg(feature = "test-hooks")]
+            None,
+            #[cfg(feature = "test-hooks")]
+            None,
+        )
+        .await
+    }
+
+    /// Test-only hook to open a persistent `FsStore` + `Docs::persistent` transport with
+    /// injectable disk quota, GC interval, and optional `(reached, release)` pre-`start_sync` barrier.
+    #[cfg(feature = "test-hooks")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_persistent_for_test(
+        dir: &Path,
+        join_invite: Option<Invite>,
+        opts: TransportOptions,
+        pinned_observer: Option<PeerId>,
+        startup_timeout: Duration,
+        stop: &CancellationToken,
+        budget_override: Option<u64>,
+        gc_interval: Duration,
+        pre_sync_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> Result<Self> {
+        Self::open_persistent_for_test_with_hooks(
+            dir,
+            join_invite,
+            opts,
+            pinned_observer,
+            startup_timeout,
+            stop,
+            budget_override,
+            gc_interval,
+            pre_sync_barrier,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Extended test-only hook additionally exposing pre-sync `EndpointAddr` observation and
+    /// injectable GC protection aborts for adversarial lifecycle testing.
+    #[cfg(feature = "test-hooks")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_persistent_for_test_with_hooks(
+        dir: &Path,
+        join_invite: Option<Invite>,
+        opts: TransportOptions,
+        pinned_observer: Option<PeerId>,
+        startup_timeout: Duration,
+        stop: &CancellationToken,
+        budget_override: Option<u64>,
+        gc_interval: Duration,
+        pre_sync_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        pre_sync_addr_tx: Option<oneshot::Sender<EndpointAddr>>,
+        inject_protect_abort: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        let origin = if join_invite.is_some() {
+            org_store::StateOrigin::Join
+        } else {
+            org_store::StateOrigin::Create
+        };
+        Self::bind_persistent(
+            dir,
+            &[],
+            origin,
+            join_invite,
+            opts,
+            pinned_observer,
+            startup_timeout,
+            stop,
+            budget_override,
+            gc_interval,
+            pre_sync_barrier,
+            pre_sync_addr_tx,
+            inject_protect_abort,
+        )
+        .await
+    }
+
+    /// Returns `(row_count, used_bytes, skipped_invalid, protect_failures)` for persistent mode.
+    #[cfg(feature = "test-hooks")]
+    pub fn persistent_metrics_for_test(&self) -> Option<(usize, u64, u64, u64)> {
+        self.inner.persistent.as_ref().map(|p| {
+            (
+                p.metrics.row_count.load(Ordering::Relaxed),
+                p.metrics.used_bytes.load(Ordering::Relaxed),
+                p.metrics.skipped_invalid.load(Ordering::Relaxed),
+                p.metrics.protect_failures.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// Returns the number of completed GC protection passes observed on the persistent `FsStore`.
+    #[cfg(feature = "test-hooks")]
+    pub fn persistent_gc_cycles_for_test(&self) -> u64 {
+        self.inner
+            .persistent
+            .as_ref()
+            .map(|p| p.metrics.gc_cycles.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Returns a cloned handle to the persistent `FsStore` for GC/corruption acceptance tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn persistent_blobs_store_for_test(&self) -> Option<iroh_blobs::api::Store> {
+        self.inner.persistent.as_ref().map(|p| p.blobs.clone())
+    }
+
+    /// Returns `true` if the persistent endpoint admission gate is currently open.
+    #[cfg(feature = "test-hooks")]
+    pub fn is_admitting_for_test(&self) -> bool {
+        self.inner
+            .persistent
+            .as_ref()
+            .is_none_or(|p| p.admitting.load(Ordering::Acquire))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_persistent(
+        dir: &Path,
+        forbidden_paths: &[&Path],
+        origin: org_store::StateOrigin,
+        join_invite: Option<Invite>,
+        opts: TransportOptions,
+        pinned_observer: Option<PeerId>,
+        startup_timeout: Duration,
+        stop: &CancellationToken,
+        budget_override: Option<u64>,
+        gc_interval: Duration,
+        #[cfg(feature = "test-hooks")] pre_sync_barrier: Option<(
+            Arc<tokio::sync::Notify>,
+            Arc<tokio::sync::Notify>,
+        )>,
+        #[cfg(feature = "test-hooks")] pre_sync_addr_tx: Option<oneshot::Sender<EndpointAddr>>,
+        #[cfg(feature = "test-hooks")] inject_protect_abort: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        let TransportOptions {
+            internet,
+            relay,
+            serve_relay,
+            sentinel: sentinel_cfg,
+            bandwidth_mbps,
+        } = opts;
+        sentinel_cfg.validate()?;
+        if let Some(bind_addr) = serve_relay {
+            crate::net::relay::validate_relay_advertisement(bind_addr, relay.as_ref())?;
+        }
+        let allow_relay = internet || relay.is_some() || serve_relay.is_some();
+        let join_seeds = match (&origin, &join_invite) {
+            (org_store::StateOrigin::Join, Some(inv)) => {
+                inv.validate_scope(allow_relay)?;
+                inv.seeds.clone()
+            }
+            (org_store::StateOrigin::Join, None) => {
+                anyhow::bail!("Join origin requires an operator-supplied invite");
+            }
+            (org_store::StateOrigin::Create, Some(_)) => {
+                anyhow::bail!("Create origin cannot supply a join invite");
+            }
+            (org_store::StateOrigin::Create, None) => Vec::new(),
+        };
+        let join_key = join_invite.as_ref().map(|i| i.key);
+        ensure!(
+            !stop.is_cancelled(),
+            "persistent observer startup cancelled before opening state directory"
+        );
+
+        let startup_deadline = Instant::now() + startup_timeout;
+
+        // Cancellation-safe rollback owner: holds every acquired resource until final transfer
+        // into `TransportInner`. If `bind_persistent` errors, times out, OR its future is dropped
+        // mid-flight, teardown runs independently and never releases `DIR/LOCK` prematurely (P0-02/03/06/08).
+        struct StartupResources {
+            guard: Option<org_store::OrgStateGuard>,
+            blobs: Option<iroh_blobs::api::Store>,
+            endpoint: Option<Endpoint>,
+            docs: Option<Docs>,
+            router: Option<Router>,
+            doc: Option<iroh_docs::api::Doc>,
+            relay: Option<crate::net::RelayServer>,
+            gc_state: Arc<AtomicU8>,
+            admitting: Arc<AtomicBool>,
+            relay_admitting: Arc<AtomicBool>,
+        }
+
+        async fn teardown_startup_resources(mut res: StartupResources) {
+            res.admitting.store(false, Ordering::Release);
+            res.relay_admitting.store(false, Ordering::Release);
+            advance_gc_state(&res.gc_state, GC_SHUTTING_DOWN);
+
+            let mut doc_closed_ok = true;
+            if let Some(d) = res.doc.take() {
+                let leave_ok = d.leave().await.is_ok();
+                let flush_ok = match res.blobs.as_ref() {
+                    Some(b) => org_doc::flush_docs_and_blobs(&d, b).await.is_ok(),
+                    None => true,
+                };
+                let close_ok = d.close().await.is_ok();
+                doc_closed_ok = leave_ok && flush_ok && close_ok;
+            }
+
+            let router_closed_ok = if let Some(r) = res.router.take() {
+                r.shutdown().await.is_ok()
+            } else {
+                if let Some(d) = res.docs.take() {
+                    d.shutdown().await;
+                }
+                if let Some(ep) = res.endpoint.take() {
+                    ep.close().await;
+                }
+                true
+            };
+
+            let mut blobs_closed_ok = true;
+            if let Some(b) = res.blobs.take() {
+                let _ = b.sync_db().await;
+                blobs_closed_ok = b.shutdown().await.is_ok();
+                if blobs_closed_ok {
+                    advance_gc_state(&res.gc_state, GC_STORE_CLOSED);
+                }
+                drop(b);
+            }
+
+            if let Some(srv) = res.relay.take() {
+                let _ = srv.shutdown().await;
+            }
+
+            if let Some(g) = res.guard.take() {
+                if doc_closed_ok && router_closed_ok && blobs_closed_ok {
+                    drop(g);
+                } else {
+                    g.leak_lock_until_exit();
+                }
+            }
+        }
+
+        struct StartupRollbackGuard {
+            res: Option<StartupResources>,
+        }
+
+        impl StartupRollbackGuard {
+            fn new(
+                gc_state: Arc<AtomicU8>,
+                admitting: Arc<AtomicBool>,
+                relay_admitting: Arc<AtomicBool>,
+            ) -> Self {
+                Self {
+                    res: Some(StartupResources {
+                        guard: None,
+                        blobs: None,
+                        endpoint: None,
+                        docs: None,
+                        router: None,
+                        doc: None,
+                        relay: None,
+                        gc_state,
+                        admitting,
+                        relay_admitting,
+                    }),
+                }
+            }
+
+            fn inner_mut(&mut self) -> &mut StartupResources {
+                self.res.as_mut().expect("startup resources active")
+            }
+
+            async fn rollback(&mut self) {
+                if let Some(res) = self.res.take() {
+                    // Spawn onto an independent task BEFORE awaiting so cancelling/dropping the
+                    // startup future mid-rollback can NEVER release `DIR/LOCK` before stores close!
+                    let handle = tokio::spawn(teardown_startup_resources(res));
+                    let _ = handle.await;
+                }
+            }
+
+            fn disarm(&mut self) -> StartupResources {
+                self.res.take().expect("startup resources active")
+            }
+        }
+
+        impl Drop for StartupRollbackGuard {
+            fn drop(&mut self) {
+                if let Some(res) = self.res.take() {
+                    res.admitting.store(false, Ordering::Release);
+                    res.relay_admitting.store(false, Ordering::Release);
+                    advance_gc_state(&res.gc_state, GC_SHUTTING_DOWN);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(teardown_startup_resources(res));
+                    } else if let Some(g) = res.guard {
+                        g.leak_lock_until_exit();
+                    }
+                }
+            }
+        }
+
+        let metrics = Arc::new(org_doc::PersistentOrgMetrics::default());
+        let gc_state = Arc::new(AtomicU8::new(GC_GATED));
+        let admitting = Arc::new(AtomicBool::new(false));
+        let relay_admitting = Arc::new(AtomicBool::new(false));
+        let mut rollback =
+            StartupRollbackGuard::new(gc_state.clone(), admitting.clone(), relay_admitting.clone());
+
+        // Helper macro enforcing the single unified startup deadline and cancellation token!
+        macro_rules! run_bounded {
+            ($label:expr, $fut:expr) => {{
+                if stop.is_cancelled() {
+                    Err(anyhow::anyhow!(
+                        "persistent observer startup cancelled during {}",
+                        $label
+                    ))
+                } else {
+                    let rem = startup_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(anyhow::anyhow!(
+                            "persistent observer startup timed out during {}",
+                            $label
+                        ))
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => Err(anyhow::anyhow!(
+                                "persistent observer startup cancelled during {}",
+                                $label
+                            )),
+                            timed = timeout(rem, $fut) => match timed {
+                                Ok(inner_res) => inner_res,
+                                Err(_) => Err(anyhow::anyhow!(
+                                    "persistent observer startup timed out during {}",
+                                    $label
+                                )),
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        // Phase 1: Acquire exclusive OS lock, validate directory/permissions/manifest/identity,
+        // and verify offline state BEFORE binding any socket or relay (ADR 010 §Startup step 1).
+        let guard = org_store::OrgStateGuard::open(
+            dir,
+            forbidden_paths,
+            origin,
+            join_key,
+            budget_override,
+        )?;
+        let initial_usage = guard.initial_usage();
+        metrics.record_disk_usage(initial_usage);
+        if initial_usage.warn_80 {
+            eprintln!(
+                "warning: persistent org state usage at >=80% on open ({} / {} bytes)",
+                initial_usage.used_bytes, initial_usage.budget_bytes
+            );
+        }
+        let local_id = guard.peer_id();
+        let docs_dir = guard.docs_dir().to_path_buf();
+        let blobs_dir = guard.blobs_dir().to_path_buf();
+        let endpoint_secret = guard.endpoint_secret();
+        let invite_key = guard.invite_key();
+        let is_new = guard.is_new();
+        rollback.inner_mut().guard = Some(guard);
+
+        let result: Result<Self> = async {
+            ensure!(
+                pinned_observer != Some(local_id),
+                "bootstrap_from_observer cannot pin this Observer's own peer identity"
+            );
+
+            let (protect_handler, inner_protect_cb) = ProtectCallbackHandler::new();
+            let gc_state_cb = gc_state.clone();
+            let metrics_cb = metrics.clone();
+            #[cfg(feature = "test-hooks")]
+            let inject_abort_cb = inject_protect_abort;
+            let gated_protect_cb: iroh_blobs::store::ProtectCb = Arc::new(move |live| {
+                let st_before = gc_state_cb.load(Ordering::Acquire);
+                let rows = metrics_cb.row_count.load(Ordering::Relaxed);
+                let inner_cb = inner_protect_cb.clone();
+                let gc_state_inner = gc_state_cb.clone();
+                let metrics_inner = metrics_cb.clone();
+                #[cfg(feature = "test-hooks")]
+                let inject_abort = inject_abort_cb.clone();
+                Box::pin(async move {
+                    match st_before {
+                        GC_STORE_CLOSED => ProtectOutcome::Continue,
+                        GC_GATED | GC_SHUTTING_DOWN => ProtectOutcome::Abort,
+                        _ => {
+                            #[cfg(feature = "test-hooks")]
+                            if inject_abort
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                metrics_inner
+                                    .protect_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return ProtectOutcome::Abort;
+                            }
+                            if rows >= org_store::MAX_DOC_ROWS {
+                                return ProtectOutcome::Abort;
+                            }
+                            let out = inner_cb(live).await;
+                            // Recheck GC state AND live hash count AFTER awaiting inner callback (P0-15)!
+                            let st_after = gc_state_inner.load(Ordering::Acquire);
+                            if st_after == GC_SHUTTING_DOWN
+                                || st_after == GC_GATED
+                                || metrics_inner.row_count.load(Ordering::Relaxed)
+                                    >= org_store::MAX_DOC_ROWS
+                                || live.len() >= org_store::MAX_DOC_ROWS
+                            {
+                                return ProtectOutcome::Abort;
+                            }
+                            if matches!(out, ProtectOutcome::Abort) {
+                                metrics_inner
+                                    .protect_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                metrics_inner.gc_cycles.fetch_add(1, Ordering::Release);
+                            }
+                            out
+                        }
+                    }
+                })
+            });
+
+            let mut fs_opts = FsStoreOptions::new(&blobs_dir);
+            // Inline all admissible org-doc payloads (<= 32 KiB) inside the pre-created 0600 blobs.db.
+            fs_opts.inline.max_data_inlined = 65_536;
+            fs_opts.inline.max_outboard_inlined = 65_536;
+            fs_opts.gc = Some(GcConfig {
+                interval: gc_interval,
+                add_protected: Some(gated_protect_cb),
+            });
+            let blobs_fs = run_bounded!(
+                "FsStore load",
+                async {
+                    FsStore::load_with_opts(blobs_dir.join("blobs.db"), fs_opts)
+                        .await
+                        .context("loading persistent FsStore")
+                }
+            )?;
+            let blobs_store: iroh_blobs::api::Store = (*blobs_fs).clone();
+            rollback.inner_mut().blobs = Some(blobs_store.clone());
+
+            let incarnation =
+                u64::from_le_bytes(SecretKey::generate().to_bytes()[..8].try_into()?);
+            let mut org_state = OrgState::new(local_id, sentinel_cfg.ban_quorum);
+            org_state.pinned_observer = pinned_observer;
+            org_state.observers.set_pinned_peer(pinned_observer);
+            let mut caches = org_doc::OrgDriverCaches::new(local_id, incarnation);
+
+            // Stream verified rows from `docs.redb` directly into bounded projections (P0-04, P0-16).
+            let mut prior_local = if is_new {
+                rollback
+                    .inner_mut()
+                    .guard
+                    .as_ref()
+                    .unwrap()
+                    .init_fresh_docs_author()?;
+                org_doc::PriorLocalService::default()
+            } else {
+                let offline_stream = rollback
+                    .inner_mut()
+                    .guard
+                    .as_ref()
+                    .unwrap()
+                    .stream_docs_offline()?;
+                run_bounded!(
+                    "offline hydration",
+                    org_doc::hydrate_stream_offline(
+                        offline_stream,
+                        &blobs_store,
+                        allow_relay,
+                        pinned_observer,
+                        local_id,
+                        &mut org_state,
+                        &mut caches,
+                        &metrics,
+                    )
+                )?
+            };
+
+            // Phase 2: Seed ban watch & dispatcher BEFORE spawning embedded relay or endpoint!
+            let initial_bans: BTreeSet<PeerId> = org_state.bans.banned_peers().copied().collect();
+            let (bans_tx, bans_rx) = watch::channel(initial_bans.clone());
+            let dispatcher = Arc::new(SpartaDispatcher::default());
+            for &banned in &initial_bans {
+                dispatcher.ban(banned);
+            }
+
+            let effective_relay = match serve_relay {
+                Some(bind_addr) => {
+                    let srv = run_bounded!(
+                        "embedded relay spawn",
+                        crate::net::RelayServer::spawn_with_admission_gate(
+                            bind_addr,
+                            relay.clone(),
+                            bans_rx.clone(),
+                            relay_admitting.clone(),
+                            local_id,
+                        )
+                    )?;
+                    let url = srv.url().clone();
+                    rollback.inner_mut().relay = Some(srv);
+                    Some(url)
+                }
+                None => relay,
+            };
+            let effective_allow_relay = internet || effective_relay.is_some();
+
+            let filtered_seeds: Vec<EndpointAddr> = join_seeds
+                .into_iter()
+                .filter(|a| *a.id.as_bytes() != local_id && !initial_bans.contains(a.id.as_bytes()))
+                .collect();
+            let effective_invite = Invite {
+                key: invite_key,
+                seeds: filtered_seeds.clone(),
+            };
+
+            // Phase 3: Bind verified persistent identity with EndpointHooks gating admission,
+            // spawn Gossip + Docs::persistent + Router (with AcceptOnlyBlobsProtocol!).
+            let (endpoint, lookup) = run_bounded!("endpoint bind", async {
+                let mut builder = if internet {
+                    Endpoint::builder(presets::N0)
+                } else if effective_relay.is_some() {
+                    Endpoint::builder(presets::Minimal)
+                } else {
+                    Endpoint::builder(presets::Minimal)
+                        .clear_ip_transports()
+                        .bind_addr("127.0.0.1:0")?
+                };
+                if let Some(url) = effective_relay {
+                    builder = builder.relay_mode(RelayMode::custom([url]));
+                }
+                let lookup = MemoryLookup::from_endpoint_info(filtered_seeds.clone());
+                let config = QuicTransportConfig::builder()
+                    .stream_receive_window(VarInt::from_u32(256 * 1024))
+                    .receive_window(VarInt::from_u32(1 << 20))
+                    .send_window(1 << 20)
+                    .build();
+                let endpoint = builder
+                    .secret_key(SecretKey::from_bytes(&endpoint_secret))
+                    .hooks(AdmissionEndpointHooks {
+                        admitting: admitting.clone(),
+                        bans: bans_rx.clone(),
+                    })
+                    .transport_config(config)
+                    .address_lookup(lookup.clone())
+                    .bind()
+                    .await?;
+                ensure!(
+                    *endpoint.id().as_bytes() == local_id,
+                    "bound endpoint ID disagrees with persisted endpoint.key"
+                );
+                if effective_allow_relay {
+                    let rem = startup_deadline.saturating_duration_since(Instant::now());
+                    timeout(rem.min(Duration::from_secs(30)), endpoint.online())
+                        .await
+                        .context("Iroh relay unavailable")?;
+                }
+                Ok::<_, anyhow::Error>((endpoint, lookup))
+            })?;
+            rollback.inner_mut().endpoint = Some(endpoint.clone());
+
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let docs = run_bounded!("Docs::persistent spawn", async {
+                Docs::persistent(docs_dir.clone())
+                    .protect_handler(protect_handler)
+                    .spawn(endpoint.clone(), blobs_store.clone(), gossip.clone())
+                    .await
+                    .context("spawning Docs::persistent")
+            })?;
+            rollback.inner_mut().docs = Some(docs.clone());
+
+            budget::verify_workspace()?;
+
+            let inbound_conns = Arc::new(Mutex::new(HashMap::new()));
+            let boundary_conns = Arc::new(Mutex::new(HashMap::new()));
+            let boundary_service = Arc::new(Mutex::new(None));
+            let boundary_admission = dispatcher.budget.bulk_admission().clone();
+            let boundary_limits = BoundaryLimits::for_bandwidth(bandwidth_mbps);
+            let pipeline_conns = Arc::new(Mutex::new(HashMap::new()));
+            let next_pipeline_conn_id = Arc::new(AtomicU64::new(1));
+            let pipeline_service = Arc::new(Mutex::new(None));
+
+            let weak_slot: Arc<OnceLock<std::sync::Weak<TransportInner>>> =
+                Arc::new(OnceLock::new());
+            let boundary_proto = DeferredBoundaryProtocol {
+                weak_slot: weak_slot.clone(),
+                service_slot: boundary_service.clone(),
+                admission: boundary_admission.clone(),
+                connections: boundary_conns.clone(),
+                limits: boundary_limits,
+            };
+            let pipeline_proto = DeferredPipelineProtocol {
+                weak_slot: weak_slot.clone(),
+                service_slot: pipeline_service.clone(),
+                connections: pipeline_conns.clone(),
+                next_conn_id: next_pipeline_conn_id.clone(),
+                opening_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            };
+
+            let router = Router::builder(endpoint)
+                .accept(
+                    iroh_blobs::ALPN,
+                    AcceptOnlyBlobsProtocol(BlobsProtocol::new(&blobs_store, None)),
+                )
+                .accept(iroh_gossip::ALPN, gossip.clone())
+                .accept(iroh_docs::ALPN, docs.clone())
+                .accept(
+                    SPARTA_ALPN,
+                    SpartaProtocol {
+                        dispatcher: dispatcher.clone(),
+                        connections: inbound_conns.clone(),
+                    },
+                )
+                .accept(BOUNDARY_ALPN, boundary_proto)
+                .accept(PIPELINE_ALPN, pipeline_proto)
+                .spawn();
+            // Router now owns endpoint & docs shutdown.
+            rollback.inner_mut().endpoint = None;
+            rollback.inner_mut().docs = None;
+            rollback.inner_mut().router = Some(router);
+
+            // Open persistent org doc WITHOUT starting sync yet (subscribe first!).
+            let (doc, author_id, mut events) = run_bounded!(
+                "open persistent org doc",
+                org_doc::open_org_doc_persistent_no_sync(
+                    &docs,
+                    rollback.inner_mut().guard.as_ref().unwrap(),
+                )
+            )?;
+            rollback.inner_mut().doc = Some(doc);
+
+            // Phase 4: Reconcile `doc.get_many(Query::all())` through shared decoder, withdraw
+            // any obsolete local serving/online service rows, flush BOTH stores unconditionally
+            // on every startup, and commit `manifest.json` LAST on fresh init (ADR 010, P0-09)!
+            let mut pump = org_doc::EventPumpState::default();
+            let floors = run_bounded!("startup reconcile and withdrawal", async {
+                let doc_ref = rollback.inner_mut().doc.as_ref().unwrap();
+                org_doc::reconcile_doc_initial(
+                    doc_ref,
+                    &blobs_store,
+                    &mut events,
+                    &mut pump,
+                    effective_allow_relay,
+                    pinned_observer,
+                    local_id,
+                    &mut org_state,
+                    &mut caches,
+                    &metrics,
+                    &mut prior_local,
+                )
+                .await?;
+                let floors = org_doc::withdraw_obsolete_local_service(
+                    doc_ref,
+                    &blobs_store,
+                    &mut events,
+                    &mut pump,
+                    author_id,
+                    local_id,
+                    incarnation,
+                    &prior_local,
+                    &mut org_state,
+                    &mut caches,
+                    pinned_observer,
+                    startup_deadline,
+                )
+                .await?;
+                // Flush BOTH stores on EVERY startup (fresh AND restart!) so withdrawals commit (P0-09)!
+                org_doc::flush_docs_and_blobs(doc_ref, &blobs_store).await?;
+                let guard_ref = rollback.inner_mut().guard.as_ref().unwrap();
+                if is_new {
+                    guard_ref.commit_manifest()?;
+                }
+                let usage = guard_ref.check_disk_usage()?;
+                metrics.record_disk_usage(usage);
+                if usage.warn_80 {
+                    eprintln!(
+                        "warning: persistent org state usage at >=80% after init ({} / {} bytes)",
+                        usage.used_bytes, usage.budget_bytes
+                    );
+                }
+                ensure!(
+                    !usage.stop_90,
+                    "persistent state exceeded 90% disk budget ({} / {} bytes) at startup",
+                    usage.used_bytes,
+                    usage.budget_bytes
+                );
+                Ok::<_, anyhow::Error>(floors)
+            })?;
+
+            // Optional test barrier immediately BEFORE enabling GC/admission and calling start_sync!
+            #[cfg(feature = "test-hooks")]
+            {
+                if let Some(addr_tx) = pre_sync_addr_tx {
+                    let _ = addr_tx.send(
+                        rollback
+                            .inner_mut()
+                            .router
+                            .as_ref()
+                            .unwrap()
+                            .endpoint()
+                            .addr(),
+                    );
+                }
+                if let Some((reached, release)) = pre_sync_barrier {
+                    reached.notify_one();
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => {
+                            anyhow::bail!("persistent observer startup cancelled at pre-sync barrier");
+                        }
+                        _ = tokio::time::sleep_until(startup_deadline) => {
+                            anyhow::bail!("persistent observer startup timed out at pre-sync barrier");
+                        }
+                        _ = release.notified() => {}
+                    }
+                }
+            }
+
+            // Final cancellation & deadline gate BEFORE enabling admission and calling start_sync (P0-08)!
+            ensure!(
+                !stop.is_cancelled(),
+                "persistent observer startup cancelled before enabling admission"
+            );
+            ensure!(
+                Instant::now() < startup_deadline,
+                "persistent observer startup deadline elapsed before enabling admission"
+            );
+
+            // Phase 5: Enable protected GC and endpoint/relay admission, start sync with filtered
+            // seeds while `rollback` still owns every resource, then transfer ownership cleanly!
+            advance_gc_state(&gc_state, GC_ENABLED);
+            admitting.store(true, Ordering::Release);
+            relay_admitting.store(true, Ordering::Release);
+            run_bounded!("doc.start_sync", async {
+                rollback
+                    .inner_mut()
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .start_sync(filtered_seeds.clone())
+                    .await
+                    .context("starting persistent iroh-docs sync")
+            })?;
+
+            ensure!(
+                !stop.is_cancelled(),
+                "persistent observer startup cancelled immediately after start_sync"
+            );
+
+            let res = rollback.disarm();
+            let guard = res.guard.expect("guard present");
+            let router = res.router.expect("router present");
+            let doc = res.doc.expect("doc present");
+            let relay_server = res.relay;
+
+            let seeds_map: BTreeMap<EndpointId, EndpointAddr> =
+                filtered_seeds.iter().map(|a| (a.id, a.clone())).collect();
+            let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
+            let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
+            let (dir_tx, _) = watch::channel(0u64);
+            let (route_tx, _) = watch::channel(0u64);
+            let (fatal_tx, _) = watch::channel(None);
+            let drain = CancellationToken::new();
+            let guard_slot = Arc::new(Mutex::new(Some(guard)));
+
+            let persistent_rt = PersistentRuntime {
+                blobs: blobs_store.clone(),
+                drain: drain.clone(),
+                admitting: admitting.clone(),
+                relay_admitting: relay_admitting.clone(),
+                gc_state: gc_state.clone(),
+                fatal_tx: fatal_tx.clone(),
+                org_task: Mutex::default(),
+                guard: guard_slot.clone(),
+                metrics: metrics.clone(),
+                floors,
+            };
+
+            let inner = Arc::new(TransportInner {
+                shutdown: OnceLock::new(),
+                subscriptions: TaskTracker::new(),
+                router,
+                gossip,
+                lookup,
+                dispatcher,
+                outbound_conns: Mutex::default(),
+                dialing: Mutex::default(),
+                inbound_conns,
+                boundary_conns,
+                boundary_service,
+                next_boundary_id: AtomicU64::new(1),
+                boundary_admission,
+                boundary_limits,
+                pipeline_conns,
+                next_pipeline_conn_id,
+                pipeline_service,
+                next_pipeline_id: AtomicU64::new(floors.pipeline_epoch.saturating_add(1)),
+                next_edge_seq: AtomicU64::new(1),
+                bandwidth_mbps,
+                invite: effective_invite,
+                internet: effective_allow_relay,
+                origin: Instant::now(),
+                incarnation,
+                seeds: Mutex::new(seeds_map),
+                routes: Mutex::default(),
+                pipeline_addrs: Mutex::default(),
+                history: Mutex::default(),
+                active_generations: Mutex::default(),
+                next_generation: AtomicU64::new(1),
+                sentinel_cfg,
+                org: Mutex::new(org_state),
+                bans_tx,
+                dir_tx,
+                route_tx,
+                pipeline_pin_cancels: Mutex::default(),
+                next_pin_cancel_id: AtomicU64::new(1),
+                outbound_dial_permits: Arc::new(tokio::sync::Semaphore::new(2)),
+                org_writes_tx,
+                org_sync_tx,
+                org_task: Mutex::default(),
+                persistent: Some(persistent_rt),
+                relay_server: Mutex::new(relay_server),
+                root: CancellationToken::new(),
+            });
+            let _ = weak_slot.set(Arc::downgrade(&inner));
+
+            let weak = Arc::downgrade(&inner);
+            let org_handle = tokio::spawn(org_doc::run_org_doc_persistent(
+                org_doc::PersistentOrgDriver {
+                    weak,
+                    doc,
+                    blobs: blobs_store,
+                    author_id,
+                    events,
+                    pump,
+                    writes_rx: org_writes_rx,
+                    sync_wake_rx: org_sync_rx,
+                    drain,
+                    admitting,
+                    relay_admitting,
+                    gc_state,
+                    fatal_tx,
+                    caches,
+                    metrics,
+                    guard: guard_slot,
+                },
+            ));
+            if let Some(p) = &inner.persistent {
+                *p.org_task.lock().unwrap() = Some(org_handle);
+            }
+            Ok(Self { inner })
+        }
+        .await;
+
+        if result.is_err() {
+            rollback.rollback().await;
+        }
+        result
     }
 
     /// Returns the immutable SENTINEL configuration bound to this endpoint.
@@ -1023,6 +2206,7 @@ impl Transport {
             .all()
             .filter(|f| {
                 !org.bans.is_banned(&f.record.peer)
+                    && org.is_pipeline_live_eligible(&f.record.peer)
                     && org
                         .pipelines
                         .is_fresh_at(&f.record.peer, now_unix, Some(now_mono))
@@ -1264,7 +2448,8 @@ impl Transport {
             .get(&source)
             .context("observer disappeared before commit")?;
         ensure!(
-            latest.record.serving
+            org.is_observer_live_eligible(&source)
+                && latest.record.serving
                 && latest.record.run_id == expected_run
                 && latest.record.incarnation == pin_incarnation
                 && org.observers.revocation_gen(&source) == pin_revocation_gen
@@ -1311,8 +2496,10 @@ impl Transport {
             let org = self.inner.org.lock().unwrap();
             ensure!(!org.bans.is_banned(&peer), "selected observer is banned");
             ensure!(
-                org.observers
-                    .is_fresh_at(&peer, now_unix_us, Some(now_mono_us)),
+                org.is_observer_live_eligible(&peer)
+                    && org
+                        .observers
+                        .is_fresh_at(&peer, now_unix_us, Some(now_mono_us)),
                 "observer directory entry is missing or stale"
             );
             let f = org
@@ -1462,10 +2649,15 @@ impl Transport {
         }
         if let Ok((k, v)) = org_doc::encode_ban(&acc) {
             self.inner.apply_org_fact(OrgFact::Ban(acc));
-            let _ = self
+            if self
                 .inner
                 .org_writes_tx
-                .try_send(OrgWrite::FireAndForget(k, v));
+                .try_send(OrgWrite::FireAndForget(k, v))
+                .is_err()
+                && let Some(p) = &self.inner.persistent
+            {
+                p.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1477,10 +2669,15 @@ impl Transport {
         }
         if let Ok((k, v)) = org_doc::encode_receipt(&receipt) {
             self.inner.apply_org_fact(OrgFact::Receipt(receipt));
-            let _ = self
+            if self
                 .inner
                 .org_writes_tx
-                .try_send(OrgWrite::FireAndForget(k, v));
+                .try_send(OrgWrite::FireAndForget(k, v))
+                .is_err()
+                && let Some(p) = &self.inner.persistent
+            {
+                p.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1494,10 +2691,15 @@ impl Transport {
         }
         if let Ok((k, v)) = org_doc::encode_attestation(&attestation) {
             self.inner.apply_org_fact(OrgFact::Attestation(attestation));
-            let _ = self
+            if self
                 .inner
                 .org_writes_tx
-                .try_send(OrgWrite::FireAndForget(k, v));
+                .try_send(OrgWrite::FireAndForget(k, v))
+                .is_err()
+                && let Some(p) = &self.inner.persistent
+            {
+                p.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1674,9 +2876,99 @@ impl Transport {
                     conn.close(VarInt::from_u32(1), b"shutdown");
                 }
                 let org = inner.org_task.lock().unwrap().take();
+                let persistent_org = inner
+                    .persistent
+                    .as_ref()
+                    .and_then(|p| p.org_task.lock().unwrap().take());
+                if let Some(p) = &inner.persistent {
+                    p.admitting.store(false, Ordering::Release);
+                    p.relay_admitting.store(false, Ordering::Release);
+                    advance_gc_state(&p.gc_state, GC_SHUTTING_DOWN);
+                    p.drain.cancel();
+                }
                 let relay_server = inner.relay_server.lock().unwrap().take();
                 let (tx, rx) = watch::channel(None);
                 tokio::spawn(async move {
+                    if let Some(p) = &inner.persistent {
+                        // ADR 010 §Shutdown steps 2–5 (P0-05, P0-06):
+                        // Track closure confirmation for BOTH stores independently!
+                        let mut errs: Vec<String> = Vec::new();
+                        let driver_closed_ok = match persistent_org {
+                            Some(h) => match h.await {
+                                Ok(Ok(())) => true,
+                                Ok(Err(e)) => {
+                                    errs.push(format!("org driver: {e:#}"));
+                                    false
+                                }
+                                Err(e) => {
+                                    errs.push(format!("org driver join: {e}"));
+                                    false
+                                }
+                            },
+                            None => true,
+                        };
+                        // 2. Shut down Router (shuts down Docs, Gossip, and closes connections;
+                        //    AcceptOnlyBlobsProtocol does NOT shut down FsStore yet!).
+                        let (router_res, _, _, _, _) = tokio::join!(
+                            inner.router.shutdown(),
+                            inner.subscriptions.wait(),
+                            inner.dispatcher.budget.close(),
+                            async {
+                                if let Some(svc) = boundary_svc {
+                                    svc.tasks.wait().await;
+                                }
+                            },
+                            async {
+                                if let Some(svc) = pipeline_svc {
+                                    svc.tasks.wait().await;
+                                }
+                            }
+                        );
+                        let router_closed_ok = match router_res {
+                            Ok(()) => true,
+                            Err(e) => {
+                                errs.push(format!("router shutdown: {e}"));
+                                false
+                            }
+                        };
+                        // 3. Flush blob DB and perform ONE explicit FsStore::shutdown() AFTER Docs!
+                        if let Err(e) = p.blobs.sync_db().await {
+                            errs.push(format!("blobs sync_db: {e}"));
+                        }
+                        let blobs_closed_ok = match p.blobs.shutdown().await {
+                            Ok(()) => true,
+                            Err(e) => {
+                                errs.push(format!("blobs shutdown: {e}"));
+                                false
+                            }
+                        };
+                        // Only advance to terminal `GC_STORE_CLOSED` when `blobs.shutdown()` confirmed!
+                        if blobs_closed_ok {
+                            advance_gc_state(&p.gc_state, GC_STORE_CLOSED);
+                        }
+                        // 4. Shut down embedded relay if active.
+                        if let Some(srv) = relay_server
+                            && let Err(e) = srv.shutdown().await
+                        {
+                            errs.push(format!("relay shutdown: {e}"));
+                        }
+                        // 5. Release DIR/LOCK last ONLY when BOTH Docs and FsStore closure confirmed!
+                        if let Some(guard) = p.guard.lock().unwrap().take() {
+                            if driver_closed_ok && router_closed_ok && blobs_closed_ok {
+                                drop(guard);
+                            } else {
+                                guard.leak_lock_until_exit();
+                            }
+                        }
+                        let outcome = if errs.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(errs.join("; "))
+                        };
+                        tx.send_replace(Some(outcome));
+                        return;
+                    }
+
                     let (router, _, _, _, _, worker) = tokio::join!(
                         inner.router.shutdown(),
                         inner.subscriptions.wait(),
@@ -2100,6 +3392,7 @@ impl PipelineOrg for IrohPipelineNet {
                 f.record.run_id == run_id
                     && f.record.can_serve_stage(stage_id)
                     && !org.bans.is_banned(&f.record.peer)
+                    && org.is_pipeline_live_eligible(&f.record.peer)
                     && org
                         .pipelines
                         .is_fresh_at(&f.record.peer, now_unix, Some(now_mono))
@@ -2126,6 +3419,7 @@ impl PipelineOrg for IrohPipelineNet {
             .min(u128::from(u64::MAX)) as u64;
         let org = self.inner.org.lock().unwrap();
         !org.bans.is_banned(&peer)
+            && org.is_pipeline_live_eligible(&peer)
             && org
                 .pipelines
                 .is_eligible_at(&peer, now_unix, Some(now_mono))
@@ -2133,7 +3427,7 @@ impl PipelineOrg for IrohPipelineNet {
 
     fn acquire_pin(&self, peer: PeerId) -> Option<RoutePin> {
         let mut org = self.inner.org.lock().unwrap();
-        if org.bans.is_banned(&peer) {
+        if org.bans.is_banned(&peer) || !org.is_pipeline_live_eligible(&peer) {
             return None;
         }
         org.pipelines.acquire_pin(peer)
@@ -2159,7 +3453,7 @@ impl PipelineOrg for IrohPipelineNet {
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
         let mut org = self.inner.org.lock().unwrap();
-        if org.bans.is_banned(&peer) {
+        if org.bans.is_banned(&peer) || !org.is_pipeline_live_eligible(&peer) {
             return None;
         }
         org.pipelines.acquire_pin_eligible(

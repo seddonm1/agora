@@ -5,7 +5,8 @@ use std::path::Path;
 
 use agora_server::{
     core::{
-        ObserverConfig, PipelineOptions, Progress, RunPlanV1, TrainOptions, TrainingConfig,
+        ObserverConfig, ObserverOptions, PipelineOptions, Progress, RunPlanV1, TrainOptions,
+        TrainingConfig,
         server::{
             descriptor::{RunInputs, build_run_identity},
             runtime::{LocalWorker, write_run_plan_atomic},
@@ -95,11 +96,21 @@ impl ModelId {
         }
     }
 
-    /// Validates an [`ObserverConfig`] against the chosen model specification.
+    /// Validates an [`ObserverConfig`] against the chosen model specification (default options).
+    #[allow(dead_code)]
     pub(super) fn validate_observer(self, cfg: &ObserverConfig) -> Result<()> {
+        self.validate_observer_with_options(cfg, &ObserverOptions::default())
+    }
+
+    /// Validates an [`ObserverConfig`] and [`ObserverOptions`] against the chosen model specification.
+    pub(super) fn validate_observer_with_options(
+        self,
+        cfg: &ObserverConfig,
+        options: &ObserverOptions,
+    ) -> Result<()> {
         match self {
             Self::Olmicro => {
-                cfg.validate(&Olmicro)?;
+                cfg.validate_with_options(&Olmicro, options)?;
                 Ok(())
             }
             #[cfg(feature = "test-hooks")]
@@ -108,7 +119,7 @@ impl ModelId {
                     .with_context(|| {
                         format!("opening toy fixture at {}", cfg.model_dir.display())
                     })?;
-                cfg.validate(&toy)?;
+                cfg.validate_with_options(&toy, options)?;
                 Ok(())
             }
         }
@@ -404,20 +415,33 @@ impl ModelId {
         }
     }
 
-    /// Runs a CPU-only Full Observer for this model until `stop` is cancelled.
+    /// Runs a CPU-only Full Observer with default (ephemeral) options until `stop` is cancelled.
+    #[allow(dead_code)]
     pub(super) async fn observe(
         self,
         cfg: ObserverConfig,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
+        self.observe_with_options(cfg, ObserverOptions::default(), stop, report)
+            .await
+    }
+
+    /// Runs a CPU-only Full Observer with explicit [`ObserverOptions`] until `stop` is cancelled.
+    pub(super) async fn observe_with_options(
+        self,
+        cfg: ObserverConfig,
+        options: ObserverOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
         match self {
-            Self::Olmicro => cfg.run(Olmicro, stop, report).await,
+            Self::Olmicro => cfg.run_with_options(Olmicro, options, stop, report).await,
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run(toy, stop, report).await
+                cfg.run_with_options(toy, options, stop, report).await
             }
         }
     }

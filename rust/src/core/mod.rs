@@ -11,7 +11,7 @@ pub use progress::{Progress, RoundOutcome};
 pub use server::{
     bootstrap::BootstrapFromObserver,
     descriptor::{RunIdentity, RunInputs, RunPlanV1},
-    observer::ObserverConfig,
+    observer::{ObserverConfig, ObserverOptions},
     partial::{PipelineOptions, PipelineRole},
     runtime::{Participation, TrainOptions, TrainingConfig},
 };

@@ -59,6 +59,7 @@ dependencies = [
  "iroh-gossip",
  "iroh-relay",
  "iroh-tickets",
+ "libc",
  "parquet",
  "postcard",
  "safetensors",

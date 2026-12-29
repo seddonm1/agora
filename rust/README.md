@@ -90,10 +90,19 @@ Additional top-level commands:
 - `agora-server plan --config FILE --data PATH [--weights FILE] --out RUN_PLAN.json` — computes
   and writes a verified `RunPlanV1` offline. It loads the full checkpoint on
   CPU to verify it and opens no network sockets.
-- `agora-server observe --run-plan RUN_PLAN.json [--config FILE] [--weights FILE] [--join INVITE] [--out DIR] [--internet]` —
+- `agora-server observe --run-plan RUN_PLAN.json [--config FILE] [--weights FILE] [--state-dir DIR] [--join INVITE] [--out DIR] [--internet]` —
   runs a CPU-only Full Observer following all `S` pipeline stages, serving
   streaming `agora/boundary/2` checkpoints, and saving canonical safetensors on
-  schedule and graceful `Ctrl-C`/`SIGTERM` shutdown.
+  schedule and graceful `Ctrl-C`/`SIGTERM` shutdown. Pass `--state-dir DIR`
+  (or JSON `"org_state_dir"`) to persist `iroh-docs` + `FsStore` organization
+  state and stable endpoint identity across restarts (see [ADR 010](arch/010-persistent-iroh-docs.md)).
+  Run persistent Observers with a private file-creation mask (`umask 077`) on a
+  dedicated local filesystem or hard quota disjoint from `--out`, `model_dir`,
+  and weights; treat `DIR` (including keys and databases) as secret material.
+  A stable identity keeps `bootstrap_from_observer.peer` pins and ban history
+  attached to that endpoint across restarts (never run two writers on one root);
+  if partial initialization or corruption fails startup closed, preserve `DIR`
+  for inspection and restore a private cold backup or provision a fresh root.
 
 Choose at most one of join, local and solo. Omitting all three creates a
 private group. Direct trainers print a secret ticket. Share it privately with

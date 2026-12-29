@@ -44,6 +44,17 @@ use crate::{
     tch::WireCodec,
 };
 
+/// Optional runtime extensions for [`ObserverConfig::run_with_options`] (ADR 010).
+///
+/// Carried alongside [`ObserverConfig`] (following [`crate::core::TrainOptions`]) so existing
+/// `ObserverConfig` struct literals remain source-compatible without new required fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ObserverOptions {
+    /// Optional private directory for persistent `iroh-docs` + `FsStore` organization state
+    /// and stable endpoint identity across restarts. `None` selects ephemeral memory storage.
+    pub org_state_dir: Option<PathBuf>,
+}
+
 /// Configuration for a CPU-only Full Observer node (`agora-server observe`).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ObserverConfig {
@@ -150,16 +161,54 @@ impl ObserverConfig {
         Ok(identity)
     }
 
-    /// Runs the CPU-only Full Observer until `stop` is cancelled, then drains and reaps
-    /// active follower rounds before serializing the final full safetensors checkpoint
-    /// and tearing down durably.
+    /// Validates every configuration invariant and [`ObserverOptions`] against `model` before
+    /// allocating tensors or sockets.
+    pub fn validate_with_options<M: ModelSpec>(
+        &self,
+        model: &M,
+        options: &ObserverOptions,
+    ) -> Result<RunIdentity> {
+        let identity = self.validate(model)?;
+        if let Some(dir) = &options.org_state_dir {
+            ensure!(
+                matches!(
+                    self.participation,
+                    Participation::Create(1) | Participation::Join(_)
+                ),
+                "persistent org_state_dir requires Create(1) or Join(invite)"
+            );
+            let mut forbidden: Vec<&std::path::Path> =
+                vec![self.model_dir.as_path(), self.out.as_path()];
+            if let Some(w) = &self.weights {
+                forbidden.push(w.as_path());
+            }
+            crate::net::transport_validate_state_dir(dir, &forbidden)?;
+        }
+        Ok(identity)
+    }
+
+    /// Runs the CPU-only Full Observer with default (ephemeral) [`ObserverOptions`].
     pub async fn run<M: ModelSpec>(
         self,
         model: M,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        let _identity = self.validate(&model)?;
+        self.run_with_options(model, ObserverOptions::default(), stop, report)
+            .await
+    }
+
+    /// Runs the CPU-only Full Observer with explicit [`ObserverOptions`] until `stop` is
+    /// cancelled, then drains and reaps active follower rounds before serializing the final
+    /// full safetensors checkpoint and tearing down durably.
+    pub async fn run_with_options<M: ModelSpec>(
+        self,
+        model: M,
+        options: ObserverOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        let _identity = self.validate_with_options(&model, &options)?;
         let mut owner_thread = None;
         let mut transport: Option<Transport> = None;
         let mut sessions = Vec::new();
@@ -186,14 +235,43 @@ impl ObserverConfig {
                 sentinel: self.sentinel,
                 bandwidth_mbps: self.bandwidth_mbps,
             };
+            let mut forbidden: Vec<&std::path::Path> =
+                vec![self.model_dir.as_path(), self.out.as_path()];
+            if let Some(w) = &self.weights {
+                forbidden.push(w.as_path());
+            }
+            let pinned_observer = self.bootstrap_from_observer.as_ref().map(|b| b.peer);
             let net = match &self.participation {
-                Participation::Create(_) => Transport::create_with_options(opts).await?,
+                Participation::Create(_) => {
+                    Transport::open_observer(
+                        crate::net::StateOrigin::Create,
+                        None,
+                        opts,
+                        options.org_state_dir.as_deref(),
+                        &forbidden,
+                        pinned_observer,
+                        self.startup_timeout,
+                        &stop,
+                    )
+                    .await?
+                }
                 Participation::Join(invite) => {
-                    Transport::join_with_options(invite.clone(), opts).await?
+                    Transport::open_observer(
+                        crate::net::StateOrigin::Join,
+                        Some(invite.clone()),
+                        opts,
+                        options.org_state_dir.as_deref(),
+                        &forbidden,
+                        pinned_observer,
+                        self.startup_timeout,
+                        &stop,
+                    )
+                    .await?
                 }
                 Participation::Solo => unreachable!(),
             };
             transport = Some(net.clone());
+            let floors = net.startup_service_floors();
 
             // Optional startup bootstrap from an explicitly trusted Observer BEFORE joining stages.
             let mut stamps = prepared.stamps.clone();
@@ -238,13 +316,17 @@ impl ObserverConfig {
 
             // Advertise Observer mesh contacts in `pipeline/<peer>` for S >= 2 (zero RPC capacity).
             let mut pipe_pub = if stage_count >= 2 {
+                let pipe_epoch = floors
+                    .pipeline_epoch
+                    .checked_add(1)
+                    .context("pipeline epoch overflow")?;
                 Some(
                     super::partial::PipelinePublisher::start(
                         net.clone(),
                         &identity,
                         crate::net::protocol::pipeline_directory::ContactRole::Observer,
                         false,
-                        1,
+                        pipe_epoch,
                         0,
                         0,
                     )
@@ -347,7 +429,7 @@ impl ObserverConfig {
             });
 
             let image_pool = ImagePermitPool::default();
-            let mut dir_seq: u64 = 0;
+            let mut dir_seq: u64 = floors.observer_seq;
             let mut current_artifact: Option<Arc<FrozenArtifact>> = None;
             let mut last_saved_version: u64 = 0;
             let mut serve_dirty = self.serve_checkpoints;
@@ -434,10 +516,21 @@ impl ObserverConfig {
                 serve_dirty = false;
             }
 
-            async {
+            let mut persistent_fatal = net.persistent_fatal_watch();
+
+            // Main supervision loop separated from the mandatory cleanup epilogue so EVERY error
+            // (coordinator fault, persistent storage failure, sequence overflow, or normal stop)
+            // runs withdrawals, publisher join, export wait, follower drain/reap, barrier, and
+            // final checkpoint save (ADR 010, P0-07, P0-17)!
+            let loop_res: Result<()> = async {
                 loop {
                     if stop.is_cancelled() {
                         break;
+                    }
+                    if let Some(rx) = persistent_fatal.as_ref()
+                        && let Some(err_msg) = rx.borrow().as_ref()
+                    {
+                        anyhow::bail!("persistent org-doc failure: {err_msg}");
                     }
                     coordinator.check_terminal_health()?;
                     coordinator.launch_due(0, false)?;
@@ -445,6 +538,19 @@ impl ObserverConfig {
                     // Fair select so sustained stage traffic cannot starve saves, snapshots, or acks (P1.13).
                     tokio::select! {
                         _ = stop.cancelled() => break,
+                        _ = async {
+                            if let Some(rx) = persistent_fatal.as_mut() {
+                                let _ = rx.changed().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            if let Some(rx) = persistent_fatal.as_ref()
+                                && let Some(err_msg) = rx.borrow().as_ref()
+                            {
+                                anyhow::bail!("persistent org-doc failure: {err_msg}");
+                            }
+                        }
                         res = coordinator.next_completion(), if coordinator.has_pending() => {
                             if let Some(ev) = res? {
                                 if let Progress::RoundCompleted { updated_elems, .. } = &ev
@@ -470,7 +576,9 @@ impl ObserverConfig {
                                     if self.serve_checkpoints {
                                         catalog.lock().unwrap().promote(artifact.clone());
                                         current_artifact = Some(artifact.clone());
-                                        dir_seq += 1;
+                                        dir_seq = dir_seq
+                                            .checked_add(1)
+                                            .context("observer directory sequence overflow")?;
                                         if let Ok(row) = build_observer_record(
                                             &net,
                                             &identity,
@@ -518,7 +626,9 @@ impl ObserverConfig {
                             if self.serve_checkpoints
                                 && let Some(art) = current_artifact.as_ref()
                             {
-                                dir_seq += 1;
+                                dir_seq = dir_seq
+                                    .checked_add(1)
+                                    .context("observer directory sequence overflow")?;
                                 if let Ok(row) =
                                     build_observer_record(&net, &identity, dir_seq, Some(art))
                                 {
@@ -549,56 +659,97 @@ impl ObserverConfig {
                         _ = tick.tick() => {}
                     }
                 }
+                Ok(())
+            }
+            .await;
 
-                // Graceful shutdown sequence (ADR 007 §7.2, P0.5):
-                // 1. Stop new boundary admission and publisher, then publish offline tombstone (<= 2s).
-                if let Some(p) = pipe_pub.take() {
-                    p.close().await;
+            // Mandatory shutdown epilogue (runs on BOTH normal exit AND error, ADR 007 §7.2, ADR 010, P0-17):
+            let mut epilogue_errs: Vec<String> = Vec::new();
+            // 1. Stop heartbeats & service admission, join publishers, attempt both withdrawals (<= 2s).
+            if let Some(p) = pipe_pub.take()
+                && let Err(e) = p.close_checked().await
+            {
+                epilogue_errs.push(format!("pipeline withdrawal: {e:#}"));
+            }
+            pub_stop.cancel();
+            if let Err(e) = pub_task.await {
+                epilogue_errs.push(format!("observer publisher join: {e}"));
+            }
+            if let Some(svc) = boundary_service.take()
+                && let Err(e) = svc.close().await
+            {
+                epilogue_errs.push(format!("boundary service close: {e:#}"));
+            }
+            catalog.lock().unwrap().clear();
+            if self.serve_checkpoints {
+                match dir_seq
+                    .checked_add(1)
+                    .context("observer withdrawal sequence overflow")
+                {
+                    Ok(next_seq) => {
+                        dir_seq = next_seq;
+                        match build_observer_record(&net, &identity, dir_seq, None) {
+                            Ok(off) => match timeout(Duration::from_secs(2), net.publish_observer(off)).await {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => epilogue_errs
+                                    .push(format!("observer offline withdrawal: {e:#}")),
+                                Err(_) => epilogue_errs
+                                    .push("observer offline withdrawal timed out after 2s".into()),
+                            },
+                            Err(e) => {
+                                epilogue_errs.push(format!("building observer withdrawal: {e:#}"));
+                            }
+                        }
+                    }
+                    Err(e) => epilogue_errs.push(format!("{e:#}")),
                 }
-                pub_stop.cancel();
-                let _ = pub_task.await;
-                if let Some(svc) = boundary_service.take() {
-                    let _ = svc.close().await;
-                }
-                catalog.lock().unwrap().clear();
-                if self.serve_checkpoints {
-                    dir_seq += 1;
-                    if let Ok(off) = build_observer_record(&net, &identity, dir_seq, None) {
-                        let _ = timeout(Duration::from_secs(2), net.publish_observer(off)).await;
+            }
+            // Wait for any in-flight blocking export/save jobs to finish cleanly.
+            while export_jobs.join_next().await.is_some() {}
+
+            // 2. Drain active follower rounds within grace, then EXPLICITLY abort and reap
+            //    any stragglers BEFORE barrier + final save so zero model writers remain (P0.5)!
+            let grace = Duration::from_millis(identity.plan.limits.round_ms.min(30_000));
+            match timeout(grace, coordinator.drain(&report)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => epilogue_errs.push(format!("follower drain: {e:#}")),
+                Err(_) => {}
+            }
+            coordinator.abort_and_reap().await;
+            sessions = coordinator.close().await;
+
+            // 3. Serialize owner via Barrier and save final full safetensors checkpoint.
+            match owner.barrier().await {
+                Ok(final_stamp) => {
+                    let saving = Instant::now();
+                    match owner
+                        .save(
+                            LoadScope::Full,
+                            Some(final_stamp.owner_version),
+                            self.out.clone(),
+                            save_prefix.clone(),
+                        )
+                        .await
+                    {
+                        Ok(path) => {
+                            report(Progress::Saved(path, saving.elapsed().as_millis() as u64));
+                        }
+                        Err(e) => epilogue_errs.push(format!("final checkpoint save: {e:#}")),
                     }
                 }
-                // Wait for any in-flight blocking export/save jobs to finish cleanly.
-                while export_jobs.join_next().await.is_some() {}
-
-                // 2. Drain active follower rounds within grace, then EXPLICITLY abort and reap
-                //    any stragglers BEFORE barrier + final save so zero model writers remain (P0.5)!
-                let grace = Duration::from_millis(identity.plan.limits.round_ms.min(30_000));
-                let drain_err = match timeout(grace, coordinator.drain(&report)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => None,
-                };
-                coordinator.abort_and_reap().await;
-                sessions = coordinator.close().await;
-
-                // 3. Serialize owner via Barrier and save final full safetensors checkpoint.
-                let final_stamp = owner.barrier().await?;
-                let saving = Instant::now();
-                let path = owner
-                    .save(
-                        LoadScope::Full,
-                        Some(final_stamp.owner_version),
-                        self.out.clone(),
-                        save_prefix.clone(),
-                    )
-                    .await?;
-                report(Progress::Saved(path, saving.elapsed().as_millis() as u64));
-                if let Some(err) = drain_err {
-                    return Err(err);
-                }
-                Ok::<_, anyhow::Error>(())
+                Err(e) => epilogue_errs.push(format!("final owner barrier: {e:#}")),
             }
-            .await
+
+            if let Err(err) = loop_res {
+                if !epilogue_errs.is_empty() {
+                    anyhow::bail!("{err:#}; cleanup errors: {}", epilogue_errs.join("; "));
+                }
+                return Err(err);
+            }
+            if !epilogue_errs.is_empty() {
+                anyhow::bail!("observer cleanup failed: {}", epilogue_errs.join("; "));
+            }
+            Ok::<_, anyhow::Error>(())
         }
         .await;
 

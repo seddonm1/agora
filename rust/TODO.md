@@ -17,12 +17,11 @@
 - Implemented per [ADR 009](arch/009-olmicro-intermediate-checkpoints.md): `agora-server fetch [--revision <branch-or-commit> [--weights-sha256 <hex>]]` resolves branches once via HEAD, proves ABI compatibility against `config.json` / `tokenizer.json` / `tokenizer_config.json` before downloading weights, runs streaming full-checkpoint verification (`checkpoint::verify_full`), and atomically publishes `checkpoints/<commit>.safetensors` + `checkpoints/<commit>.<req_sha256>.json` without touching the default Stage-1 midpoint (`stage1-step0081000`).
 - Exposed `--weights <FILE>` on `plan`, `train`, and `observe` (CLI > JSON > default base), starting each trainer stage with fresh AdamW state (Python-pickled `olmo-core` DCP import explicitly excluded).
 
-## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger ✅ (Slice 2A Done)
-- **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable` and `WorkLedger` (`src/net/protocol/ledger.rs`), covering `ban/<target>`, `receipt/<run>/<stage>/<round>/<group>/<start>-<end>`, and `attest/<run>/<stage>/<round>/<group>/<reducer>` with prefix `DownloadPolicy` and 16 KiB entry cap.
-- **Next keys on the same org doc (Phases 2B/2C):**
-  - `quarantine/<corpus>/<row>` — optional quorum-flagged poisoned/contaminated document rows
-  - `observer/<peer>` — Phase 2 Full Observer directory & checkpoint watermarks
-  - Optional persistent `Docs::persistent` + `FsStore` mode for long-running Observers.
+## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger ✅ (Slice 2A + Persistent Mode Done)
+- **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable` and `WorkLedger` (`src/net/protocol/ledger.rs`), covering `ban/<target>`, `receipt/<run>/<stage>/<round>/<group>/<start>-<end>`, `attest/<run>/<stage>/<round>/<group>/<reducer>`, `observer/<peer>`, and `pipeline/<peer>` with prefix `DownloadPolicy` and 16 KiB entry cap.
+- **Persistent Observer mode (Done per [ADR 010](arch/010-persistent-iroh-docs.md)):** Opt-in `--state-dir DIR` / `"org_state_dir"` on `agora-server observe` backed by `Docs::persistent` + `FsStore`, exclusive `DIR/LOCK`, stable `endpoint.key` / creator `seed.key` / strict `manifest.json`, offline signature-verified replay before admission, obsolete local service withdrawal, protected GC + disk/row quota guards, and ordered drain/flush/close shutdown.
+- **Remaining optional key:**
+  - `quarantine/<corpus>/<row>` — optional quorum-flagged poisoned/contaminated document rows (Item 1).
 
 ## 4. Remaining Hardening & Phase 2/3 Roadmap
 - **Astra review follow-ups (remaining P1/P2):**

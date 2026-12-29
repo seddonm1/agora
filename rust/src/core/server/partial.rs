@@ -345,12 +345,17 @@ impl PipelinePublisher {
             (role, fallback),
             (ContactRole::Partial(_), false) | (ContactRole::Full, true)
         );
+        let initial_seq = transport
+            .startup_service_floors()
+            .pipeline_seq
+            .checked_add(1)
+            .context("pipeline sequence overflow")?;
         let mut template = PipelineRecordV1 {
             version: 1,
             peer: transport.peer_id(),
             incarnation: transport.incarnation(),
             epoch,
-            sequence: 1,
+            sequence: initial_seq,
             run_id: identity.plan.run_id,
             pipeline_digest: identity.plan.pipeline_digest,
             stage_count: identity.pipeline.stage_count(),
@@ -392,7 +397,8 @@ impl PipelinePublisher {
         let t_bg = transport.clone();
         let base_t = template.clone();
         let task = tokio::spawn(async move {
-            let mut seq = 1u64;
+            // Continue strictly monotonically from the initial published sequence (P0-11)!
+            let mut seq = base_t.sequence;
             let mut last_addr = base_t.address.clone();
             let mut retry_delay = Duration::from_millis(250);
             let mut next_heartbeat = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -443,7 +449,10 @@ impl PipelinePublisher {
             off.max_activation_bytes = 0;
             off.address.clear();
             off.sequence = seq.checked_add(1).context("tombstone sequence overflow")?;
-            let _ = timeout(Duration::from_secs(2), t_bg.publish_pipeline(off)).await;
+            timeout(Duration::from_secs(2), t_bg.publish_pipeline(off))
+                .await
+                .context("timed out publishing offline pipeline/<local> withdrawal")?
+                .context("publishing offline pipeline/<local> withdrawal failed")?;
             Ok(())
         });
 
@@ -453,12 +462,20 @@ impl PipelinePublisher {
         })
     }
 
-    /// Stops heartbeats immediately and publishes the final offline tombstone (up to 2s grace).
-    pub(crate) async fn close(mut self) {
+    /// Stops heartbeats immediately and publishes the final offline tombstone (up to 2s grace),
+    /// returning any publication or task error (ADR 010, P0-17).
+    pub(crate) async fn close_checked(mut self) -> Result<()> {
         self.stop.cancel();
         if let Some(task) = self.task.take() {
-            let _ = task.await;
+            task.await
+                .context("pipeline publisher task panicked during shutdown")??;
         }
+        Ok(())
+    }
+
+    /// Stops heartbeats immediately and publishes the final offline tombstone (up to 2s grace).
+    pub(crate) async fn close(self) {
+        let _ = self.close_checked().await;
     }
 }
 

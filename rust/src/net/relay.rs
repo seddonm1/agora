@@ -1,7 +1,14 @@
 //! Embedded `iroh-relay` server so any hosted node (trainer or Full Observer)
 //! can act as a private in-process cluster relay for peers behind NATs or firewalls.
 
-use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, ensure};
 use iroh::RelayUrl;
@@ -10,26 +17,32 @@ use tokio::sync::watch;
 
 use crate::net::protocol::PeerId;
 
-/// Relay admission hook wired to the node's live organization ban set so
-/// quorum-banned peers are rejected by the in-process relay too.
+/// Relay admission hook wired to the node's live organization ban set and optional
+/// persistent readiness gate so quorum-banned peers (and external peers before startup
+/// readiness or after admission closes) are rejected by the in-process relay too.
 #[derive(Debug)]
 struct BanAccessControl {
     bans: watch::Receiver<BTreeSet<PeerId>>,
+    admitting: Option<(Arc<AtomicBool>, PeerId)>,
 }
 
 impl AccessControl for BanAccessControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        if self
-            .bans
-            .borrow()
-            .contains(request.endpoint_id().as_bytes())
-        {
-            Access::Deny {
+        let peer = *request.endpoint_id().as_bytes();
+        if self.bans.borrow().contains(&peer) {
+            return Access::Deny {
                 reason: Some("banned".into()),
-            }
-        } else {
-            Access::Allow
+            };
         }
+        if let Some((gate, local_peer)) = &self.admitting
+            && peer != *local_peer
+            && !gate.load(Ordering::Acquire)
+        {
+            return Access::Deny {
+                reason: Some("observer not admitting".into()),
+            };
+        }
+        Access::Allow
     }
 }
 
@@ -90,9 +103,30 @@ impl RelayServer {
         advertise_url: Option<RelayUrl>,
         bans: watch::Receiver<BTreeSet<PeerId>>,
     ) -> Result<Self> {
+        Self::spawn_inner(bind, advertise_url, bans, None).await
+    }
+
+    /// Spawns an HTTP `iroh-relay` server gated on both live bans and a persistent Observer
+    /// admission flag (always permitting the local Observer's own endpoint to come online).
+    pub(crate) async fn spawn_with_admission_gate(
+        bind: SocketAddr,
+        advertise_url: Option<RelayUrl>,
+        bans: watch::Receiver<BTreeSet<PeerId>>,
+        admitting: Arc<AtomicBool>,
+        local_peer: PeerId,
+    ) -> Result<Self> {
+        Self::spawn_inner(bind, advertise_url, bans, Some((admitting, local_peer))).await
+    }
+
+    async fn spawn_inner(
+        bind: SocketAddr,
+        advertise_url: Option<RelayUrl>,
+        bans: watch::Receiver<BTreeSet<PeerId>>,
+        admitting: Option<(Arc<AtomicBool>, PeerId)>,
+    ) -> Result<Self> {
         validate_relay_advertisement(bind, advertise_url.as_ref())?;
         let mut relay_cfg = RelayConfig::new(bind);
-        relay_cfg.access = Arc::new(BanAccessControl { bans });
+        relay_cfg.access = Arc::new(BanAccessControl { bans, admitting });
         let mut config = ServerConfig::default();
         config.relay = Some(relay_cfg);
         let server = Server::spawn(config)
