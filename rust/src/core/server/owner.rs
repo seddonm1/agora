@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::Thread,
     time::{Duration, Instant},
@@ -25,7 +25,9 @@ use super::{
     bootstrap::InstallFence,
     descriptor::{RunIdentity, RunInputs, RunPlanV1, build_run_identity, verify_plan},
     observer::ObserverConfig,
+    recovery::{RecoveryAction, RecoveryConfig, RecoveryController, WorkerHealth},
     runtime::{Participation, TrainingConfig},
+    safety::TrainingSafetyOptions,
     snapshot::{FrozenImage, FrozenStage, ImagePermit},
     stage_worker::{
         AttemptCancel, AttemptKey, FallbackAdmission, FallbackForwardOut, FallbackSession,
@@ -34,7 +36,20 @@ use super::{
     },
 };
 use crate::{
-    core::optimization::optimizer_sparta_async_nstep::optimize_pipeline,
+    core::{
+        ComponentNormReport, ComponentObservation, DriftWarning,
+        optimization::{
+            guarded_adamw::{GuardedAdamW, GuardedPipelineOutcome, guarded_optimize_pipeline},
+            optimizer_sparta_async_nstep::{
+                inspect_stage_grad_summary, inspect_vars_grad_summary, optimize_pipeline,
+                scale_stage_grads, step_scaled_stage,
+            },
+            spike_guard::{
+                ComponentDriftMonitor, GuardDecision, GuardViolation, SpikeGuard, SpikeGuardConfig,
+                SpikeReason,
+            },
+        },
+    },
     data::{Corpus, CorpusIndex, HostBatch},
     models::{
         checkpoint::{CheckpointSource, LoadedStage, StageStoreRef},
@@ -46,7 +61,7 @@ use crate::{
     net::{
         AcceptedRound, AllReduceOutput, GroupOffer, VerifiedFull, VerifiedStageInstall,
         protocol::{
-            pipeline::{Attempt, Summary},
+            pipeline::{Attempt, GuardRejectionReport, Summary},
             scheduling::StageControl,
         },
     },
@@ -56,9 +71,338 @@ use crate::{
 /// Maximum FP32 scalars copied per incremental freeze maintenance slice on CPU Observers.
 const FREEZE_SLICE_ELEMS: usize = 65_536;
 
+/// Per-stage optimizer backing either the legacy unguarded `tch::nn::Optimizer`
+/// fast path or the transactional pre-commit [`GuardedAdamW`] engine (ADR 011 §7).
+pub(crate) enum StageOptimizer {
+    /// Legacy native LibTorch AdamW optimizer (unguarded default path).
+    Native(nn::Optimizer),
+    /// Transactional FP32 AdamW optimizer validating prospective candidates pre-commit.
+    Guarded(Box<GuardedAdamW>),
+}
+
+impl StageOptimizer {
+    pub(crate) fn zero_grad(&mut self) {
+        match self {
+            Self::Native(opt) => opt.zero_grad(),
+            Self::Guarded(opt) => opt.zero_grad(),
+        }
+    }
+
+    pub(crate) fn inspect_grad_summary(
+        &self,
+        stage_id: StageId,
+        expected_param_tensors: usize,
+        expected_device: Device,
+    ) -> Result<Summary> {
+        match self {
+            Self::Native(opt) => {
+                inspect_stage_grad_summary(stage_id, opt, expected_param_tensors, expected_device)
+            }
+            Self::Guarded(opt) => {
+                let vars = opt.trainable_variables();
+                inspect_vars_grad_summary(stage_id, &vars, expected_param_tensors, expected_device)
+            }
+        }
+    }
+
+    pub(crate) fn scale_grads(&mut self, scale: f64) -> Result<()> {
+        match self {
+            Self::Native(opt) => scale_stage_grads(opt, scale),
+            Self::Guarded(opt) => {
+                ensure!(
+                    scale.is_finite() && scale > 0.0 && scale <= 1.0,
+                    "invalid gradient scale {scale}"
+                );
+                let _ng = tch::no_grad_guard();
+                let vars = opt.trainable_variables();
+                ensure!(!vars.is_empty(), "empty guarded optimizer variable list");
+                let mut finites = Vec::with_capacity(vars.len());
+                for v in &vars {
+                    let mut g = v.grad();
+                    ensure!(g.defined(), "missing gradient during scale");
+                    let _ = g.f_mul_scalar_(scale)?;
+                    finites.push(g.isfinite().all());
+                }
+                let ok = Tensor::stack(&finites, 0)
+                    .all()
+                    .to_kind(Kind::Float)
+                    .f_to_device(Device::Cpu)?
+                    .f_double_value(&[])?;
+                ensure!(ok == 1.0, "non-finite scaled gradient");
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn step_scaled(&mut self, param_version: u64) -> Result<()> {
+        match self {
+            Self::Native(opt) => step_scaled_stage(opt),
+            Self::Guarded(opt) => {
+                let lr = opt.base_lr();
+                let cand = opt.prepare_update(1.0, lr, param_version)?;
+                opt.commit_prepared(cand, param_version)?;
+                opt.zero_grad();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn as_native_mut(&mut self) -> Result<&mut nn::Optimizer> {
+        match self {
+            Self::Native(opt) => Ok(opt),
+            Self::Guarded(_) => bail!("expected native optimizer, found guarded optimizer"),
+        }
+    }
+
+    pub(crate) fn as_guarded_mut(&mut self) -> Result<&mut GuardedAdamW> {
+        match self {
+            Self::Guarded(opt) => Ok(opt),
+            Self::Native(_) => bail!("expected guarded optimizer, found native optimizer"),
+        }
+    }
+
+    pub(crate) fn as_guarded(&self) -> Result<&GuardedAdamW> {
+        match self {
+            Self::Guarded(opt) => Ok(opt),
+            Self::Native(_) => bail!("expected guarded optimizer, found native optimizer"),
+        }
+    }
+}
+
+/// Outcome of one guarded Full Trainer optimization attempt on `model-owner`.
+#[derive(Clone, Debug)]
+pub(crate) enum GuardedStepReport {
+    /// Candidate passed every guard check and committed atomically across all stages.
+    Committed {
+        owner_version: u64,
+        mean_loss: f64,
+        #[allow(dead_code)]
+        global_grad_norm: f64,
+        #[allow(dead_code)]
+        effective_lr: f64,
+        norms: Option<Vec<ComponentNormReport>>,
+        drift_warnings: Vec<(String, DriftWarning)>,
+    },
+    /// Candidate or existing parameter failed guard validation; live weights & moments are untouched.
+    Rejected {
+        violation: GuardViolation,
+        mean_loss: Option<f64>,
+        global_grad_norm: Option<f64>,
+        component_name: Option<String>,
+        consecutive_rejections: u32,
+        action: RecoveryAction,
+        health: WorkerHealth,
+        recovery_generation: u64,
+        recoveries_used: u32,
+        max_recoveries: u32,
+    },
+}
+
+/// Outcome of a guarded `/2` Partial pre-commit validation check on `model-owner`.
+#[derive(Clone, Debug)]
+pub(crate) enum GuardCheckOutcome {
+    /// Local stage candidate passed all guard checks and is staged in `WorkerPhase::GuardReady`.
+    Ready,
+    /// Local global or component guard rejected the candidate atomically before `Commit`.
+    Rejected {
+        report: GuardRejectionReport,
+        #[allow(dead_code)]
+        action: RecoveryAction,
+        #[allow(dead_code)]
+        health: WorkerHealth,
+        #[allow(dead_code)]
+        recovery_generation: u64,
+        #[allow(dead_code)]
+        recoveries_used: u32,
+        #[allow(dead_code)]
+        max_recoveries: u32,
+    },
+}
+
+/// Outcome of a Tier 2 optimizer reset command on `model-owner`.
+#[derive(Clone, Debug)]
+pub(crate) enum ResetOptimizerOutcome {
+    /// Existing parameters were healthy and all hosted optimizers were atomically reset.
+    Reset {
+        optimizer_generation: u64,
+        effective_lr: f64,
+        #[allow(dead_code)]
+        health: WorkerHealth,
+    },
+    /// Existing parameters were discovered unsafe during pre-reset inspection; owner synchronously
+    /// latched the publication fence and escalated to Tier 3 (or failed closed if budget exhausted).
+    EscalatedUnsafe {
+        #[allow(dead_code)]
+        violation: GuardViolation,
+        action: RecoveryAction,
+        #[allow(dead_code)]
+        health: WorkerHealth,
+        recovery_generation: u64,
+        recoveries_used: u32,
+        max_recoveries: u32,
+    },
+}
+
+/// Pure Sans-I/O guard + drift + recovery state confined to the owner thread.
+struct TrainerGuardState {
+    guard: SpikeGuard,
+    drift: ComponentDriftMonitor,
+    recovery: RecoveryController,
+    base_lr: f64,
+    report_every: usize,
+    committed_steps: u64,
+    #[cfg(feature = "test-hooks")]
+    attempt_count: u64,
+    #[cfg(feature = "test-hooks")]
+    fault_rules: Vec<GuardFaultRule>,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug)]
+enum GuardFaultKind {
+    Spike,
+    Drop,
+    NanWeights,
+    AlwaysSpike,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug)]
+struct GuardFaultRule {
+    attempt: Option<u64>,
+    kind: GuardFaultKind,
+}
+
+#[cfg(feature = "test-hooks")]
+/// Thread-safe, process-env-free fault injection helpers for in-process integration tests
+/// (replaces unsafe `std::env::set_var` under multi-threaded Tokio runtimes — ADR 011 P0-12).
+pub mod test_faults {
+    use std::{collections::VecDeque, sync::Mutex};
+
+    static FAULT_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+    /// Enqueues one fault directive string (same grammar as `AGORA_GUARD_FAULT`) consumed by
+    /// the next guarded trainer/partial owner constructed in this process.
+    pub fn push_guard_fault_for_next_owner(spec: impl Into<String>) {
+        FAULT_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(spec.into());
+    }
+
+    /// Clears any unconsumed queued fault directives (called in test teardown).
+    pub fn clear_guard_faults() {
+        FAULT_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(super) fn take_next_fault_spec() -> Option<String> {
+        FAULT_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn parse_guard_fault_rules(worker_index: usize) -> Vec<GuardFaultRule> {
+    let raw = match test_faults::take_next_fault_spec() {
+        Some(s) => s,
+        None => match std::env::var("AGORA_GUARD_FAULT") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        },
+    };
+    let mut out = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let rest = if let Some(after_w) = token.strip_prefix('w') {
+            let Some((idx_s, tail)) = after_w.split_once(':') else {
+                continue;
+            };
+            if idx_s.parse::<usize>().ok() != Some(worker_index) {
+                continue;
+            }
+            tail
+        } else {
+            token
+        };
+        if rest == "always_spike" {
+            out.push(GuardFaultRule {
+                attempt: None,
+                kind: GuardFaultKind::AlwaysSpike,
+            });
+        } else if let Some((kind_s, att_s)) = rest.split_once(':')
+            && let Ok(att) = att_s.parse::<u64>()
+        {
+            let kind = match kind_s {
+                "spike" => GuardFaultKind::Spike,
+                "drop" => GuardFaultKind::Drop,
+                "nan_weights" => GuardFaultKind::NanWeights,
+                _ => continue,
+            };
+            out.push(GuardFaultRule {
+                attempt: Some(att),
+                kind,
+            });
+        }
+    }
+    out
+}
+
+impl TrainerGuardState {
+    fn new(
+        guard_cfg: SpikeGuardConfig,
+        rec_cfg: RecoveryConfig,
+        base_lr: f64,
+        #[cfg(feature = "test-hooks")] worker_index: usize,
+    ) -> Result<Self> {
+        let report_every = guard_cfg.component_report_every;
+        let drift = ComponentDriftMonitor::from_config(&guard_cfg)?;
+        Ok(Self {
+            guard: SpikeGuard::new(guard_cfg)?,
+            drift,
+            recovery: RecoveryController::new(rec_cfg)?,
+            base_lr,
+            report_every,
+            committed_steps: 0,
+            #[cfg(feature = "test-hooks")]
+            attempt_count: 0,
+            #[cfg(feature = "test-hooks")]
+            fault_rules: parse_guard_fault_rules(worker_index),
+        })
+    }
+}
+
+fn check_existing_weights(
+    guard: &SpikeGuard,
+    obs: &[ComponentObservation],
+) -> Option<GuardViolation> {
+    match guard.inspect_components(obs) {
+        GuardDecision::Accept => None,
+        GuardDecision::Reject(v) => Some(v),
+    }
+}
+
+fn resolve_component_name<M: ModelSpec>(
+    hosts: &HostSet<M, StageOptimizer>,
+    stage: Option<u16>,
+    component: Option<u16>,
+) -> Option<String> {
+    let (sid, cid) = (stage?, component?);
+    hosts
+        .stages
+        .iter()
+        .find(|h| h.weights.id == sid)
+        .and_then(|h| h.optimizer.as_guarded().ok())
+        .and_then(|g| g.component_name(cid))
+        .map(str::to_string)
+}
+
 /// One locally hosted pipeline stage bundling its independent `VarStore`,
 /// runnable module, optimizer (or `()` for Observers), and `Sparta` handle.
-pub(crate) struct StageHost<T, O = nn::Optimizer> {
+pub(crate) struct StageHost<T, O = StageOptimizer> {
     pub weights: LoadedStage<T>,
     pub optimizer: O,
     pub sparta: Sparta,
@@ -79,6 +423,7 @@ pub(crate) struct PreparedCommon {
 pub(crate) struct PreparedTrainer {
     pub common: PreparedCommon,
     pub corpus: Corpus,
+    pub base_weights_path: PathBuf,
 }
 
 /// Scoped barrier stamp returned by Full (`Full`) or Partial (`One`) owners (ADR 008 §2).
@@ -115,11 +460,13 @@ pub(crate) struct PartialStartConfig {
     pub plan: Option<RunPlanV1>,
     pub pristine_bootstrap: bool,
     pub worker_limits: WorkerLimits,
+    pub safety: TrainingSafetyOptions,
 }
 
 /// Shared multi-stage host collection parameterized over optimizer type `O`.
 struct HostSet<M: ModelSpec, O> {
     model: M,
+    model_dir: PathBuf,
     identity: Arc<RunIdentity>,
     tokens: TokenSpec,
     scope: LoadScope,
@@ -129,6 +476,80 @@ struct HostSet<M: ModelSpec, O> {
     version: u64,
     started_networking: bool,
     poisoned: bool,
+    health: WorkerHealth,
+    pending_tier2_reset: bool,
+    recovery_generation: u64,
+    optimizer_generation: u64,
+    weights_dirty_after_apply: bool,
+    /// Generation-qualified publication fence: odd = open, even = closed. Every transition
+    /// strictly increments the epoch so in-flight SPARTA `PublishFenceToken`s fail closed
+    /// even if recovery finishes before a stale dispatch resumes (ADR 011 P0-04).
+    publish_epoch: Arc<AtomicU64>,
+}
+
+/// Atomically closes the publication fence and advances its epoch to the next even number.
+#[inline]
+fn close_publish_fence(epoch: &AtomicU64) {
+    let mut cur = epoch.load(Ordering::Acquire);
+    loop {
+        let next = if (cur & 1) == 1 {
+            cur.saturating_add(1)
+        } else {
+            cur.saturating_add(2)
+        };
+        match epoch.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Atomically opens the publication fence and advances its epoch to the next odd number.
+#[inline]
+fn open_publish_fence(epoch: &AtomicU64) {
+    let mut cur = epoch.load(Ordering::Acquire);
+    loop {
+        let next = if (cur & 1) == 0 {
+            cur.saturating_add(1)
+        } else {
+            cur.saturating_add(2)
+        };
+        match epoch.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Unified unsafe-existing-weights escalation helper (ADR 011 P0-02, P0-03, P0-04, P0-10):
+/// upgrades a pending Tier 2 reservation directly into Tier 3 without double-charging
+/// `recoveries_used`, closes the generation-qualified publication fence, and synchronizes
+/// `hosts.health` and `hosts.recovery_generation`.
+fn escalate_unsafe_weights<M: ModelSpec>(
+    hosts: &mut HostSet<M, StageOptimizer>,
+    gs: &mut TrainerGuardState,
+) -> RecoveryAction {
+    let action = if hosts.pending_tier2_reset {
+        hosts.pending_tier2_reset = false;
+        gs.recovery.escalate_tier2_to_tier3()
+    } else {
+        gs.recovery.on_existing_weights_unsafe()
+    };
+    hosts.health = gs.recovery.health;
+    hosts.recovery_generation = gs.recovery.recovery_generation;
+    close_publish_fence(&hosts.publish_epoch);
+    action
+}
+
+/// Authoritative owner-emitted recovery notice when any command discovers unsafe existing
+/// weights (ADR 011 P0-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerRecoveryNotice {
+    pub(crate) action: RecoveryAction,
+    pub(crate) reason: SpikeReason,
+    pub(crate) recovery_generation: u64,
+    pub(crate) recoveries_used: u32,
+    pub(crate) max_recoveries: u32,
 }
 
 impl<M: ModelSpec, O> HostSet<M, O> {
@@ -217,6 +638,11 @@ impl<M: ModelSpec, O> HostSet<M, O> {
 
     fn prepare(&mut self, stage: StageId, round: u64) -> Result<usize> {
         ensure!(!self.poisoned, "owner store is poisoned");
+        ensure!(
+            self.health.may_publish(),
+            "owner publication fenced (health={:?}) during prepare",
+            self.health
+        );
         let host = self.stage_mut(stage)?;
         host.sparta.prepare_indices(round)?;
         Ok(host.sparta.partition_len(round))
@@ -228,6 +654,11 @@ impl<M: ModelSpec, O> HostSet<M, O> {
         offer: GroupOffer,
     ) -> Result<(AcceptedRound, Arc<Snapshot>)> {
         ensure!(!self.poisoned, "owner store is poisoned");
+        ensure!(
+            self.health.may_publish(),
+            "owner publication fenced (health={:?}) during accept",
+            self.health
+        );
         let expected_layout = self.identity.layouts[usize::from(stage)];
         let g = offer.group();
         ensure!(
@@ -248,6 +679,11 @@ impl<M: ModelSpec, O> HostSet<M, O> {
         #[cfg(feature = "test-hooks")] trace: Option<PathBuf>,
     ) -> Result<usize> {
         ensure!(!self.poisoned, "owner store is poisoned");
+        ensure!(
+            self.health.may_publish(),
+            "owner publication fenced (health={:?}) during apply",
+            self.health
+        );
         let expected_layout = self.identity.layouts[usize::from(stage)];
         let g = output.group();
         ensure!(
@@ -296,6 +732,7 @@ impl<M: ModelSpec, O> HostSet<M, O> {
             host.param_version = next_param_ver;
             host.stage_round = host.stage_round.max(round);
             self.version = next_owner_ver;
+            self.weights_dirty_after_apply = true;
         }
         // Diagnostic trace runs strictly AFTER all authoritative accounting has committed (P1.9).
         #[cfg(feature = "test-hooks")]
@@ -316,6 +753,11 @@ impl<M: ModelSpec, O> HostSet<M, O> {
         prefix: &str,
     ) -> Result<PathBuf> {
         ensure!(!self.poisoned, "owner store is poisoned");
+        ensure!(
+            self.health.may_publish(),
+            "refusing ordinary save while owner health is {:?} (ADR 011 §9.6)",
+            self.health
+        );
         if let Some(expected) = expected_version {
             ensure!(
                 self.version == expected,
@@ -352,7 +794,24 @@ impl<M: ModelSpec, O> HostSet<M, O> {
         expected_version: u64,
         fence: InstallFence,
         commit_tx: CommitTx,
-        build_optimizer: impl FnMut(StageId, &nn::VarStore) -> Result<O>,
+        mut build_optimizer: impl FnMut(StageId, &nn::VarStore) -> Result<O>,
+    ) -> Result<ImageStamp> {
+        self.install_full_with_model(
+            verified,
+            expected_version,
+            fence,
+            commit_tx,
+            |_, sid, store| build_optimizer(sid, store),
+        )
+    }
+
+    fn install_full_with_model(
+        &mut self,
+        verified: VerifiedFull,
+        expected_version: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+        mut build_optimizer: impl FnMut(&M, StageId, &nn::VarStore) -> Result<O>,
     ) -> Result<ImageStamp> {
         ensure!(!self.poisoned, "owner store is poisoned");
         ensure!(
@@ -368,11 +827,12 @@ impl<M: ModelSpec, O> HostSet<M, O> {
             "verified boundary identity disagrees with local owner identity"
         );
         let stamp = verified.stamp.clone();
+        let model_ref = &self.model;
         let installed = verified.set.try_install_all(
-            &self.model,
+            model_ref,
             &self.identity.pipeline,
             self.device,
-            build_optimizer,
+            |sid, store| build_optimizer(model_ref, sid, store),
         )?;
         let mut new_hosts = Vec::with_capacity(installed.len());
         for s in installed {
@@ -411,13 +871,13 @@ impl<M: ModelSpec, O> HostSet<M, O> {
         Ok(stamp)
     }
 
-    fn install_stage(
+    fn install_stage_with_model(
         &mut self,
         verified: VerifiedStageInstall,
         expected_version: u64,
         fence: InstallFence,
         commit_tx: CommitTx,
-        mut build_optimizer: impl FnMut(StageId, &nn::VarStore) -> Result<O>,
+        mut build_optimizer: impl FnMut(&M, StageId, &nn::VarStore) -> Result<O>,
     ) -> Result<(u64, StageStamp, usize)> {
         ensure!(!self.poisoned, "owner store is poisoned");
         let LoadScope::Stage(hosted_k) = self.scope else {
@@ -460,7 +920,7 @@ impl<M: ModelSpec, O> HostSet<M, O> {
             "installed stage {hosted_k} SPARTA layout mismatch"
         );
         let params = sparta.total_elems();
-        let optimizer = build_optimizer(hosted_k, &store)?;
+        let optimizer = build_optimizer(&self.model, hosted_k, &store)?;
         let mut new_host = Some(vec![StageHost {
             weights: LoadedStage {
                 id: hosted_k,
@@ -618,38 +1078,75 @@ struct FallbackState<T> {
 /// Tensor-bearing model state confined exclusively to the `model-owner` OS thread.
 enum OwnerState<M: ModelSpec> {
     Trainer {
-        hosts: HostSet<M, nn::Optimizer>,
+        hosts: HostSet<M, StageOptimizer>,
         validation: Vec<(Tensor, Tensor)>,
         lr: f64,
+        guard_state: Option<Box<TrainerGuardState>>,
         origin: Instant,
         fallback: Option<Box<FallbackState<M::Stage>>>,
         health_tx: watch::Sender<Option<String>>,
+        recovery_tx: watch::Sender<Option<OwnerRecoveryNotice>>,
     },
     Observer {
         hosts: HostSet<M, ()>,
     },
     Partial {
-        hosts: HostSet<M, nn::Optimizer>,
+        hosts: HostSet<M, StageOptimizer>,
         lr: f64,
         stage_id: StageId,
+        guard_state: Option<Box<TrainerGuardState>>,
         worker: Box<StageWorker>,
         parked_apply: Option<ParkedApply>,
         origin: Instant,
         terminal_tx: mpsc::UnboundedSender<OwnerTerminalEvent>,
         health_tx: watch::Sender<Option<String>>,
+        recovery_tx: watch::Sender<Option<OwnerRecoveryNotice>>,
     },
+}
+
+fn build_stage_optimizer<M: ModelSpec>(
+    model: &M,
+    identity: &RunIdentity,
+    stage_id: StageId,
+    store: &nn::VarStore,
+    lr: f64,
+    guarded: bool,
+) -> Result<StageOptimizer> {
+    if guarded {
+        let desc = identity.pipeline.stage(stage_id)?;
+        let groups = model.component_groups(desc)?;
+        let opt = GuardedAdamW::new(stage_id, store, desc, groups, lr)?;
+        Ok(StageOptimizer::Guarded(Box::new(opt)))
+    } else {
+        Ok(StageOptimizer::Native(
+            nn::AdamW::default().build(store, lr)?,
+        ))
+    }
+}
+
+fn inspect_all_guarded_components<M: ModelSpec>(
+    hosts: &HostSet<M, StageOptimizer>,
+) -> Result<Vec<ComponentObservation>> {
+    let mut obs = Vec::new();
+    for host in &hosts.stages {
+        let g = host.optimizer.as_guarded()?;
+        obs.extend(g.inspect_current_components()?);
+    }
+    Ok(obs)
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn load_hosts<M: ModelSpec, O>(
     model: M,
+    model_dir: PathBuf,
     identity: Arc<RunIdentity>,
     assets: &crate::models::spec::VerifiedAssets,
     scope: LoadScope,
     source: CheckpointSource<'_>,
     device: Device,
     warmup: bool,
-    mut build_optimizer: impl FnMut(StageId, &nn::VarStore) -> Result<O>,
+    publish_epoch: Arc<AtomicU64>,
+    mut build_optimizer: impl FnMut(&M, StageId, &nn::VarStore) -> Result<O>,
 ) -> Result<(HostSet<M, O>, usize, u128, u128, u128)> {
     let start = Instant::now();
     let loaded = model.load(assets, &identity.pipeline, scope, source, device)?;
@@ -670,7 +1167,7 @@ fn load_hosts<M: ModelSpec, O>(
     let seed = identity.plan.inputs.partition_seed;
     for weights in loaded.stages {
         let expected_layout = identity.layouts[usize::from(weights.id)];
-        let optimizer = build_optimizer(weights.id, &weights.store)?;
+        let optimizer = build_optimizer(&model, weights.id, &weights.store)?;
         let sparta = Sparta::new(&weights.store, seed)?;
         ensure!(
             sparta.layout_fingerprint() == expected_layout,
@@ -703,6 +1200,7 @@ fn load_hosts<M: ModelSpec, O>(
 
     let set = HostSet {
         model,
+        model_dir,
         identity,
         tokens: assets.metadata().tokens.clone(),
         scope,
@@ -712,18 +1210,28 @@ fn load_hosts<M: ModelSpec, O>(
         version: 1,
         started_networking: false,
         poisoned: false,
+        health: WorkerHealth::Healthy,
+        pending_tier2_reset: false,
+        recovery_generation: 0,
+        optimizer_generation: 0,
+        weights_dirty_after_apply: false,
+        publish_epoch,
     };
     Ok((set, parameters, model_ms, sparta_ms, warmup_ms))
 }
 
 impl<M: ModelSpec> OwnerState<M> {
+    #[allow(clippy::too_many_arguments)]
     fn load_trainer(
         model: M,
         c: &TrainingConfig,
         index: usize,
         plan: Option<RunPlanV1>,
         fallback_cfg: Option<(u64, WorkerLimits)>,
+        safety: &TrainingSafetyOptions,
         health_tx: watch::Sender<Option<String>>,
+        recovery_tx: watch::Sender<Option<OwnerRecoveryNotice>>,
+        publish_epoch: Arc<AtomicU64>,
     ) -> Result<(Self, PreparedTrainer)> {
         tch::set_num_threads(c.threads);
         let start = Instant::now();
@@ -775,17 +1283,39 @@ impl<M: ModelSpec> OwnerState<M> {
         }
 
         let lr = c.lr;
+        let guarded = safety.is_guarded();
+        let guard_state = if let Some(gcfg) = safety.active_guard() {
+            Some(Box::new(TrainerGuardState::new(
+                gcfg.clone(),
+                safety.effective_recovery(),
+                lr,
+                #[cfg(feature = "test-hooks")]
+                index,
+            )?))
+        } else {
+            None
+        };
         let warmup = !matches!(c.participation, Participation::Solo);
+        let id_ref = identity.clone();
         let (hosts, parameters, model_ms, sparta_ms, warmup_ms) = load_hosts(
             model,
+            c.model_dir.clone(),
             identity.clone(),
             &assets,
             LoadScope::Full,
             source,
             device,
             warmup,
-            |_, store| Ok(nn::AdamW::default().build(store, lr)?),
+            publish_epoch,
+            |m, sid, store| build_stage_optimizer(m, &id_ref, sid, store, lr, guarded),
         )?;
+        // Validate initial weights against hard guard limits before exposing the model (ADR 011 §9.10).
+        if let Some(gs) = guard_state.as_ref() {
+            let obs = inspect_all_guarded_components(&hosts)?;
+            if let Some(v) = check_existing_weights(&gs.guard, &obs) {
+                bail!("initial checkpoint failed spike-guard existing-weight check: {v:?}");
+            }
+        }
         let stamps = hosts.stamp();
         let timings = format!(
             "requested={:?} inspect_ms={inspect_ms} tokenizer_ms={tokenizer_ms} model_ms={model_ms} sparta_ms={sparta_ms} warmup_ms={warmup_ms}",
@@ -805,9 +1335,11 @@ impl<M: ModelSpec> OwnerState<M> {
                 hosts,
                 validation,
                 lr,
+                guard_state,
                 origin: Instant::now(),
                 fallback,
                 health_tx,
+                recovery_tx,
             },
             PreparedTrainer {
                 common: PreparedCommon {
@@ -818,6 +1350,10 @@ impl<M: ModelSpec> OwnerState<M> {
                     stamps,
                 },
                 corpus,
+                base_weights_path: c
+                    .weights
+                    .clone()
+                    .unwrap_or_else(|| assets.base_weights_path()),
             },
         ))
     }
@@ -835,13 +1371,15 @@ impl<M: ModelSpec> OwnerState<M> {
         };
         let (hosts, parameters, model_ms, sparta_ms, warmup_ms) = load_hosts(
             model,
+            c.model_dir.clone(),
             identity.clone(),
             &assets,
             LoadScope::Full,
             source,
             Device::Cpu,
             true,
-            |_, _| Ok(()),
+            Arc::new(AtomicU64::new(1)),
+            |_, _, _| Ok(()),
         )?;
         let stamps = hosts.stamp();
         let timings = format!(
@@ -864,6 +1402,8 @@ impl<M: ModelSpec> OwnerState<M> {
         cfg: &PartialStartConfig,
         index: usize,
         health_tx: watch::Sender<Option<String>>,
+        recovery_tx: watch::Sender<Option<OwnerRecoveryNotice>>,
+        publish_epoch: Arc<AtomicU64>,
     ) -> Result<(Self, PreparedPartial)> {
         let c = &cfg.training;
         tch::set_num_threads(c.threads);
@@ -947,6 +1487,18 @@ impl<M: ModelSpec> OwnerState<M> {
 
         let scope = LoadScope::Stage(cfg.stage_id);
         let lr = c.lr;
+        let guarded = cfg.safety.is_guarded();
+        let guard_state = if let Some(gcfg) = cfg.safety.active_guard() {
+            Some(Box::new(TrainerGuardState::new(
+                gcfg.clone(),
+                cfg.safety.effective_recovery(),
+                lr,
+                #[cfg(feature = "test-hooks")]
+                index,
+            )?))
+        } else {
+            None
+        };
         let (hosts, parameters, model_ms, sparta_ms, warmup_ms) = if cfg.pristine_bootstrap {
             ensure!(
                 c.weights.is_none(),
@@ -954,6 +1506,7 @@ impl<M: ModelSpec> OwnerState<M> {
             );
             let set = HostSet {
                 model,
+                model_dir: c.model_dir.clone(),
                 identity: identity.clone(),
                 tokens: assets.metadata().tokens.clone(),
                 scope,
@@ -963,6 +1516,12 @@ impl<M: ModelSpec> OwnerState<M> {
                 version: 1,
                 started_networking: false,
                 poisoned: false,
+                health: WorkerHealth::Healthy,
+                pending_tier2_reset: false,
+                recovery_generation: 0,
+                optimizer_generation: 0,
+                weights_dirty_after_apply: false,
+                publish_epoch: publish_epoch.clone(),
             };
             (set, 0, 0, 0, 0)
         } else {
@@ -970,17 +1529,29 @@ impl<M: ModelSpec> OwnerState<M> {
                 Some(p) => CheckpointSource::Full(p),
                 None => CheckpointSource::Base,
             };
+            let id_ref = identity.clone();
             load_hosts(
                 model,
+                c.model_dir.clone(),
                 identity.clone(),
                 &assets,
                 scope,
                 source,
                 device,
                 true,
-                |_, store| Ok(nn::AdamW::default().build(store, lr)?),
+                publish_epoch.clone(),
+                |m, sid, store| build_stage_optimizer(m, &id_ref, sid, store, lr, guarded),
             )?
         };
+        // P0-02: Certify initial Partial weights against SpikeGuard hard limits before startup!
+        if !cfg.pristine_bootstrap
+            && let Some(gs) = guard_state.as_ref()
+        {
+            let obs = inspect_all_guarded_components(&hosts)?;
+            if let Some(v) = check_existing_weights(&gs.guard, &obs) {
+                bail!("initial partial weights failed hard spike-guard check: {v:?}");
+            }
+        }
 
         let stamp = StageStamp {
             stage_id: cfg.stage_id,
@@ -998,11 +1569,13 @@ impl<M: ModelSpec> OwnerState<M> {
                 hosts,
                 lr,
                 stage_id: cfg.stage_id,
+                guard_state,
                 worker: Box::new(StageWorker::new(cfg.worker_limits)),
                 parked_apply: None,
                 origin: Instant::now(),
                 terminal_tx,
                 health_tx,
+                recovery_tx,
             },
             PreparedPartial {
                 identity,
@@ -1056,11 +1629,12 @@ impl<M: ModelSpec> OwnerState<M> {
             ensure!(next_tok <= u64::MAX / 2, "stage credit headroom exhausted");
         }
         let (x, y) = batch.to_device(hosts.device)?;
-        let (modules, mut optimizers): (Vec<_>, Vec<_>) = hosts
-            .stages
-            .iter_mut()
-            .map(|s| (&s.weights.module, &mut s.optimizer))
-            .unzip();
+        let mut modules = Vec::with_capacity(hosts.stages.len());
+        let mut optimizers = Vec::with_capacity(hosts.stages.len());
+        for s in &mut hosts.stages {
+            modules.push(&s.weights.module);
+            optimizers.push(s.optimizer.as_native_mut()?);
+        }
         let value = optimize_pipeline(&modules, &mut optimizers, &x, &y, step)?;
         hosts.version = next_owner_ver;
         for s in &mut hosts.stages {
@@ -1073,6 +1647,1028 @@ impl<M: ModelSpec> OwnerState<M> {
             fb.admission.record_local_step(step_start.elapsed());
         }
         Ok(value)
+    }
+
+    fn guarded_step(&mut self, batch: HostBatch, tokens: u64) -> Result<GuardedStepReport> {
+        let Self::Trainer {
+            hosts,
+            guard_state,
+            fallback,
+            health_tx,
+            ..
+        } = self
+        else {
+            bail!("non-full trainer owner cannot execute local guarded steps");
+        };
+        if hosts.poisoned {
+            let _ = health_tx.send(Some("full trainer store is poisoned".into()));
+            bail!("owner store is poisoned");
+        }
+        let gs = guard_state
+            .as_mut()
+            .context("guarded_step called on unguarded trainer owner")?;
+        ensure!(
+            hosts.health.may_publish() && !hosts.pending_tier2_reset,
+            "guarded training refused while owner health is {:?}",
+            hosts.health
+        );
+        let step_start = Instant::now();
+        let next_owner_ver = hosts
+            .version
+            .checked_add(1)
+            .context("owner version overflow")?;
+        for s in &hosts.stages {
+            s.param_version
+                .checked_add(1)
+                .context("stage param version overflow")?;
+        }
+        for (_, c) in &hosts.controls {
+            let p = c.progress();
+            ensure!(
+                p.mode == crate::net::protocol::AveragingMode::Normal,
+                "non-Normal stage control on trainer"
+            );
+            let next_tok = p
+                .since_sync_tokens
+                .checked_add(tokens)
+                .context("token overflow")?;
+            ensure!(next_tok <= u64::MAX / 2, "stage credit headroom exhausted");
+        }
+
+        #[cfg(feature = "test-hooks")]
+        let (inject_grad_scale, inject_loss_override) = {
+            gs.attempt_count = gs.attempt_count.saturating_add(1);
+            let cur = gs.attempt_count;
+            let mut gscale = None;
+            let mut loverride = None;
+            let mut corrupt_nan = false;
+            for rule in &gs.fault_rules {
+                match rule.kind {
+                    GuardFaultKind::AlwaysSpike => gscale = Some(1e6),
+                    GuardFaultKind::Spike if rule.attempt == Some(cur) => gscale = Some(1e6),
+                    GuardFaultKind::Drop if rule.attempt == Some(cur) => loverride = Some(0.01),
+                    GuardFaultKind::NanWeights if rule.attempt == Some(cur) => corrupt_nan = true,
+                    _ => {}
+                }
+            }
+            if corrupt_nan && let Some(s0) = hosts.stages.first() {
+                let _ng = tch::no_grad_guard();
+                if let Some(v) = s0.weights.store.trainable_variables().first() {
+                    let nan_t = tch::Tensor::full_like(v, f64::NAN);
+                    let mut v_mut = v.shallow_clone();
+                    v_mut.f_copy_(&nan_t)?;
+                    hosts.weights_dirty_after_apply = true;
+                }
+            }
+            (gscale, loverride)
+        };
+
+        // If SPARTA applied weights since the last verified state, re-check existing parameters
+        // BEFORE running forward/backward so unsafe weights latch Tier 3 immediately (ADR 011 §9.7).
+        if hosts.weights_dirty_after_apply {
+            let existing_obs = inspect_all_guarded_components(hosts)?;
+            if let Some(violation) = check_existing_weights(&gs.guard, &existing_obs) {
+                let comp_name = resolve_component_name(hosts, violation.stage, violation.component);
+                let action = escalate_unsafe_weights(hosts, gs);
+                if let Some(fb) = fallback.as_mut()
+                    && let Some((_, sess)) = fb.active.take()
+                {
+                    sess.cancel_now();
+                }
+                return Ok(GuardedStepReport::Rejected {
+                    component_name: comp_name,
+                    violation,
+                    mean_loss: None,
+                    global_grad_norm: None,
+                    consecutive_rejections: gs.recovery.consecutive_rejections,
+                    action,
+                    health: hosts.health,
+                    recovery_generation: hosts.recovery_generation,
+                    recoveries_used: gs.recovery.recoveries_used,
+                    max_recoveries: gs.recovery.config().max_recoveries,
+                });
+            }
+            hosts.weights_dirty_after_apply = false;
+        }
+
+        let effective_lr = gs.recovery.effective_lr(gs.base_lr);
+        let (x, y) = batch.to_device(hosts.device)?;
+        let param_versions: Vec<u64> = hosts.stages.iter().map(|s| s.param_version).collect();
+        let mut modules = Vec::with_capacity(hosts.stages.len());
+        let mut optimizers = Vec::with_capacity(hosts.stages.len());
+        for s in &mut hosts.stages {
+            modules.push(&s.weights.module);
+            optimizers.push(s.optimizer.as_guarded_mut()?);
+        }
+        let outcome = guarded_optimize_pipeline(
+            &modules,
+            &mut optimizers,
+            &param_versions,
+            &mut gs.guard,
+            &x,
+            &y,
+            effective_lr,
+            #[cfg(feature = "test-hooks")]
+            inject_grad_scale,
+            #[cfg(feature = "test-hooks")]
+            inject_loss_override,
+        )?;
+        match outcome {
+            GuardedPipelineOutcome::Committed {
+                mean_loss,
+                global_grad_norm,
+                effective_lr,
+                component_observations,
+                ..
+            } => {
+                let mut drift_warnings = Vec::new();
+                for obs in &component_observations {
+                    if let Some(w) = gs.drift.observe(obs.stage, obs.component, obs.rms_after()) {
+                        let name = resolve_component_name(hosts, Some(w.stage), Some(w.component))
+                            .unwrap_or_else(|| format!("component.{}", w.component));
+                        drift_warnings.push((name, w));
+                    }
+                }
+                gs.recovery.on_committed();
+                gs.committed_steps = gs.committed_steps.saturating_add(1);
+                hosts.health = gs.recovery.health;
+                hosts.version = next_owner_ver;
+                for s in &mut hosts.stages {
+                    s.param_version += 1;
+                }
+                for (_, c) in &hosts.controls {
+                    if let Err(err) = c.record_step(tokens) {
+                        // P0-01: Post-mutation credit accounting failure MUST poison the owner!
+                        hosts.poisoned = true;
+                        close_publish_fence(&hosts.publish_epoch);
+                        let reason =
+                            format!("owner poisoned after guarded commit credit failure: {err:#}");
+                        let _ = health_tx.send(Some(reason.clone()));
+                        bail!(reason);
+                    }
+                }
+                if let Some(fb) = fallback.as_mut() {
+                    fb.admission.record_local_step(step_start.elapsed());
+                }
+                let norms = if gs.report_every > 0
+                    && gs.committed_steps.is_multiple_of(gs.report_every as u64)
+                {
+                    let mut all_reports = Vec::new();
+                    for s in &hosts.stages {
+                        if let Ok(g) = s.optimizer.as_guarded() {
+                            all_reports.extend(g.format_norm_reports(&component_observations));
+                        }
+                    }
+                    Some(all_reports)
+                } else {
+                    None
+                };
+                Ok(GuardedStepReport::Committed {
+                    owner_version: next_owner_ver,
+                    mean_loss,
+                    global_grad_norm,
+                    effective_lr,
+                    norms,
+                    drift_warnings,
+                })
+            }
+            GuardedPipelineOutcome::CommitFailed(err) => {
+                // P0-01: Irreversible failure AFTER mutation began -> poison synchronously!
+                hosts.poisoned = true;
+                close_publish_fence(&hosts.publish_epoch);
+                if let Some(fb) = fallback.as_mut()
+                    && let Some((_, sess)) = fb.active.take()
+                {
+                    sess.cancel_now();
+                }
+                let reason = format!("owner poisoned during irreversible guarded commit: {err:#}");
+                let _ = health_tx.send(Some(reason.clone()));
+                bail!(reason);
+            }
+            GuardedPipelineOutcome::Rejected {
+                violation,
+                mean_loss,
+                global_grad_norm,
+                component_name,
+            } => {
+                let action = if violation.existing_weights_unsafe {
+                    escalate_unsafe_weights(hosts, gs)
+                } else {
+                    let a = gs.recovery.on_rejected(false);
+                    hosts.health = gs.recovery.health;
+                    hosts.recovery_generation = gs.recovery.recovery_generation;
+                    a
+                };
+                if matches!(action, RecoveryAction::ResetOptimizer) {
+                    hosts.pending_tier2_reset = true;
+                }
+                if matches!(
+                    action,
+                    RecoveryAction::EnterHealMode | RecoveryAction::FailClosed
+                ) {
+                    close_publish_fence(&hosts.publish_epoch);
+                    if let Some(fb) = fallback.as_mut()
+                        && let Some((_, sess)) = fb.active.take()
+                    {
+                        sess.cancel_now();
+                    }
+                    // Note (P0-03 / High P1-1): Do NOT send `recovery_tx` here because this
+                    // `guarded_step` returns `GuardedStepReport::Rejected` directly with full
+                    // observation and provenance; sending `recovery_tx` would race against it.
+                }
+                Ok(GuardedStepReport::Rejected {
+                    violation,
+                    mean_loss,
+                    global_grad_norm,
+                    component_name,
+                    consecutive_rejections: gs.recovery.consecutive_rejections,
+                    action,
+                    health: hosts.health,
+                    recovery_generation: hosts.recovery_generation,
+                    recoveries_used: gs.recovery.recoveries_used,
+                    max_recoveries: gs.recovery.config().max_recoveries,
+                })
+            }
+        }
+    }
+
+    fn reset_optimizer(&mut self) -> Result<ResetOptimizerOutcome> {
+        let (hosts, guard_state, fallback, recovery_tx, partial_worker) = match self {
+            Self::Trainer {
+                hosts,
+                guard_state,
+                fallback,
+                recovery_tx,
+                ..
+            } => (hosts, guard_state, fallback.as_mut(), recovery_tx, None),
+            Self::Partial {
+                hosts,
+                guard_state,
+                worker,
+                recovery_tx,
+                ..
+            } => (hosts, guard_state, None, recovery_tx, Some(worker)),
+            Self::Observer { .. } => bail!("observer has no optimizer to reset"),
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        // P0-10: Never reset moments while a Partial pipeline attempt is active!
+        if let Some(worker) = partial_worker {
+            ensure!(
+                !worker.is_active(),
+                "cannot reset Partial optimizer while an attempt is active"
+            );
+        }
+        let gs = guard_state
+            .as_mut()
+            .context("reset_optimizer called on unguarded owner")?;
+        // Inspect existing weights BEFORE resetting moments; unsafe weights escalate directly to
+        // Tier 3 WITHOUT double-charging `recoveries_used` (ADR 011 §9.5, P0-10).
+        let existing_obs = inspect_all_guarded_components(hosts)?;
+        if let Some(violation) = check_existing_weights(&gs.guard, &existing_obs) {
+            let action = escalate_unsafe_weights(hosts, gs);
+            if let Some(fb) = fallback
+                && let Some((_, sess)) = fb.active.take()
+            {
+                sess.cancel_now();
+            }
+            let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                action,
+                reason: violation.reason,
+                recovery_generation: hosts.recovery_generation,
+                recoveries_used: gs.recovery.recoveries_used,
+                max_recoveries: gs.recovery.config().max_recoveries,
+            }));
+            return Ok(ResetOptimizerOutcome::EscalatedUnsafe {
+                violation,
+                action,
+                health: hosts.health,
+                recovery_generation: hosts.recovery_generation,
+                recoveries_used: gs.recovery.recoveries_used,
+                max_recoveries: gs.recovery.config().max_recoveries,
+            });
+        }
+        // P0-10: Two-phase atomic moment reset across ALL stages (zero mutation on failure!).
+        let mut staged_moments = Vec::with_capacity(hosts.stages.len());
+        for s in &hosts.stages {
+            staged_moments.push(s.optimizer.as_guarded()?.prepare_reset_moments()?);
+        }
+        let next_opt_gen = hosts
+            .optimizer_generation
+            .checked_add(1)
+            .context("optimizer generation overflow")?;
+        for (s, fresh) in hosts.stages.iter_mut().zip(staged_moments) {
+            s.optimizer.as_guarded_mut()?.commit_reset_moments(fresh);
+        }
+        hosts.optimizer_generation = next_opt_gen;
+        gs.recovery.on_optimizer_reset();
+        hosts.pending_tier2_reset = false;
+        hosts.health = gs.recovery.health;
+        hosts.weights_dirty_after_apply = false;
+        let effective_lr = gs.recovery.effective_lr(gs.base_lr);
+        Ok(ResetOptimizerOutcome::Reset {
+            optimizer_generation: hosts.optimizer_generation,
+            effective_lr,
+            health: hosts.health,
+        })
+    }
+
+    fn begin_recovery(&mut self, _reason: SpikeReason) -> Result<(u64, u64, Vec<StageStamp>)> {
+        let (hosts, guard_state, parked_apply, fallback) = match self {
+            Self::Trainer {
+                hosts,
+                guard_state,
+                fallback,
+                ..
+            } => (hosts, guard_state, None, fallback.as_mut()),
+            Self::Partial {
+                hosts,
+                guard_state,
+                parked_apply,
+                ..
+            } => (hosts, guard_state, Some(parked_apply), None),
+            Self::Observer { .. } => bail!("observer does not run trainer recovery"),
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        let gs = guard_state
+            .as_mut()
+            .context("begin_recovery called on unguarded owner")?;
+        if gs.recovery.health != WorkerHealth::Quiescing
+            && gs.recovery.health != WorkerHealth::Healing
+        {
+            let _ = escalate_unsafe_weights(hosts, gs);
+        } else {
+            close_publish_fence(&hosts.publish_epoch);
+            hosts.pending_tier2_reset = false;
+        }
+        if gs.recovery.health == WorkerHealth::Quiescing {
+            gs.recovery.on_heal_started()?;
+        }
+        hosts.health = gs.recovery.health;
+        hosts.recovery_generation = gs.recovery.recovery_generation;
+        // Discard any parked SPARTA apply or active fallback session immediately on fence!
+        if let Some(pa) = parked_apply
+            && let Some(parked) = pa.take()
+        {
+            let _ = parked.reply.send(Err(anyhow::anyhow!(
+                "owner entered recovery; discarding parked SPARTA apply"
+            )));
+        }
+        if let Some(fb) = fallback
+            && let Some((_, sess)) = fb.active.take()
+        {
+            sess.cancel_now();
+        }
+        let stamps = hosts
+            .stages
+            .iter()
+            .map(|s| StageStamp {
+                stage_id: s.weights.id,
+                stage_round: s.stage_round,
+                param_version: s.param_version,
+            })
+            .collect();
+        Ok((hosts.recovery_generation, hosts.version, stamps))
+    }
+
+    fn install_recovery_checkpoint(
+        &mut self,
+        path: PathBuf,
+        expected_artifact_sha256: [u8; 32],
+        expected_recovery_gen: u64,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let Self::Trainer {
+            hosts,
+            lr,
+            guard_state,
+            ..
+        } = self
+        else {
+            bail!("install_recovery_checkpoint is only valid on Full Trainer owner");
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        ensure!(
+            matches!(
+                hosts.health,
+                WorkerHealth::Healing | WorkerHealth::Verifying
+            ) && hosts.recovery_generation == expected_recovery_gen,
+            "recovery checkpoint install rejected (health={:?}, gen={})",
+            hosts.health,
+            hosts.recovery_generation
+        );
+        let gs = guard_state
+            .as_mut()
+            .context("install_recovery_checkpoint called on unguarded owner")?;
+        let actual_sha = sha256_file(&path)?;
+        ensure!(
+            actual_sha == expected_artifact_sha256,
+            "recovery checkpoint SHA-256 mismatch before load"
+        );
+        let assets = hosts.model.verify_assets(&hosts.model_dir)?;
+        let loaded = hosts.model.load(
+            &assets,
+            &hosts.identity.pipeline,
+            LoadScope::Full,
+            CheckpointSource::Full(&path),
+            hosts.device,
+        )?;
+        ensure!(
+            loaded.source.full_source_sha256 == Some(expected_artifact_sha256),
+            "loaded recovery checkpoint SHA-256 differs from verified digest"
+        );
+        let seed = hosts.identity.plan.inputs.partition_seed;
+        let next_owner_ver = hosts
+            .version
+            .checked_add(1)
+            .context("owner version overflow")?;
+        ensure!(next_owner_ver < u64::MAX, "owner version ceiling reached");
+        let mut new_hosts = Vec::with_capacity(loaded.stages.len());
+        let mut new_obs = Vec::new();
+        ensure!(
+            loaded.stages.len() == hosts.stages.len(),
+            "recovery checkpoint stage count {} != hosted {}",
+            loaded.stages.len(),
+            hosts.stages.len()
+        );
+        for (weights, old_host) in loaded.stages.into_iter().zip(&hosts.stages) {
+            ensure!(
+                weights.id == old_host.weights.id,
+                "recovery stage ordering mismatch"
+            );
+            let expected_layout = hosts.identity.layouts[usize::from(weights.id)];
+            let sparta = Sparta::new(&weights.store, seed)?;
+            ensure!(
+                sparta.layout_fingerprint() == expected_layout,
+                "recovery stage {} SPARTA layout mismatch",
+                weights.id
+            );
+            let opt = build_stage_optimizer(
+                &hosts.model,
+                &hosts.identity,
+                weights.id,
+                &weights.store,
+                *lr,
+                true,
+            )?;
+            new_obs.extend(opt.as_guarded()?.inspect_current_components()?);
+            let next_pv = old_host
+                .param_version
+                .checked_add(1)
+                .context("stage param version overflow")?;
+            new_hosts.push(StageHost {
+                weights,
+                optimizer: opt,
+                sparta,
+                param_version: next_pv,
+                stage_round: old_host.stage_round,
+            });
+        }
+        if let Some(v) = check_existing_weights(&gs.guard, &new_obs) {
+            bail!("recovery checkpoint failed hard weight validation: {v:?}");
+        }
+        hosts.optimizer_generation = hosts
+            .optimizer_generation
+            .checked_add(1)
+            .context("optimizer generation overflow")?;
+        let old = std::mem::replace(&mut hosts.stages, new_hosts);
+        hosts.version = next_owner_ver;
+        hosts.weights_dirty_after_apply = false;
+        gs.guard.reset_baseline();
+        gs.drift.reset();
+        let _ = gs.recovery.on_replacement_verified()?;
+        hosts.health = gs.recovery.health;
+        open_publish_fence(&hosts.publish_epoch);
+        let eff_lr = gs.recovery.effective_lr(gs.base_lr);
+        let stamp = hosts.stamp();
+        drop(old);
+        Ok((stamp, hosts.optimizer_generation, eff_lr))
+    }
+
+    fn install_recovery_full(
+        &mut self,
+        verified: VerifiedFull,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let Self::Trainer {
+            hosts,
+            lr,
+            guard_state,
+            ..
+        } = self
+        else {
+            bail!("install_recovery_full only valid on Full Trainer owner");
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        ensure!(
+            matches!(
+                hosts.health,
+                WorkerHealth::Healing | WorkerHealth::Verifying
+            ) && hosts.recovery_generation == expected_recovery_gen
+                && hosts.version == expected_version,
+            "recovery full install rejected (health={:?}, gen={}, ver={})",
+            hosts.health,
+            hosts.recovery_generation,
+            hosts.version
+        );
+        ensure!(
+            verified.identity.run_id == hosts.identity.plan.run_id
+                && verified.identity.pipeline.digest() == hosts.identity.plan.pipeline_digest
+                && verified.identity.metadata_digest == hosts.identity.plan.metadata_digest
+                && verified.identity.initial_weights_sha256
+                    == hosts.identity.plan.initial_weights_sha256,
+            "verified recovery boundary identity disagrees with local owner identity"
+        );
+        let gs = guard_state
+            .as_mut()
+            .context("install_recovery_full called on unguarded owner")?;
+        let incoming_stamp = verified.stamp.clone();
+        let lr_val = *lr;
+        let model_ref = &hosts.model;
+        let id_ref = &hosts.identity;
+        let installed = verified.set.try_install_all(
+            model_ref,
+            &id_ref.pipeline,
+            hosts.device,
+            |sid, store| build_stage_optimizer(model_ref, id_ref, sid, store, lr_val, true),
+        )?;
+        ensure!(
+            installed.len() == hosts.stages.len(),
+            "recovery stage count {} != hosted {}",
+            installed.len(),
+            hosts.stages.len()
+        );
+        let next_owner_ver = hosts
+            .version
+            .max(incoming_stamp.owner_version)
+            .checked_add(1)
+            .context("owner version overflow")?;
+        ensure!(next_owner_ver < u64::MAX, "owner version ceiling reached");
+        let mut new_hosts = Vec::with_capacity(installed.len());
+        let mut new_obs = Vec::new();
+        for (s, old_host) in installed.into_iter().zip(&hosts.stages) {
+            ensure!(s.stage_id == old_host.weights.id, "stage id mismatch");
+            // P0-05: Strict non-regression against the actual live stage round inside owner!
+            ensure!(
+                s.stage_round >= old_host.stage_round,
+                "refusing regressive recovery image on stage {} (incoming round {} < local {})",
+                s.stage_id,
+                s.stage_round,
+                old_host.stage_round
+            );
+            let expected_layout = hosts.identity.layouts[usize::from(s.stage_id)];
+            ensure!(
+                s.sparta.layout_fingerprint() == expected_layout,
+                "recovery stage {} SPARTA layout mismatch",
+                s.stage_id
+            );
+            new_obs.extend(s.optimizer.as_guarded()?.inspect_current_components()?);
+            let next_pv = old_host
+                .param_version
+                .max(s.param_version)
+                .checked_add(1)
+                .context("stage param version overflow")?;
+            new_hosts.push(StageHost {
+                weights: LoadedStage {
+                    id: s.stage_id,
+                    store: s.store,
+                    module: s.module,
+                },
+                optimizer: s.optimizer,
+                sparta: s.sparta,
+                param_version: next_pv.min(next_owner_ver),
+                stage_round: old_host.stage_round.max(s.stage_round),
+            });
+        }
+        if let Some(v) = check_existing_weights(&gs.guard, &new_obs) {
+            bail!("verified Observer checkpoint failed hard weight validation: {v:?}");
+        }
+        // P1-12: Validate complete replacement ImageStamp BEFORE swapping any live state!
+        let candidate_stamp = ImageStamp {
+            owner_version: next_owner_ver,
+            stages: new_hosts
+                .iter()
+                .map(|h| StageStamp {
+                    stage_id: h.weights.id,
+                    stage_round: h.stage_round,
+                    param_version: h.param_version,
+                })
+                .collect(),
+        };
+        candidate_stamp.validate(hosts.identity.pipeline.stage_count())?;
+        let next_opt_gen = hosts
+            .optimizer_generation
+            .checked_add(1)
+            .context("optimizer generation overflow")?;
+        let mut new_hosts_opt = Some(new_hosts);
+        let mut old_hosts = None;
+        fence.commit_with_tx(|| {
+            commit_tx(&mut || {
+                hosts.version = next_owner_ver;
+                hosts.optimizer_generation = next_opt_gen;
+                old_hosts = Some(std::mem::replace(
+                    &mut hosts.stages,
+                    new_hosts_opt.take().unwrap(),
+                ));
+            })
+        })?;
+        drop(old_hosts);
+        hosts.weights_dirty_after_apply = false;
+        gs.guard.reset_baseline();
+        gs.drift.reset();
+        // P1-10: Stay fenced in Verifying until runtime rejoins sessions & controls and calls `finish_recovery()`!
+        let _ = gs.recovery.on_verifying();
+        hosts.health = WorkerHealth::Verifying;
+        let eff_lr = gs.recovery.effective_lr(gs.base_lr);
+        Ok((hosts.stamp(), hosts.optimizer_generation, eff_lr))
+    }
+
+    fn install_recovery_stage(
+        &mut self,
+        verified: VerifiedStageInstall,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(u64, StageStamp, u64, f64)> {
+        let Self::Partial {
+            hosts,
+            lr,
+            stage_id,
+            guard_state,
+            ..
+        } = self
+        else {
+            bail!("install_recovery_stage only valid on Partial owner");
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        ensure!(
+            matches!(
+                hosts.health,
+                WorkerHealth::Healing | WorkerHealth::Verifying
+            ) && hosts.recovery_generation == expected_recovery_gen
+                && hosts.version == expected_version,
+            "recovery stage install rejected (health={:?}, gen={}, ver={})",
+            hosts.health,
+            hosts.recovery_generation,
+            hosts.version
+        );
+        ensure!(
+            verified.selected == *stage_id,
+            "verified recovery stage {} != hosted {}",
+            verified.selected,
+            *stage_id
+        );
+        ensure!(
+            verified.identity.run_id == hosts.identity.plan.run_id
+                && verified.identity.pipeline.digest() == hosts.identity.plan.pipeline_digest
+                && verified.identity.metadata_digest == hosts.identity.plan.metadata_digest
+                && verified.identity.initial_weights_sha256
+                    == hosts.identity.plan.initial_weights_sha256,
+            "verified stage recovery identity disagrees with local owner identity"
+        );
+        let gs = guard_state
+            .as_mut()
+            .context("install_recovery_stage called on unguarded owner")?;
+        let incoming_stage = verified.image.stages[usize::from(*stage_id)];
+        let incoming_owner_ver = verified.image.owner_version;
+        let desc = hosts.identity.pipeline.stage(*stage_id)?.clone();
+        let ctx = Arc::new(StageContext {
+            descriptor: desc.clone(),
+            stage_count: hosts.identity.pipeline.stage_count(),
+            device: hosts.device,
+            tokens: hosts.tokens.clone(),
+            pipeline_digest: hosts.identity.pipeline.digest(),
+        });
+        let (store, module, sparta) = verified
+            .stage
+            .try_install(hosts.device, |root| hosts.model.build_stage(root, ctx))?;
+        desc.validate_store(&store, hosts.device)?;
+        let expected_layout = hosts.identity.layouts[usize::from(*stage_id)];
+        ensure!(
+            sparta.layout_fingerprint() == expected_layout,
+            "recovery stage {} SPARTA layout mismatch",
+            *stage_id
+        );
+        let optimizer =
+            build_stage_optimizer(&hosts.model, &hosts.identity, *stage_id, &store, *lr, true)?;
+        let obs = optimizer.as_guarded()?.inspect_current_components()?;
+        if let Some(v) = check_existing_weights(&gs.guard, &obs) {
+            bail!("verified Observer stage failed hard weight validation: {v:?}");
+        }
+        let old_host = hosts.stages.first().context("missing hosted stage")?;
+        // P0-05: Strict non-regression against the actual live hosted stage round!
+        ensure!(
+            incoming_stage.stage_round >= old_host.stage_round,
+            "refusing regressive recovery image on stage {} (incoming round {} < local {})",
+            *stage_id,
+            incoming_stage.stage_round,
+            old_host.stage_round
+        );
+        let next_owner_ver = hosts
+            .version
+            .max(incoming_owner_ver)
+            .checked_add(1)
+            .context("owner version overflow")?;
+        ensure!(next_owner_ver < u64::MAX, "owner version ceiling reached");
+        let next_pv = old_host
+            .param_version
+            .max(incoming_stage.param_version)
+            .checked_add(1)
+            .context("stage param version overflow")?
+            .min(next_owner_ver);
+        let new_stage_round = old_host.stage_round.max(incoming_stage.stage_round);
+        let next_opt_gen = hosts
+            .optimizer_generation
+            .checked_add(1)
+            .context("optimizer generation overflow")?;
+        let mut new_host = Some(vec![StageHost {
+            weights: LoadedStage {
+                id: *stage_id,
+                store,
+                module,
+            },
+            optimizer,
+            sparta,
+            param_version: next_pv,
+            stage_round: new_stage_round,
+        }]);
+        let mut old_hosts = None;
+        fence.commit_with_tx(|| {
+            commit_tx(&mut || {
+                hosts.version = next_owner_ver;
+                hosts.optimizer_generation = next_opt_gen;
+                old_hosts = Some(std::mem::replace(
+                    &mut hosts.stages,
+                    new_host.take().unwrap(),
+                ));
+            })
+        })?;
+        drop(old_hosts);
+        hosts.weights_dirty_after_apply = false;
+        gs.guard.reset_baseline();
+        gs.drift.reset();
+        let _ = gs.recovery.on_verifying();
+        hosts.health = WorkerHealth::Verifying;
+        let eff_lr = gs.recovery.effective_lr(gs.base_lr);
+        Ok((
+            hosts.version,
+            StageStamp {
+                stage_id: *stage_id,
+                stage_round: new_stage_round,
+                param_version: next_pv,
+            },
+            hosts.optimizer_generation,
+            eff_lr,
+        ))
+    }
+
+    fn install_recovery_pull(
+        &mut self,
+        stages_data: Vec<(StageId, Vec<f32>, u64)>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let (hosts, lr, guard_state) = match self {
+            Self::Trainer {
+                hosts,
+                lr,
+                guard_state,
+                ..
+            }
+            | Self::Partial {
+                hosts,
+                lr,
+                guard_state,
+                ..
+            } => (hosts, *lr, guard_state),
+            Self::Observer { .. } => bail!("install_recovery_pull invalid on Observer"),
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        ensure!(
+            matches!(
+                hosts.health,
+                WorkerHealth::Healing | WorkerHealth::Verifying
+            ) && hosts.recovery_generation == expected_recovery_gen
+                && hosts.version == expected_version,
+            "recovery pull install rejected (health={:?}, gen={}, ver={})",
+            hosts.health,
+            hosts.recovery_generation,
+            hosts.version
+        );
+        ensure!(
+            stages_data.len() == hosts.stages.len(),
+            "recovery pull stage count {} != hosted {}",
+            stages_data.len(),
+            hosts.stages.len()
+        );
+        let gs = guard_state
+            .as_mut()
+            .context("install_recovery_pull called on unguarded owner")?;
+        let seed = hosts.identity.plan.inputs.partition_seed;
+        let next_owner_ver = hosts
+            .version
+            .checked_add(1)
+            .context("owner version overflow")?;
+        ensure!(next_owner_ver < u64::MAX, "owner version ceiling reached");
+        let mut new_hosts = Vec::with_capacity(stages_data.len());
+        let mut new_obs = Vec::new();
+        let mut any_nonzero = false;
+        for ((sid, values, max_round), old_host) in stages_data.into_iter().zip(&hosts.stages) {
+            ensure!(sid == old_host.weights.id, "pull stage id mismatch");
+            ensure!(
+                values.iter().all(|v| v.is_finite()),
+                "non-finite value in pull-only recovery stage {sid}"
+            );
+            if values.iter().any(|&v| v != 0.0) {
+                any_nonzero = true;
+            }
+            let desc = hosts.identity.pipeline.stage(sid)?.clone();
+            let ctx = Arc::new(StageContext {
+                descriptor: desc.clone(),
+                stage_count: hosts.identity.pipeline.stage_count(),
+                device: hosts.device,
+                tokens: hosts.tokens.clone(),
+                pipeline_digest: hosts.identity.pipeline.digest(),
+            });
+            let store = nn::VarStore::new(hosts.device);
+            let module = hosts.model.build_stage(&store.root(), ctx)?;
+            desc.validate_store(&store, hosts.device)?;
+            // Copy flat canonical FP32 values into store parameters in descriptor order.
+            {
+                let _ng = tch::no_grad_guard();
+                let mut vars = store.variables();
+                let mut offset = 0usize;
+                for p in &desc.parameters {
+                    let n = p.numel()?;
+                    ensure!(
+                        offset + n <= values.len(),
+                        "pull recovery slice too short for stage {sid}"
+                    );
+                    let src = Tensor::from_slice(&values[offset..offset + n])
+                        .reshape(&p.shape)
+                        .to_device(hosts.device);
+                    let dst = vars
+                        .get_mut(&p.name)
+                        .with_context(|| format!("missing var {}", p.name))?;
+                    dst.f_copy_(&src)?;
+                    offset += n;
+                }
+                ensure!(
+                    offset == values.len(),
+                    "pull recovery slice length {} != descriptor elements {offset}",
+                    values.len()
+                );
+            }
+            let sparta = Sparta::new(&store, seed)?;
+            let expected_layout = hosts.identity.layouts[usize::from(sid)];
+            ensure!(
+                sparta.layout_fingerprint() == expected_layout,
+                "pull recovery stage {sid} SPARTA layout mismatch"
+            );
+            let opt = build_stage_optimizer(&hosts.model, &hosts.identity, sid, &store, lr, true)?;
+            new_obs.extend(opt.as_guarded()?.inspect_current_components()?);
+            let next_pv = old_host
+                .param_version
+                .checked_add(1)
+                .context("stage param version overflow")?;
+            new_hosts.push(StageHost {
+                weights: LoadedStage {
+                    id: sid,
+                    store,
+                    module,
+                },
+                optimizer: opt,
+                sparta,
+                param_version: next_pv.min(next_owner_ver),
+                stage_round: old_host.stage_round.max(max_round),
+            });
+        }
+        ensure!(
+            any_nonzero,
+            "pull-only recovery produced implausible all-zero replacement image"
+        );
+        if let Some(v) = check_existing_weights(&gs.guard, &new_obs) {
+            bail!("pull-only recovery image failed hard weight validation: {v:?}");
+        }
+        let next_opt_gen = hosts
+            .optimizer_generation
+            .checked_add(1)
+            .context("optimizer generation overflow")?;
+        // P0-07: Re-verify live ban set, deadline, and cancellation under org lock + fence RIGHT BEFORE swap!
+        let mut new_hosts_opt = Some(new_hosts);
+        let mut old_hosts = None;
+        fence.commit_with_tx(|| {
+            commit_tx(&mut || {
+                hosts.version = next_owner_ver;
+                hosts.optimizer_generation = next_opt_gen;
+                old_hosts = Some(std::mem::replace(
+                    &mut hosts.stages,
+                    new_hosts_opt.take().unwrap(),
+                ));
+            })
+        })?;
+        hosts.weights_dirty_after_apply = false;
+        gs.guard.reset_baseline();
+        gs.drift.reset();
+        // P1-10: Remain fenced in Verifying until runtime finishes rejoining sessions & controls!
+        let _ = gs.recovery.on_verifying();
+        hosts.health = WorkerHealth::Verifying;
+        let eff_lr = gs.recovery.effective_lr(gs.base_lr);
+        let stamp = hosts.stamp();
+        drop(old_hosts);
+        Ok((stamp, hosts.optimizer_generation, eff_lr))
+    }
+
+    /// Transitions a verified Tier 3 replacement from `Verifying -> Stabilizing` and reopens
+    /// the synchronous publication fence ONLY after sessions, controls, and services are live
+    /// (ADR 011 P1-10).
+    fn finish_recovery(&mut self, expected_recovery_gen: u64) -> Result<f64> {
+        let (hosts, guard_state) = match self {
+            Self::Trainer {
+                hosts, guard_state, ..
+            }
+            | Self::Partial {
+                hosts, guard_state, ..
+            } => (hosts, guard_state),
+            Self::Observer { .. } => bail!("observer has no recovery to finish"),
+        };
+        ensure!(!hosts.poisoned, "owner store is poisoned");
+        ensure!(
+            hosts.health == WorkerHealth::Verifying
+                && hosts.recovery_generation == expected_recovery_gen,
+            "finish_recovery rejected (health={:?}, gen={})",
+            hosts.health,
+            hosts.recovery_generation
+        );
+        let gs = guard_state
+            .as_mut()
+            .context("finish_recovery called on unguarded owner")?;
+        let _ = gs.recovery.on_replacement_verified()?;
+        hosts.health = gs.recovery.health;
+        open_publish_fence(&hosts.publish_epoch);
+        Ok(gs.recovery.effective_lr(gs.base_lr))
+    }
+
+    fn fail_recovery(&mut self) {
+        match self {
+            Self::Trainer {
+                hosts,
+                guard_state,
+                fallback,
+                ..
+            } => {
+                if let Some(gs) = guard_state.as_mut() {
+                    gs.recovery.on_recovery_failed();
+                }
+                hosts.health = WorkerHealth::FailedClosed;
+                hosts.pending_tier2_reset = false;
+                close_publish_fence(&hosts.publish_epoch);
+                if let Some(fb) = fallback.as_mut()
+                    && let Some((_, sess)) = fb.active.take()
+                {
+                    sess.cancel_now();
+                }
+            }
+            Self::Partial {
+                hosts, guard_state, ..
+            } => {
+                if let Some(gs) = guard_state.as_mut() {
+                    gs.recovery.on_recovery_failed();
+                }
+                hosts.health = WorkerHealth::FailedClosed;
+                hosts.pending_tier2_reset = false;
+                close_publish_fence(&hosts.publish_epoch);
+            }
+            Self::Observer { .. } => {}
+        }
+    }
+
+    fn verify_existing_weights(&mut self) -> Result<Option<GuardViolation>> {
+        let (hosts, guard_state) = match self {
+            Self::Trainer {
+                hosts, guard_state, ..
+            }
+            | Self::Partial {
+                hosts, guard_state, ..
+            } => (hosts, guard_state),
+            Self::Observer { .. } => return Ok(None),
+        };
+        let Some(gs) = guard_state.as_mut() else {
+            return Ok(None);
+        };
+        let obs = inspect_all_guarded_components(hosts)?;
+        if let Some(v) = check_existing_weights(&gs.guard, &obs) {
+            let _ = gs.recovery.on_existing_weights_unsafe();
+            hosts.health = gs.recovery.health;
+            hosts.recovery_generation = gs.recovery.recovery_generation;
+            return Ok(Some(v));
+        }
+        hosts.weights_dirty_after_apply = false;
+        Ok(None)
     }
 
     fn evaluate(&self) -> Result<(u64, f64)> {
@@ -1120,10 +2716,12 @@ impl<M: ModelSpec> OwnerState<M> {
             Self::Partial {
                 hosts,
                 stage_id,
+                guard_state,
                 worker,
                 parked_apply,
                 origin,
                 terminal_tx,
+                recovery_tx,
                 ..
             } => {
                 let now = origin.elapsed();
@@ -1137,14 +2735,49 @@ impl<M: ModelSpec> OwnerState<M> {
                 {
                     worker.clear_writer_pending();
                     if !parked.reply.is_closed() {
-                        let res = hosts.apply(
-                            parked.stage,
-                            *parked.output,
-                            active_freeze,
-                            #[cfg(feature = "test-hooks")]
-                            parked.trace,
-                        );
-                        let _ = parked.reply.send(res);
+                        if !hosts.health.may_publish() {
+                            let _ = parked.reply.send(Err(anyhow::anyhow!(
+                                "owner entered recovery (health={:?}); discarding parked SPARTA apply",
+                                hosts.health
+                            )));
+                        } else {
+                            let res = hosts.apply(
+                                parked.stage,
+                                *parked.output,
+                                active_freeze,
+                                #[cfg(feature = "test-hooks")]
+                                parked.trace,
+                            );
+                            // P0-02/P0-03: Synchronously certify weights after parked SPARTA apply!
+                            if matches!(res, Ok(n) if n > 0)
+                                && let Some(gs) = guard_state.as_mut()
+                            {
+                                let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                    Ok(obs) => {
+                                        check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                    }
+                                    Err(_) => Some(SpikeReason::NonFinite),
+                                };
+                                if let Some(reason) = unsafe_reason {
+                                    let action = escalate_unsafe_weights(hosts, gs);
+                                    let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                        recoveries_used: gs.recovery.recoveries_used,
+                                        max_recoveries: gs.recovery.config().max_recoveries,
+                                    }));
+                                    let _ = terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                    });
+                                } else {
+                                    hosts.weights_dirty_after_apply = false;
+                                }
+                            }
+                            let _ = parked.reply.send(res);
+                        }
                     }
                 }
             }
@@ -1211,6 +2844,110 @@ impl<M: ModelSpec> OwnerState<M> {
                     let _ = reply.send(self.step(batch, step, tokens));
                 }
             }
+            Command::GuardedStep {
+                batch,
+                tokens,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.guarded_step(batch, tokens));
+                }
+            }
+            Command::ResetOptimizer { reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.reset_optimizer());
+                }
+            }
+            Command::BeginRecovery { reason, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.begin_recovery(reason));
+                }
+            }
+            Command::InstallRecoveryCheckpoint {
+                path,
+                expected_artifact_sha256,
+                expected_recovery_gen,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.install_recovery_checkpoint(
+                        path,
+                        expected_artifact_sha256,
+                        expected_recovery_gen,
+                    ));
+                }
+            }
+            Command::InstallRecoveryFull {
+                verified,
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.install_recovery_full(
+                        *verified,
+                        expected_version,
+                        expected_recovery_gen,
+                        fence,
+                        commit_tx,
+                    ));
+                }
+            }
+            Command::InstallRecoveryStage {
+                verified,
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.install_recovery_stage(
+                        *verified,
+                        expected_version,
+                        expected_recovery_gen,
+                        fence,
+                        commit_tx,
+                    ));
+                }
+            }
+            Command::InstallRecoveryPull {
+                stages,
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.install_recovery_pull(
+                        stages,
+                        expected_version,
+                        expected_recovery_gen,
+                        fence,
+                        commit_tx,
+                    ));
+                }
+            }
+            Command::FinishRecovery {
+                expected_recovery_gen,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.finish_recovery(expected_recovery_gen));
+                }
+            }
+            Command::FailRecovery { reply } => {
+                self.fail_recovery();
+                let _ = reply.send(Ok(()));
+            }
+            Command::VerifyExistingWeights { reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.verify_existing_weights());
+                }
+            }
             Command::Evaluate { reply } => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.evaluate());
@@ -1237,9 +2974,79 @@ impl<M: ModelSpec> OwnerState<M> {
             } => {
                 if !reply.is_closed() {
                     let res = match self {
-                        Self::Trainer { hosts, .. } => hosts.accept(stage, *offer),
+                        Self::Trainer {
+                            hosts,
+                            guard_state,
+                            fallback,
+                            recovery_tx,
+                            ..
+                        } => {
+                            if hosts.weights_dirty_after_apply
+                                && let Some(gs) = guard_state.as_mut()
+                            {
+                                let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                    Ok(obs) => {
+                                        check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                    }
+                                    Err(_) => Some(SpikeReason::NonFinite),
+                                };
+                                if let Some(reason) = unsafe_reason {
+                                    let action = escalate_unsafe_weights(hosts, gs);
+                                    if let Some(fb) = fallback.as_mut()
+                                        && let Some((_, sess)) = fb.active.take()
+                                    {
+                                        sess.cancel_now();
+                                    }
+                                    let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                        recoveries_used: gs.recovery.recoveries_used,
+                                        max_recoveries: gs.recovery.config().max_recoveries,
+                                    }));
+                                } else {
+                                    hosts.weights_dirty_after_apply = false;
+                                }
+                            }
+                            hosts.accept(stage, *offer)
+                        }
+                        Self::Partial {
+                            hosts,
+                            guard_state,
+                            terminal_tx,
+                            recovery_tx,
+                            ..
+                        } => {
+                            if hosts.weights_dirty_after_apply
+                                && let Some(gs) = guard_state.as_mut()
+                            {
+                                let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                    Ok(obs) => {
+                                        check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                    }
+                                    Err(_) => Some(SpikeReason::NonFinite),
+                                };
+                                if let Some(reason) = unsafe_reason {
+                                    let action = escalate_unsafe_weights(hosts, gs);
+                                    let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                        recoveries_used: gs.recovery.recoveries_used,
+                                        max_recoveries: gs.recovery.config().max_recoveries,
+                                    }));
+                                    let _ = terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                    });
+                                } else {
+                                    hosts.weights_dirty_after_apply = false;
+                                }
+                            }
+                            hosts.accept(stage, *offer)
+                        }
                         Self::Observer { hosts } => hosts.accept(stage, *offer),
-                        Self::Partial { hosts, .. } => hosts.accept(stage, *offer),
                     };
                     let _ = reply.send(res);
                 }
@@ -1255,14 +3062,48 @@ impl<M: ModelSpec> OwnerState<M> {
                     return;
                 }
                 match self {
-                    Self::Trainer { hosts, .. } => {
-                        let _ = reply.send(hosts.apply(
+                    Self::Trainer {
+                        hosts,
+                        guard_state,
+                        fallback,
+                        recovery_tx,
+                        ..
+                    } => {
+                        let res = hosts.apply(
                             stage,
                             *output,
                             active_freeze,
                             #[cfg(feature = "test-hooks")]
                             trace,
-                        ));
+                        );
+                        if matches!(res, Ok(n) if n > 0)
+                            && let Some(gs) = guard_state.as_mut()
+                        {
+                            let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                Ok(obs) => {
+                                    check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                }
+                                Err(_) => Some(SpikeReason::NonFinite),
+                            };
+                            if let Some(reason) = unsafe_reason {
+                                let action = escalate_unsafe_weights(hosts, gs);
+                                if let Some(fb) = fallback.as_mut()
+                                    && let Some((_, sess)) = fb.active.take()
+                                {
+                                    sess.cancel_now();
+                                }
+                                let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                    action,
+                                    reason,
+                                    recovery_generation: hosts.recovery_generation,
+                                    recoveries_used: gs.recovery.recoveries_used,
+                                    max_recoveries: gs.recovery.config().max_recoveries,
+                                }));
+                            } else {
+                                hosts.weights_dirty_after_apply = false;
+                            }
+                        }
+                        let _ = reply.send(res);
                     }
                     Self::Observer { hosts } => {
                         let _ = reply.send(hosts.apply(
@@ -1275,9 +3116,12 @@ impl<M: ModelSpec> OwnerState<M> {
                     }
                     Self::Partial {
                         hosts,
+                        guard_state,
                         worker,
                         parked_apply,
                         origin,
+                        terminal_tx,
+                        recovery_tx,
                         ..
                     } => {
                         if worker.is_active() {
@@ -1296,13 +3140,41 @@ impl<M: ModelSpec> OwnerState<M> {
                                 reply,
                             });
                         } else {
-                            let _ = reply.send(hosts.apply(
+                            let res = hosts.apply(
                                 stage,
                                 *output,
                                 active_freeze,
                                 #[cfg(feature = "test-hooks")]
                                 trace,
-                            ));
+                            );
+                            if matches!(res, Ok(n) if n > 0)
+                                && let Some(gs) = guard_state.as_mut()
+                            {
+                                let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                    Ok(obs) => {
+                                        check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                    }
+                                    Err(_) => Some(SpikeReason::NonFinite),
+                                };
+                                if let Some(reason) = unsafe_reason {
+                                    let action = escalate_unsafe_weights(hosts, gs);
+                                    let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                        recoveries_used: gs.recovery.recoveries_used,
+                                        max_recoveries: gs.recovery.config().max_recoveries,
+                                    }));
+                                    let _ = terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                        action,
+                                        reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                    });
+                                } else {
+                                    hosts.weights_dirty_after_apply = false;
+                                }
+                            }
+                            let _ = reply.send(res);
                         }
                     }
                 }
@@ -1316,13 +3188,34 @@ impl<M: ModelSpec> OwnerState<M> {
             } => {
                 if !reply.is_closed() {
                     let res = match self {
-                        Self::Trainer { hosts, .. } => {
-                            hosts.save(scope, expected_version, &dir, &prefix)
+                        Self::Trainer {
+                            hosts, guard_state, ..
+                        }
+                        | Self::Partial {
+                            hosts, guard_state, ..
+                        } => {
+                            // P0-02: Certify guarded weights against hard limits BEFORE saving!
+                            if let Some(gs) = guard_state.as_ref() {
+                                match inspect_all_guarded_components(hosts) {
+                                    Ok(obs) => {
+                                        if let Some(v) = check_existing_weights(&gs.guard, &obs) {
+                                            Err(anyhow::anyhow!(
+                                                "refusing to save unsafe guarded weights: {v:?}"
+                                            ))
+                                        } else {
+                                            hosts.weights_dirty_after_apply = false;
+                                            hosts.save(scope, expected_version, &dir, &prefix)
+                                        }
+                                    }
+                                    Err(e) => Err(
+                                        e.context("failed certifying guarded weights before save")
+                                    ),
+                                }
+                            } else {
+                                hosts.save(scope, expected_version, &dir, &prefix)
+                            }
                         }
                         Self::Observer { hosts } => {
-                            hosts.save(scope, expected_version, &dir, &prefix)
-                        }
-                        Self::Partial { hosts, .. } => {
                             hosts.save(scope, expected_version, &dir, &prefix)
                         }
                     };
@@ -1338,14 +3231,35 @@ impl<M: ModelSpec> OwnerState<M> {
             } => {
                 if !reply.is_closed() {
                     let res = match self {
-                        Self::Trainer { hosts, lr, .. } => {
+                        Self::Trainer {
+                            hosts,
+                            lr,
+                            guard_state,
+                            ..
+                        } => {
                             let lr = *lr;
-                            hosts.install_full(
+                            let guarded = guard_state.is_some();
+                            let guard_cfg = guard_state.as_ref().map(|g| g.guard.config().clone());
+                            let id_ref = hosts.identity.clone();
+                            hosts.install_full_with_model(
                                 *verified,
                                 expected_version,
                                 fence,
                                 commit_tx,
-                                |_, store| Ok(nn::AdamW::default().build(store, lr)?),
+                                |m, sid, store| {
+                                    let opt = build_stage_optimizer(
+                                        m, &id_ref, sid, store, lr, guarded,
+                                    )?;
+                                    if let Some(ref cfg) = guard_cfg {
+                                        let tmp_guard = SpikeGuard::new(cfg.clone())?;
+                                        let obs =
+                                            opt.as_guarded()?.inspect_current_components()?;
+                                        if let Some(v) = check_existing_weights(&tmp_guard, &obs) {
+                                            bail!("startup bootstrap stage {sid} failed hard spike-guard check: {v:?}");
+                                        }
+                                    }
+                                    Ok(opt)
+                                },
                             )
                         }
                         Self::Observer { hosts } => hosts.install_full(
@@ -1371,14 +3285,35 @@ impl<M: ModelSpec> OwnerState<M> {
             } => {
                 if !reply.is_closed() {
                     let res = match self {
-                        Self::Partial { hosts, lr, .. } => {
+                        Self::Partial {
+                            hosts,
+                            lr,
+                            guard_state,
+                            ..
+                        } => {
                             let lr = *lr;
-                            hosts.install_stage(
+                            let guarded = guard_state.is_some();
+                            let guard_cfg = guard_state.as_ref().map(|g| g.guard.config().clone());
+                            let id_ref = hosts.identity.clone();
+                            hosts.install_stage_with_model(
                                 *verified,
                                 expected_version,
                                 fence,
                                 commit_tx,
-                                |_, store| Ok(nn::AdamW::default().build(store, lr)?),
+                                |m, sid, store| {
+                                    let opt = build_stage_optimizer(
+                                        m, &id_ref, sid, store, lr, guarded,
+                                    )?;
+                                    if let Some(ref cfg) = guard_cfg {
+                                        let tmp_guard = SpikeGuard::new(cfg.clone())?;
+                                        let obs =
+                                            opt.as_guarded()?.inspect_current_components()?;
+                                        if let Some(v) = check_existing_weights(&tmp_guard, &obs) {
+                                            bail!("startup bootstrap stage {sid} failed hard spike-guard check: {v:?}");
+                                        }
+                                    }
+                                    Ok(opt)
+                                },
                             )
                         }
                         _ => Err(anyhow::anyhow!(
@@ -1470,11 +3405,47 @@ impl<M: ModelSpec> OwnerState<M> {
                     Self::Partial {
                         hosts,
                         stage_id,
+                        guard_state,
                         worker,
                         origin,
+                        terminal_tx,
+                        recovery_tx,
                         ..
                     } => (|| {
                         ensure!(!hosts.poisoned, "poisoned: owner store is poisoned");
+                        // P0-02: Certify dirty SPARTA weights BEFORE admitting a new Partial attempt!
+                        if hosts.weights_dirty_after_apply
+                            && let Some(gs) = guard_state.as_mut()
+                        {
+                            let unsafe_reason = match inspect_all_guarded_components(hosts) {
+                                Ok(obs) => {
+                                    check_existing_weights(&gs.guard, &obs).map(|v| v.reason)
+                                }
+                                Err(_) => Some(SpikeReason::NonFinite),
+                            };
+                            if let Some(reason) = unsafe_reason {
+                                let action = escalate_unsafe_weights(hosts, gs);
+                                let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                    action,
+                                    reason,
+                                    recovery_generation: hosts.recovery_generation,
+                                    recoveries_used: gs.recovery.recoveries_used,
+                                    max_recoveries: gs.recovery.config().max_recoveries,
+                                }));
+                                let _ = terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                    action,
+                                    reason,
+                                    recovery_generation: hosts.recovery_generation,
+                                });
+                            } else {
+                                hosts.weights_dirty_after_apply = false;
+                            }
+                        }
+                        ensure!(
+                            hosts.health.may_publish() && !hosts.pending_tier2_reset,
+                            "busy: partial owner is in recovery (health={:?})",
+                            hosts.health
+                        );
                         let now = origin.elapsed();
                         // P0-2, P1-26: Use caller's original absolute deadline without extending at dequeue!
                         let abs_deadline = deadline
@@ -1696,6 +3667,369 @@ impl<M: ModelSpec> OwnerState<M> {
                 };
                 let _ = reply.send(res);
             }
+            PipelineCommand::CheckGuardStep {
+                key,
+                scale,
+                global_norm,
+                mean_loss,
+                is_driver,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let res = match self {
+                    Self::Partial {
+                        hosts,
+                        stage_id,
+                        guard_state,
+                        worker,
+                        origin,
+                        terminal_tx,
+                        recovery_tx,
+                        ..
+                    } => (|| {
+                        ensure!(!hosts.poisoned, "poisoned: owner store is poisoned");
+                        ensure!(
+                            hosts.health.may_publish(),
+                            "busy: partial owner is fenced for recovery (health={:?})",
+                            hosts.health
+                        );
+                        let gs = guard_state
+                            .as_mut()
+                            .context("CheckGuardStep called on unguarded Partial owner")?;
+                        let sid = *stage_id;
+                        #[cfg(feature = "test-hooks")]
+                        let (mean_loss, global_norm) = {
+                            gs.attempt_count = gs.attempt_count.saturating_add(1);
+                            let cur = gs.attempt_count;
+                            let mut ml = mean_loss;
+                            let mut gn = global_norm;
+                            for rule in &gs.fault_rules {
+                                match rule.kind {
+                                    GuardFaultKind::AlwaysSpike => {
+                                        gn = gs.guard.config().grad_abs_max * 2.0;
+                                    }
+                                    GuardFaultKind::Spike if rule.attempt == Some(cur) => {
+                                        gn = gs.guard.config().grad_abs_max * 2.0;
+                                    }
+                                    GuardFaultKind::Drop if rule.attempt == Some(cur) => {
+                                        ml = 0.01;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            (ml, gn)
+                        };
+                        // 1. Driver runs adaptive + hard global SpikeGuard check; downstream
+                        //    stages enforce hard global ceilings independently (ADR 011 §8.7).
+                        let global_obs = crate::core::GlobalObservation {
+                            mean_loss,
+                            global_grad_norm: global_norm,
+                            loss_finite: mean_loss.is_finite(),
+                            gradients_finite: global_norm.is_finite(),
+                        };
+                        let global_violation = if is_driver {
+                            match gs.guard.inspect_global(&global_obs) {
+                                GuardDecision::Accept => None,
+                                GuardDecision::Reject(v) => Some(v),
+                            }
+                        } else if !global_obs.loss_finite
+                            || !global_obs.gradients_finite
+                            || global_norm > gs.guard.config().grad_abs_max
+                        {
+                            // Independent hard ceiling enforcement on non-driver stages.
+                            match gs.guard.inspect_global(&global_obs) {
+                                GuardDecision::Accept => None,
+                                GuardDecision::Reject(v) => Some(v),
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(v) = global_violation {
+                            if let Ok(host) = hosts.stage_mut(sid)
+                                && let Some(ev) = worker.abort_guard_rejected(
+                                    Some(key),
+                                    &mut host.optimizer,
+                                    "guard_global_rejected",
+                                )
+                            {
+                                let _ = terminal_tx.send(ev);
+                            }
+                            let pre_health = hosts.health;
+                            let action = if v.existing_weights_unsafe {
+                                escalate_unsafe_weights(hosts, gs)
+                            } else {
+                                let a = gs.recovery.on_rejected(false);
+                                hosts.health = gs.recovery.health;
+                                hosts.recovery_generation = gs.recovery.recovery_generation;
+                                a
+                            };
+                            if matches!(action, RecoveryAction::ResetOptimizer) {
+                                hosts.pending_tier2_reset = true;
+                            }
+                            if matches!(
+                                action,
+                                RecoveryAction::EnterHealMode | RecoveryAction::FailClosed
+                            ) {
+                                close_publish_fence(&hosts.publish_epoch);
+                            }
+                            // P0-08 / High P1-1: For the stage-0 driver (`is_driver == true`),
+                            // do NOT emit an out-of-band `RecoveryNeeded` on `terminal_tx` here:
+                            // `drive_attempt` returns `DriveAttemptError::GuardRejected` directly
+                            // with full observation, provenance, and recovery tier so `partial.rs`
+                            // NEVER races to cancel `drive_attempt` before it reads this reply!
+                            if matches!(
+                                action,
+                                RecoveryAction::ResetOptimizer
+                                    | RecoveryAction::EnterHealMode
+                                    | RecoveryAction::FailClosed
+                            ) {
+                                if is_driver {
+                                    // High P1-1: Record durable recovery notice on `recovery_tx`
+                                    // (never races `drive_attempt` on `terminal_tx`, only consulted
+                                    // by `partial.rs` if the RPC deadline aborts before reply delivery!).
+                                    let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                        action,
+                                        reason: v.reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                        recoveries_used: gs.recovery.recoveries_used,
+                                        max_recoveries: gs.recovery.config().max_recoveries,
+                                    }));
+                                } else {
+                                    let _ = terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                        action,
+                                        reason: v.reason,
+                                        recovery_generation: hosts.recovery_generation,
+                                    });
+                                }
+                            }
+                            let tier = match action {
+                                RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                                RecoveryAction::ResetOptimizer => 2,
+                                RecoveryAction::EnterHealMode | RecoveryAction::FailClosed => 3,
+                            };
+                            return Ok(GuardCheckOutcome::Rejected {
+                                report: GuardRejectionReport {
+                                    stage: sid,
+                                    reason: v.reason.into(),
+                                    source: v.source.into(),
+                                    component: v.component,
+                                    component_name: None,
+                                    mean_loss: mean_loss.is_finite().then_some(mean_loss),
+                                    global_grad_norm: global_norm
+                                        .is_finite()
+                                        .then_some(global_norm),
+                                    observed: v.observed,
+                                    median: v.median,
+                                    mad: v.mad,
+                                    threshold: v.threshold,
+                                    existing_weights_unsafe: v.existing_weights_unsafe,
+                                    local_origin: true,
+                                    consecutive_rejections: gs.recovery.consecutive_rejections,
+                                    recovery_tier: tier,
+                                    local_healthy: pre_health == WorkerHealth::Healthy
+                                        && hosts.health == WorkerHealth::Healthy
+                                        && matches!(action, RecoveryAction::SkipBatch),
+                                    fail_closed: matches!(action, RecoveryAction::FailClosed),
+                                },
+                                action,
+                                health: hosts.health,
+                                recovery_generation: hosts.recovery_generation,
+                                recoveries_used: gs.recovery.recoveries_used,
+                                max_recoveries: gs.recovery.config().max_recoveries,
+                            });
+                        }
+
+                        // 2. Stage prospective AdamW candidate and check component/moment/update health.
+                        let eff_lr = gs.recovery.effective_lr(gs.base_lr);
+                        let now = origin.elapsed();
+                        let host = hosts.stage_mut(sid)?;
+                        match worker.stage_guard_candidate(
+                            host,
+                            key,
+                            scale,
+                            eff_lr,
+                            mean_loss,
+                            global_norm,
+                            &gs.guard,
+                            now,
+                        )? {
+                            Ok(_obs) => Ok(GuardCheckOutcome::Ready),
+                            Err((v, abort_ev)) => {
+                                if let Some(ev) = abort_ev {
+                                    let _ = terminal_tx.send(ev);
+                                }
+                                let comp_name = v
+                                    .component
+                                    .and_then(|ci| {
+                                        host.optimizer
+                                            .as_guarded()
+                                            .ok()
+                                            .and_then(|g| g.component_name(ci))
+                                    })
+                                    .map(str::to_string);
+                                let pre_health = hosts.health;
+                                let action = if v.existing_weights_unsafe {
+                                    escalate_unsafe_weights(hosts, gs)
+                                } else {
+                                    let a = gs.recovery.on_rejected(false);
+                                    hosts.health = gs.recovery.health;
+                                    hosts.recovery_generation = gs.recovery.recovery_generation;
+                                    a
+                                };
+                                if matches!(action, RecoveryAction::ResetOptimizer) {
+                                    hosts.pending_tier2_reset = true;
+                                }
+                                if matches!(
+                                    action,
+                                    RecoveryAction::EnterHealMode | RecoveryAction::FailClosed
+                                ) {
+                                    close_publish_fence(&hosts.publish_epoch);
+                                }
+                                if matches!(
+                                    action,
+                                    RecoveryAction::ResetOptimizer
+                                        | RecoveryAction::EnterHealMode
+                                        | RecoveryAction::FailClosed
+                                ) {
+                                    if is_driver {
+                                        let _ = recovery_tx.send(Some(OwnerRecoveryNotice {
+                                            action,
+                                            reason: v.reason,
+                                            recovery_generation: hosts.recovery_generation,
+                                            recoveries_used: gs.recovery.recoveries_used,
+                                            max_recoveries: gs.recovery.config().max_recoveries,
+                                        }));
+                                    } else {
+                                        let _ =
+                                            terminal_tx.send(OwnerTerminalEvent::RecoveryNeeded {
+                                                action,
+                                                reason: v.reason,
+                                                recovery_generation: hosts.recovery_generation,
+                                            });
+                                    }
+                                }
+                                let tier = match action {
+                                    RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                                    RecoveryAction::ResetOptimizer => 2,
+                                    RecoveryAction::EnterHealMode | RecoveryAction::FailClosed => 3,
+                                };
+                                Ok(GuardCheckOutcome::Rejected {
+                                    report: GuardRejectionReport {
+                                        stage: sid,
+                                        reason: v.reason.into(),
+                                        source: v.source.into(),
+                                        component: v.component,
+                                        component_name: comp_name,
+                                        mean_loss: mean_loss.is_finite().then_some(mean_loss),
+                                        global_grad_norm: global_norm
+                                            .is_finite()
+                                            .then_some(global_norm),
+                                        observed: v.observed,
+                                        median: v.median,
+                                        mad: v.mad,
+                                        threshold: v.threshold,
+                                        existing_weights_unsafe: v.existing_weights_unsafe,
+                                        local_origin: true,
+                                        consecutive_rejections: gs.recovery.consecutive_rejections,
+                                        recovery_tier: tier,
+                                        local_healthy: pre_health == WorkerHealth::Healthy
+                                            && hosts.health == WorkerHealth::Healthy
+                                            && matches!(action, RecoveryAction::SkipBatch),
+                                        fail_closed: matches!(action, RecoveryAction::FailClosed),
+                                    },
+                                    action,
+                                    health: hosts.health,
+                                    recovery_generation: hosts.recovery_generation,
+                                    recoveries_used: gs.recovery.recoveries_used,
+                                    max_recoveries: gs.recovery.config().max_recoveries,
+                                })
+                            }
+                        }
+                    })(),
+                    _ => Err(anyhow::anyhow!(
+                        "CheckGuardStep only valid on Partial owner"
+                    )),
+                };
+                let _ = reply.send(res);
+            }
+            PipelineCommand::FallbackCheckGuard {
+                session_id,
+                global_norm,
+                mean_loss,
+                reply,
+            } => {
+                // ADR 011 §8.10: Validate frozen fallback global finiteness without mutating live Full
+                // optimizer or consuming live recovery budget!
+                let res = match self {
+                    Self::Trainer {
+                        hosts,
+                        guard_state,
+                        fallback: Some(fb),
+                        ..
+                    } => (|| {
+                        ensure!(!hosts.poisoned, "poisoned: full trainer store is poisoned");
+                        ensure!(
+                            hosts.health.may_publish(),
+                            "busy: full trainer fenced for recovery"
+                        );
+                        let (cur, sess) =
+                            fb.active.as_ref().context("no active fallback session")?;
+                        ensure!(*cur == session_id, "fallback session id mismatch");
+                        let fb_stage = sess.first_stage();
+                        let max_grad = guard_state
+                            .as_ref()
+                            .map_or(10_000.0, |g| g.guard.config().grad_abs_max);
+                        if !mean_loss.is_finite()
+                            || !global_norm.is_finite()
+                            || global_norm > max_grad
+                        {
+                            let reason = if !mean_loss.is_finite() || !global_norm.is_finite() {
+                                crate::core::SpikeReasonCode::NonFinite
+                            } else {
+                                crate::core::SpikeReasonCode::UpwardGradSpike
+                            };
+                            let source = if !mean_loss.is_finite() {
+                                crate::core::SpikeSourceCode::Loss
+                            } else {
+                                crate::core::SpikeSourceCode::GlobalGradNorm
+                            };
+                            return Ok(GuardCheckOutcome::Rejected {
+                                report: GuardRejectionReport {
+                                    stage: fb_stage,
+                                    reason,
+                                    source,
+                                    component: None,
+                                    component_name: None,
+                                    mean_loss: mean_loss.is_finite().then_some(mean_loss),
+                                    global_grad_norm: global_norm
+                                        .is_finite()
+                                        .then_some(global_norm),
+                                    observed: global_norm.is_finite().then_some(global_norm),
+                                    median: None,
+                                    mad: None,
+                                    threshold: Some(max_grad),
+                                    existing_weights_unsafe: false,
+                                    local_origin: true,
+                                    consecutive_rejections: 0,
+                                    recovery_tier: 1,
+                                    local_healthy: false,
+                                    fail_closed: false,
+                                },
+                                action: RecoveryAction::SkipBatch,
+                                health: hosts.health,
+                                recovery_generation: hosts.recovery_generation,
+                                recoveries_used: 0,
+                                max_recoveries: 0,
+                            });
+                        }
+                        Ok(GuardCheckOutcome::Ready)
+                    })(),
+                    _ => Err(anyhow::anyhow!("fallback service is not enabled")),
+                };
+                let _ = reply.send(res);
+            }
             PipelineCommand::MarkCommitStarted { key, reply } => {
                 let res = match self {
                     Self::Partial { worker, origin, .. } => worker
@@ -1716,6 +4050,7 @@ impl<M: ModelSpec> OwnerState<M> {
                     Self::Partial {
                         hosts,
                         stage_id,
+                        guard_state,
                         worker,
                         origin,
                         terminal_tx,
@@ -1740,14 +4075,30 @@ impl<M: ModelSpec> OwnerState<M> {
                             },
                         );
                         match res {
-                            Ok((ov, pv, tokens, ev)) => {
+                            Ok((ov, pv, tokens, guarded_obs, ev)) => {
                                 hosts.version = ov;
+                                // P1-05: Atomically record accepted guarded observation & ramp
+                                // progression inside CommitStep right after commit succeeds!
+                                if let (Some((mean_loss, global_norm)), Some(gs)) =
+                                    (guarded_obs, guard_state.as_mut())
+                                {
+                                    gs.guard.record_accepted(crate::core::GlobalObservation {
+                                        mean_loss,
+                                        global_grad_norm: global_norm,
+                                        loss_finite: mean_loss.is_finite(),
+                                        gradients_finite: global_norm.is_finite(),
+                                    });
+                                    gs.recovery.on_committed();
+                                    gs.committed_steps = gs.committed_steps.saturating_add(1);
+                                    hosts.health = gs.recovery.health;
+                                }
                                 let _ = terminal_tx.send(ev);
                                 Ok((ov, pv, tokens))
                             }
                             Err(err) => {
                                 if worker.phase() == super::stage_worker::WorkerPhase::Poisoned {
                                     hosts.poisoned = true;
+                                    close_publish_fence(&hosts.publish_epoch);
                                     let reason = format!("{err:#}");
                                     let _ = terminal_tx.send(OwnerTerminalEvent::Poisoned {
                                         reason: reason.clone(),
@@ -1815,6 +4166,11 @@ impl<M: ModelSpec> OwnerState<M> {
                         ..
                     } => (|| {
                         ensure!(!hosts.poisoned, "poisoned: full trainer store is poisoned");
+                        ensure!(
+                            hosts.health.may_publish() && !hosts.pending_tier2_reset,
+                            "busy: full trainer is in recovery (health={:?})",
+                            hosts.health
+                        );
                         ensure!(fb.active.is_none(), "busy: fallback slot already occupied");
                         let now = origin.elapsed();
                         let abs_deadline = deadline
@@ -1881,6 +4237,10 @@ impl<M: ModelSpec> OwnerState<M> {
                         ..
                     } => (|| {
                         ensure!(!hosts.poisoned, "poisoned: full trainer store is poisoned");
+                        ensure!(
+                            hosts.health.may_publish() && !hosts.pending_tier2_reset,
+                            "busy: full trainer fenced for recovery"
+                        );
                         let (cur, sess) =
                             fb.active.as_mut().context("no active fallback session")?;
                         ensure!(*cur == session_id, "fallback session id mismatch");
@@ -2126,6 +4486,10 @@ impl<M: ModelSpec> OwnerState<M> {
                         ..
                     } => (|| {
                         ensure!(!hosts.poisoned, "poisoned: full trainer store is poisoned");
+                        ensure!(
+                            hosts.health.may_publish() && !hosts.pending_tier2_reset,
+                            "stale FinishFallback: full trainer fenced for recovery"
+                        );
                         let (cur, sess) = fb
                             .active
                             .as_ref()
@@ -2294,6 +4658,20 @@ enum PipelineCommand {
         scale: f64,
         reply: Reply<()>,
     },
+    CheckGuardStep {
+        key: AttemptKey,
+        scale: f64,
+        global_norm: f64,
+        mean_loss: f64,
+        is_driver: bool,
+        reply: Reply<GuardCheckOutcome>,
+    },
+    FallbackCheckGuard {
+        session_id: u64,
+        global_norm: f64,
+        mean_loss: f64,
+        reply: Reply<GuardCheckOutcome>,
+    },
     MarkCommitStarted {
         key: AttemptKey,
         reply: Reply<Option<tokio::time::Instant>>,
@@ -2390,6 +4768,58 @@ enum Command {
         step: usize,
         tokens: u64,
         reply: Reply<f64>,
+    },
+    GuardedStep {
+        batch: HostBatch,
+        tokens: u64,
+        reply: Reply<GuardedStepReport>,
+    },
+    ResetOptimizer {
+        reply: Reply<ResetOptimizerOutcome>,
+    },
+    BeginRecovery {
+        reason: SpikeReason,
+        reply: Reply<(u64, u64, Vec<StageStamp>)>,
+    },
+    InstallRecoveryCheckpoint {
+        path: PathBuf,
+        expected_artifact_sha256: [u8; 32],
+        expected_recovery_gen: u64,
+        reply: Reply<(ImageStamp, u64, f64)>,
+    },
+    InstallRecoveryFull {
+        verified: Box<VerifiedFull>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+        reply: Reply<(ImageStamp, u64, f64)>,
+    },
+    InstallRecoveryStage {
+        verified: Box<VerifiedStageInstall>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+        reply: Reply<(u64, StageStamp, u64, f64)>,
+    },
+    InstallRecoveryPull {
+        stages: Vec<(StageId, Vec<f32>, u64)>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+        reply: Reply<(ImageStamp, u64, f64)>,
+    },
+    FinishRecovery {
+        expected_recovery_gen: u64,
+        reply: Reply<f64>,
+    },
+    FailRecovery {
+        reply: Reply<()>,
+    },
+    VerifyExistingWeights {
+        reply: Reply<Option<GuardViolation>>,
     },
     Evaluate {
         reply: Reply<(u64, f64)>,
@@ -2544,6 +4974,8 @@ pub(crate) struct ModelOwner {
     pipeline_tx: mpsc::Sender<PipelineCommand>,
     waker: Arc<OwnerWaker>,
     health: watch::Receiver<Option<String>>,
+    recovery: watch::Receiver<Option<OwnerRecoveryNotice>>,
+    publish_epoch: Arc<AtomicU64>,
 }
 
 /// Trainer-scoped owner handle exposing `step`, `evaluate`, fallback RPCs, and shared SPARTA/save methods.
@@ -2576,6 +5008,127 @@ impl TrainerOwner {
                 tokens,
                 reply,
             })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn guarded_step(
+        &self,
+        batch: HostBatch,
+        tokens: u64,
+    ) -> Result<GuardedStepReport> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::GuardedStep {
+                batch,
+                tokens,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn reset_optimizer(&self) -> Result<ResetOptimizerOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.0.send_main(Command::ResetOptimizer { reply }).await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn begin_recovery(
+        &self,
+        reason: SpikeReason,
+    ) -> Result<(u64, u64, Vec<StageStamp>)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::BeginRecovery { reason, reply })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn install_recovery_checkpoint(
+        &self,
+        path: PathBuf,
+        expected_artifact_sha256: [u8; 32],
+        expected_recovery_gen: u64,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::InstallRecoveryCheckpoint {
+                path,
+                expected_artifact_sha256,
+                expected_recovery_gen,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn install_recovery_full(
+        &self,
+        verified: VerifiedFull,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::InstallRecoveryFull {
+                verified: Box::new(verified),
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn install_recovery_pull(
+        &self,
+        stages: Vec<(StageId, Vec<f32>, u64)>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::InstallRecoveryPull {
+                stages,
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn finish_recovery(&self, expected_recovery_gen: u64) -> Result<f64> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::FinishRecovery {
+                expected_recovery_gen,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn fail_recovery(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.0.send_main(Command::FailRecovery { reply }).await?;
+        rx.await.context("model owner failed")?
+    }
+
+    pub(crate) async fn verify_existing_weights(&self) -> Result<Option<GuardViolation>> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::VerifyExistingWeights { reply })
             .await?;
         rx.await.context("model owner failed")?
     }
@@ -2771,6 +5324,26 @@ impl TrainerOwner {
         rx.await.context("model owner failed")?
     }
 
+    /// Validates guarded `/2` global finiteness on a frozen CPU fallback session without
+    /// touching the live Full optimizer or recovery budget (ADR 011 §8.10).
+    pub(crate) async fn fallback_check_guard(
+        &self,
+        session_id: u64,
+        global_norm: f64,
+        mean_loss: f64,
+    ) -> Result<GuardCheckOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_pipeline(PipelineCommand::FallbackCheckGuard {
+                session_id,
+                global_norm,
+                mean_loss,
+                reply,
+            })
+            .await?;
+        rx.await.context("model owner failed")?
+    }
+
     /// Switches fallback admission into mixed-mode idle drain (1 token/sec) after local Full steps end.
     pub(crate) async fn enable_fallback_idle_drain(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
@@ -2917,6 +5490,115 @@ impl PartialOwner {
         rx.await.context("partial owner failed")?
     }
 
+    pub(crate) async fn check_guard_step(
+        &self,
+        key: AttemptKey,
+        scale: f64,
+        global_norm: f64,
+        mean_loss: f64,
+        is_driver: bool,
+    ) -> Result<GuardCheckOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_pipeline(PipelineCommand::CheckGuardStep {
+                key,
+                scale,
+                global_norm,
+                mean_loss,
+                is_driver,
+                reply,
+            })
+            .await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn record_guard_committed(
+        &self,
+        _mean_loss: f64,
+        _global_norm: f64,
+    ) -> Result<()> {
+        // P1-05: Guard history & recovery stabilization are updated atomically inside CommitStep.
+        Ok(())
+    }
+
+    pub(crate) async fn reset_optimizer(&self) -> Result<ResetOptimizerOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.0.send_main(Command::ResetOptimizer { reply }).await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn begin_recovery(
+        &self,
+        reason: SpikeReason,
+    ) -> Result<(u64, u64, Vec<StageStamp>)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::BeginRecovery { reason, reply })
+            .await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn install_recovery_stage(
+        &self,
+        verified: VerifiedStageInstall,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(u64, StageStamp, u64, f64)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::InstallRecoveryStage {
+                verified: Box::new(verified),
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            })
+            .await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn install_recovery_pull(
+        &self,
+        stages: Vec<(StageId, Vec<f32>, u64)>,
+        expected_version: u64,
+        expected_recovery_gen: u64,
+        fence: InstallFence,
+        commit_tx: CommitTx,
+    ) -> Result<(ImageStamp, u64, f64)> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::InstallRecoveryPull {
+                stages,
+                expected_version,
+                expected_recovery_gen,
+                fence,
+                commit_tx,
+                reply,
+            })
+            .await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn finish_recovery(&self, expected_recovery_gen: u64) -> Result<f64> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send_main(Command::FinishRecovery {
+                expected_recovery_gen,
+                reply,
+            })
+            .await?;
+        rx.await.context("partial owner failed")?
+    }
+
+    pub(crate) async fn fail_recovery(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.0.send_main(Command::FailRecovery { reply }).await?;
+        rx.await.context("partial owner failed")?
+    }
+
     pub(crate) async fn mark_commit_decision_started(
         &self,
         key: AttemptKey,
@@ -2989,6 +5671,26 @@ impl ModelOwner {
         self.health.clone()
     }
 
+    /// Returns a cloned watch receiver notifying the runtime whenever any owner command
+    /// discovers unsafe existing weights and latches recovery (ADR 011 P0-03).
+    pub(crate) fn recovery_watch(&self) -> watch::Receiver<Option<OwnerRecoveryNotice>> {
+        self.recovery.clone()
+    }
+
+    /// Issues a generation-qualified publication fence token for the current healthy epoch,
+    /// or `None` if publication is currently fenced (ADR 011 P0-04).
+    pub(crate) fn publish_token(&self) -> Option<crate::net::PublishFenceToken> {
+        let cur = self.publish_epoch.load(Ordering::Acquire);
+        if (cur & 1) == 1 {
+            Some(crate::net::PublishFenceToken::new(
+                self.publish_epoch.clone(),
+                cur,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Returns `Err` immediately if the owner is already poisoned (P0-8).
     pub(crate) fn check_health(&self) -> Result<()> {
         if let Some(reason) = self.health.borrow().as_ref() {
@@ -2997,24 +5699,20 @@ impl ModelOwner {
         Ok(())
     }
 
-    pub(crate) async fn start_trainer<M: ModelSpec>(
-        model: M,
-        config: TrainingConfig,
-        index: usize,
-    ) -> Result<(TrainerOwner, PreparedTrainer, std::thread::JoinHandle<()>)> {
-        Self::start_trainer_with_fallback(model, config, index, None, None).await
-    }
-
-    pub(crate) async fn start_trainer_with_fallback<M: ModelSpec>(
+    pub(crate) async fn start_trainer_with_safety<M: ModelSpec>(
         model: M,
         config: TrainingConfig,
         index: usize,
         plan: Option<RunPlanV1>,
         fallback_cfg: Option<(u64, WorkerLimits)>,
+        safety: TrainingSafetyOptions,
     ) -> Result<(TrainerOwner, PreparedTrainer, std::thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel::<Command>(4);
         let (pipeline_tx, pipeline_rx) = mpsc::channel::<PipelineCommand>(4);
         let (health_tx, health) = watch::channel(None);
+        let (recovery_tx, recovery) = watch::channel(None);
+        let publish_epoch = Arc::new(AtomicU64::new(1));
+        let publish_epoch_t = publish_epoch.clone();
         let (ready, wait) = oneshot::channel();
         let handle = std::thread::Builder::new()
             .name("model-owner".into())
@@ -3026,7 +5724,10 @@ impl ModelOwner {
                     index,
                     plan,
                     fallback_cfg,
+                    &safety,
                     health_tx,
+                    recovery_tx,
+                    publish_epoch_t,
                 ) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -3050,6 +5751,8 @@ impl ModelOwner {
                     pipeline_tx,
                     waker,
                     health,
+                    recovery,
+                    publish_epoch,
                 }),
                 prepared,
                 handle,
@@ -3068,6 +5771,8 @@ impl ModelOwner {
         let (tx, rx) = mpsc::channel::<Command>(4);
         let (pipeline_tx, pipeline_rx) = mpsc::channel::<PipelineCommand>(4);
         let (_health_tx, health) = watch::channel(None);
+        let (_recovery_tx, recovery) = watch::channel(None);
+        let publish_epoch = Arc::new(AtomicU64::new(1));
         let (ready, wait) = oneshot::channel();
         let handle = std::thread::Builder::new()
             .name("observer-owner".into())
@@ -3096,6 +5801,8 @@ impl ModelOwner {
                     pipeline_tx,
                     waker,
                     health,
+                    recovery,
+                    publish_epoch,
                 }),
                 prepared,
                 handle,
@@ -3115,19 +5822,28 @@ impl ModelOwner {
         let (tx, rx) = mpsc::channel::<Command>(4);
         let (pipeline_tx, pipeline_rx) = mpsc::channel::<PipelineCommand>(4);
         let (health_tx, health) = watch::channel(None);
+        let (recovery_tx, recovery) = watch::channel(None);
+        let publish_epoch = Arc::new(AtomicU64::new(1));
+        let publish_epoch_t = publish_epoch.clone();
         let (ready, wait) = oneshot::channel();
         let handle = std::thread::Builder::new()
             .name(format!("partial-owner-s{}", config.stage_id))
             .spawn(move || {
                 let waker = Arc::new(OwnerWaker::new(std::thread::current()));
-                let (owner, prepared) =
-                    match OwnerState::load_partial(model, &config, index, health_tx) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let _ = ready.send(Err(e));
-                            return;
-                        }
-                    };
+                let (owner, prepared) = match OwnerState::load_partial(
+                    model,
+                    &config,
+                    index,
+                    health_tx,
+                    recovery_tx,
+                    publish_epoch_t,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
                 if ready.send(Ok((prepared, waker.clone()))).is_err() {
                     return;
                 }
@@ -3144,6 +5860,8 @@ impl ModelOwner {
                     pipeline_tx,
                     waker,
                     health,
+                    recovery,
+                    publish_epoch,
                 }),
                 prepared,
                 handle,

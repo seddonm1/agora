@@ -144,6 +144,16 @@ The defaults are
 }
 ```
 
+To enable pre-commit gradient/loss spike protection, exact physical document
+provenance on rejections, local/quorum document quarantine, and tiered worker
+self-recovery (ADR 011), pass `--spike-guard` (with optional `--max-recoveries N`,
+`--recovery-observer PEER`, `--quarantine-quorum N`, `--publish-quarantine` on
+`train`, and `--component-norms` / `--quarantine-quorum N` on `observe`) or
+configure nested `"spike_guard"`, `"recovery"`, `"quarantine"`,
+`"recovery_observer"`, and `"component_monitoring"` sections in JSON. Guarded
+Partial chains automatically negotiate the pre-commit `/2` pipeline protocol
+(`agora/pipeline/2`) and refuse silent downgrade to `/1`.
+
 Any publicly reachable node (such as a hosted VM trainer or Full Observer) can
 host an in-process `iroh-relay` server by setting `"serve_relay"` in its JSON
 `--config` (binding to a wildcard like `"0.0.0.0:3340"` requires an explicit

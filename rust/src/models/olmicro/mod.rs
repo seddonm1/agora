@@ -20,8 +20,8 @@ use anyhow::{Context, Result};
 use tch::{Device, nn};
 
 use super::{
-    pipeline::{BlockSchema, Pipeline, PipelineSpec},
-    spec::{ModelMetadata, ModelSpec, VerifiedAssets},
+    pipeline::{BlockSchema, Pipeline, PipelineSpec, StageDescriptor},
+    spec::{ComponentGroup, ModelMetadata, ModelSpec, VerifiedAssets, validate_component_groups},
     stage::StageContext,
 };
 
@@ -66,6 +66,63 @@ impl ModelSpec for Olmicro {
     fn legacy_v2_tag(&self, pipeline: &Pipeline) -> Option<&'static [u8]> {
         (pipeline.stage_count() == 1).then_some(arguments::LEGACY_V2_TAG)
     }
+
+    fn component_groups(&self, descriptor: &StageDescriptor) -> Result<Vec<ComponentGroup>> {
+        let mut by_name: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, param) in descriptor.parameters.iter().enumerate() {
+            let group_name = classify_olmicro_param(&param.name)?;
+            by_name.entry(group_name).or_default().push(idx);
+        }
+        let groups: Vec<ComponentGroup> = by_name
+            .into_iter()
+            .map(|(name, parameter_indices)| ComponentGroup {
+                name,
+                parameter_indices,
+            })
+            .collect();
+        validate_component_groups(descriptor, &groups)?;
+        Ok(groups)
+    }
+}
+
+fn classify_olmicro_param(name: &str) -> Result<String> {
+    if name == "model.embed_tokens.weight" {
+        return Ok("embeddings".to_owned());
+    }
+    if name == "model.embed_norm.weight" {
+        return Ok("embed_norm".to_owned());
+    }
+    if name == "model.norm.weight" {
+        return Ok("final_norm".to_owned());
+    }
+    if name == "lm_head.weight" {
+        return Ok("lm_head".to_owned());
+    }
+    if let Some(rest) = name.strip_prefix("model.layers.")
+        && let Some((layer_str, suffix)) = rest.split_once('.')
+        && layer_str.parse::<usize>().is_ok()
+    {
+        if suffix.starts_with("linear_attn.") {
+            return Ok(format!("block.{layer_str}.deltanet"));
+        }
+        if suffix.starts_with("self_attn.") {
+            return Ok(format!("block.{layer_str}.attention"));
+        }
+        if suffix.starts_with("mlp.") {
+            return Ok(format!("block.{layer_str}.mlp"));
+        }
+        if matches!(
+            suffix,
+            "input_layernorm.weight"
+                | "post_attention_layernorm.weight"
+                | "ffn_layernorm.weight"
+                | "post_feedforward_layernorm.weight"
+        ) {
+            return Ok(format!("block.{layer_str}.norms"));
+        }
+    }
+    anyhow::bail!("unclassified OLMicro parameter '{name}' in component_groups");
 }
 
 #[cfg(test)]

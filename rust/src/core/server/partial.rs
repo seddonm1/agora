@@ -23,16 +23,24 @@ use tokio_util::sync::CancellationToken;
 use super::{
     bootstrap::run_stage_startup_bootstrap,
     descriptor::{RunIdentity, RunPlanV1},
-    owner::{HostedStamp, ModelOwner, PartialStartConfig},
+    healing::{
+        QuarantineFilterState, RecoveryTarget, emit_step_rejected_events,
+        run_clustered_tier3_healing,
+    },
+    owner::{
+        GuardedStepReport, HostedStamp, ModelOwner, PartialStartConfig, ResetOptimizerOutcome,
+    },
+    recovery::RecoveryAction,
     runtime::{Participation, TrainOptions, TrainingConfig, write_run_plan_atomic},
+    safety::TrainingSafetyOptions,
     stage_worker::{OwnerTerminalEvent, WorkerLimits, slot_activation_bytes},
 };
 use crate::{
     core::{
-        Progress,
+        GuardViolation, Progress, RecoveryFailureCode, RecoverySource, SpikeReason, SpikeSource,
         averaging::{coordinator::MultiStageCoordinator, state_averager_sparta::StageBinding},
     },
-    data::HostBatch,
+    data::{DocumentFilter, GuardedFeeder, HostBatch},
     models::spec::{LoadScope, ModelSpec, StageId},
     net::{
         StageHealth, Transport, TransportOptions,
@@ -65,6 +73,45 @@ pub const DEFAULT_FALLBACK_REPLICA_BYTES: u64 = 4_294_967_296;
 pub const MAX_FALLBACK_REPLICA_BYTES: u64 = 68_719_476_736;
 /// Absence timer before the lowest-ID eligible Full Fallback initiates stage-0 fallback (ADR 008 §8).
 const STAGE0_FALLBACK_ABSENCE_DELAY: Duration = Duration::from_secs(30);
+
+enum PartialFeeder {
+    Unguarded(crate::data::Feeder),
+    Guarded(GuardedFeeder),
+}
+
+fn guard_rejection_to_violation(
+    grej: &crate::net::protocol::pipeline::GuardRejectionReport,
+    completed_steps: usize,
+) -> GuardViolation {
+    let reason = match grej.reason {
+        crate::core::SpikeReasonCode::UpwardGradSpike => SpikeReason::UpwardGradSpike,
+        crate::core::SpikeReasonCode::DownwardLossDrop => SpikeReason::DownwardLossDrop,
+        crate::core::SpikeReasonCode::NonFinite => SpikeReason::NonFinite,
+        crate::core::SpikeReasonCode::ParamNormBlowup => SpikeReason::ParamNormBlowup,
+    };
+    let source = match grej.source {
+        crate::core::SpikeSourceCode::Loss => SpikeSource::Loss,
+        crate::core::SpikeSourceCode::Gradient => SpikeSource::Gradient,
+        crate::core::SpikeSourceCode::GlobalGradNorm => SpikeSource::GlobalGradNorm,
+        crate::core::SpikeSourceCode::ExistingParameter => SpikeSource::ExistingParameter,
+        crate::core::SpikeSourceCode::CandidateParameter => SpikeSource::CandidateParameter,
+        crate::core::SpikeSourceCode::CandidateMoment => SpikeSource::CandidateMoment,
+        crate::core::SpikeSourceCode::CandidateUpdate => SpikeSource::CandidateUpdate,
+    };
+    GuardViolation {
+        reason,
+        source,
+        stage: Some(grej.stage),
+        component: grej.component,
+        observed: grej.observed,
+        non_finite: None,
+        median: grej.median,
+        mad: grej.mad,
+        threshold: grej.threshold,
+        accepted_samples: completed_steps,
+        existing_weights_unsafe: grej.existing_weights_unsafe,
+    }
+}
 
 /// Role selection for [`TrainingConfig::run_pipeline_with_stop`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -345,9 +392,13 @@ impl PipelinePublisher {
             (role, fallback),
             (ContactRole::Partial(_), false) | (ContactRole::Full, true)
         );
+        let prior_live_seq = transport
+            .pipeline_fact(transport.peer_id())
+            .map_or(0, |f| f.record.sequence);
         let initial_seq = transport
             .startup_service_floors()
             .pipeline_seq
+            .max(prior_live_seq)
             .checked_add(1)
             .context("pipeline sequence overflow")?;
         let mut template = PipelineRecordV1 {
@@ -501,8 +552,33 @@ impl TrainingConfig {
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
+        self.run_pipeline_with_safety(
+            model,
+            train,
+            pipeline,
+            TrainingSafetyOptions::default(),
+            stop,
+            report,
+        )
+        .await
+    }
+
+    /// Runs a Partial Trainer (`PipelineRole::Partial(k)`) or a Full Trainer with opt-in
+    /// frozen-CPU fallback serving and companion [`TrainingSafetyOptions`] (`agora/pipeline/2`
+    /// pre-commit guard, quarantine, and recovery; ADR 011).
+    pub async fn run_pipeline_with_safety<M: ModelSpec>(
+        self,
+        model: M,
+        train: TrainOptions,
+        pipeline: PipelineOptions,
+        safety: TrainingSafetyOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
         self.validate(&model)?;
         pipeline.validate(&self, &model)?;
+        let stage_count = model.pipeline(&self.split)?.stage_count();
+        safety.validate(&self.participation, stage_count)?;
         if let Some(boot) = &train.bootstrap_from_observer {
             ensure!(
                 matches!(self.participation, Participation::Join(_)),
@@ -531,10 +607,10 @@ impl TrainingConfig {
 
         match pipeline.role {
             PipelineRole::Partial(stage_id) => {
-                run_partial(self, model, train, pipeline, stage_id, stop, report).await
+                run_partial(self, model, train, pipeline, safety, stage_id, stop, report).await
             }
             PipelineRole::FullFallback => {
-                run_full_fallback(self, model, train, pipeline, stop, report).await
+                run_full_fallback(self, model, train, pipeline, safety, stop, report).await
             }
         }
     }
@@ -584,15 +660,18 @@ fn emit_attempt_terminal(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_partial<M: ModelSpec>(
     config: TrainingConfig,
     model: M,
     train: TrainOptions,
     opts: PipelineOptions,
+    safety: TrainingSafetyOptions,
     stage_id: StageId,
     stop: CancellationToken,
     report: impl Fn(Progress),
 ) -> Result<()> {
+    let guarded = safety.is_guarded();
     let limits = RoundLimits::new(config.timeout)?;
     let target_steps = config.leave_at.unwrap_or(config.steps);
     let writer_grace = opts
@@ -614,6 +693,7 @@ async fn run_partial<M: ModelSpec>(
         plan: opts.plan.clone(),
         pristine_bootstrap,
         worker_limits,
+        safety: safety.clone(),
     };
 
     let vocab_size = model.metadata()?.tokens.vocab_size;
@@ -692,21 +772,25 @@ async fn run_partial<M: ModelSpec>(
     let mut initial = LocalProgress::trainer(config.bandwidth_mbps);
     initial.stage_round = installed_stamp.stage_round;
     initial.closed_round = installed_stamp.stage_round;
-    let session = match transport
-        .join_stage(identity.plan.run_id, stage_id, initial)
-        .await
-    {
-        Ok(s) => Arc::new(s),
-        Err(err) => {
-            drop(owner);
-            let _ = transport.wait_closed().await;
-            let _ = tokio::task::spawn_blocking(move || owner_thread.join()).await;
-            return Err(err);
-        }
-    };
+    let mut session = Some(
+        match transport
+            .join_stage(identity.plan.run_id, stage_id, initial)
+            .await
+        {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                drop(owner);
+                let _ = transport.wait_closed().await;
+                let _ = tokio::task::spawn_blocking(move || owner_thread.join()).await;
+                return Err(err);
+            }
+        },
+    );
     let ready_rem = startup_deadline.saturating_duration_since(tokio::time::Instant::now());
-    if let Err(err) = session.wait_ready(ready_rem).await {
-        if let Ok(stage) = Arc::try_unwrap(session) {
+    if let Err(err) = session.as_ref().unwrap().wait_ready(ready_rem).await {
+        if let Some(s) = session.take()
+            && let Ok(stage) = Arc::try_unwrap(s)
+        {
             let _ = stage.close().await;
         }
         drop(owner);
@@ -721,15 +805,17 @@ async fn run_partial<M: ModelSpec>(
         layout: identity.layouts[usize::from(stage_id)],
     };
     let codec = WireCodec::ExpSplitZstd(config.wire_precision);
-    let (mut coordinator, mut stage_changes) = match MultiStageCoordinator::new(
-        vec![(session.clone(), binding)],
+    let (coord_init, mut stage_changes) = match MultiStageCoordinator::new(
+        vec![(session.as_ref().unwrap().clone(), binding)],
         owner.shared(),
         codec,
         limits,
     ) {
         Ok(pair) => pair,
         Err(err) => {
-            if let Ok(stage) = Arc::try_unwrap(session) {
+            if let Some(s) = session.take()
+                && let Ok(stage) = Arc::try_unwrap(s)
+            {
                 let _ = stage.close().await;
             }
             drop(owner);
@@ -738,6 +824,7 @@ async fn run_partial<M: ModelSpec>(
             return Err(err);
         }
     };
+    let mut coordinator: Option<MultiStageCoordinator> = Some(coord_init);
 
     // P1-32: Register pipeline bandwidth with the shared pacer for BOTH drivers and workers!
     let _driver_rate_guard = if is_driver {
@@ -756,7 +843,11 @@ async fn run_partial<M: ModelSpec>(
     let (worker_report_tx, mut worker_report_rx) = mpsc::unbounded_channel::<AttemptReport>();
     let mut service = None;
     let mut publisher: Option<PipelinePublisher> = None;
-    let mut feeder = None;
+    let mut feeder: Option<PartialFeeder> = None;
+    let mut qstate: Option<QuarantineFilterState> = None;
+    let mut qwatch = transport.quarantine_watch();
+    let mut corpus_index: Option<crate::data::CorpusIndex> = None;
+    let mut last_observed_nonempty = 0u64;
     let mut pipe_cfg_opt: Option<PipelineConfig> = None;
 
     let tokens_per_step = (config.batch as u64) * (config.context as u64);
@@ -768,7 +859,8 @@ async fn run_partial<M: ModelSpec>(
     let no_progress_budget = config.startup_timeout.max(opts.timeout * 2);
     let mut no_progress_deadline = tokio::time::Instant::now() + no_progress_budget;
     let mut next_attempt_seq = 1u64;
-    let mut pending_batch: Option<Arc<HostBatch>> = None;
+    let mut pending_batch: Option<(Arc<HostBatch>, Option<Arc<DocumentFilter>>)> = None;
+    let mut driver_holds_permit = false;
     let mut completed_steps = 0usize;
     let mut authoritative_commits = 0u64;
     let mut reported_commits = 0u64;
@@ -791,9 +883,13 @@ async fn run_partial<M: ModelSpec>(
     let mut active_driver_task: Option<
         tokio::task::JoinHandle<std::result::Result<AttemptReport, DriveAttemptError>>,
     > = None;
+    let mut active_driver_cancel: Option<CancellationToken> = None;
 
     let run_res: Result<()> = async {
-        owner.shared().set_controls(coordinator.controls()).await?;
+        owner
+            .shared()
+            .set_controls(coordinator.as_ref().unwrap().controls())
+            .await?;
 
         let service_epoch = transport.next_pipeline_service_epoch()?;
         let pipe_cfg = PipelineConfig::new(
@@ -809,13 +905,14 @@ async fn run_partial<M: ModelSpec>(
             opts.max_activation_bytes,
             opts.timeout,
         )?
-        .with_stage_generation(session.generation());
+        .with_stage_generation(session.as_ref().unwrap().generation())
+        .with_guarded(guarded);
         if !is_driver {
             service = Some(transport.register_pipeline_service(
                 pipe_cfg.clone(),
                 owner_port.clone(),
                 shared_state.clone(),
-                Some(worker_report_tx),
+                Some(worker_report_tx.clone()),
                 &stop,
             )?);
         }
@@ -835,7 +932,7 @@ async fn run_partial<M: ModelSpec>(
 
         if let Participation::Create(peers) = config.participation {
             report(Progress::Invite {
-                ticket: session.invite(),
+                ticket: session.as_ref().unwrap().invite(),
                 peers,
             });
         }
@@ -856,7 +953,7 @@ async fn run_partial<M: ModelSpec>(
             parameters: installed_params,
             owner_version: installed_owner_ver,
             stage_stamp: installed_stamp,
-            live_stage_normals: session.remotes().ids.len() + 1,
+            live_stage_normals: session.as_ref().unwrap().remotes().ids.len() + 1,
             max_active_leases: opts.max_active_leases,
             max_activation_bytes: opts.max_activation_bytes,
             documents: prepared.corpus.as_ref().map(|c| c.documents()),
@@ -870,14 +967,33 @@ async fn run_partial<M: ModelSpec>(
             .unwrap_or(2)
             .clamp(1, 4);
         feeder = match prepared.corpus.take() {
-            Some(corpus) => Some(
-                corpus
-                    .stream(seed, config.batch, config.context, workers)?
-                    .feed()?,
-            ),
+            Some(corpus) => {
+                let idx = corpus.index().clone();
+                let cid = idx.corpus_id();
+                if guarded {
+                    qstate = Some(QuarantineFilterState::new(&idx, safety.quarantine.clone()));
+                    corpus_index = Some(idx);
+                    Some(PartialFeeder::Guarded(
+                        corpus
+                            .stream_filtered(
+                                seed,
+                                config.batch,
+                                config.context,
+                                workers,
+                                Arc::new(DocumentFilter::empty(cid)),
+                            )?
+                            .feed_guarded()?,
+                    ))
+                } else {
+                    Some(PartialFeeder::Unguarded(
+                        corpus
+                            .stream(seed, config.batch, config.context, workers)?
+                            .feed()?,
+                    ))
+                }
+            }
             None => None,
         };
-        let pipe_cfg = pipe_cfg_opt.as_ref().unwrap();
         if let Some(gate) = opts.start_gate.as_ref() {
             tokio::select! {
                 biased;
@@ -886,16 +1002,17 @@ async fn run_partial<M: ModelSpec>(
             }
             if opts.min_stage_peers > 0 {
                 let peer_dl = tokio::time::Instant::now() + config.startup_timeout;
-                let mut watch = session.subscribe_changes();
+                let sess_ref = session.as_ref().unwrap();
+                let mut watch = sess_ref.subscribe_changes();
                 let res = tokio::time::timeout_at(peer_dl, async {
                     loop {
                         watch.mark_unchanged();
                         ensure!(!stop.is_cancelled(), "mixed stage discovery cancelled");
                         ensure!(
-                            session.health() != StageHealth::Failed,
+                            sess_ref.health() != StageHealth::Failed,
                             "stage {stage_id} discovery failed terminally during mixed startup"
                         );
-                        let rem = session.remotes();
+                        let rem = sess_ref.remotes();
                         if rem.ids.len() + rem.observers.len() >= opts.min_stage_peers {
                             return Ok(());
                         }
@@ -919,13 +1036,30 @@ async fn run_partial<M: ModelSpec>(
             }
         }
         no_progress_deadline = tokio::time::Instant::now() + no_progress_budget;
+        let recovery_cfg = safety.effective_recovery();
+        // P0-06: Only inherit unqualified startup peer trust (never a single-image snapshot_id pin!).
+        let inherited_obs_peer = train
+            .bootstrap_from_observer
+            .as_ref()
+            .filter(|b| b.snapshot_id.is_none())
+            .map(|b| b.peer);
+        let mut queued_recovery: Option<(RecoveryAction, SpikeReason, u64)> = None;
+        let mut handled_recovery_gen: u64 = 0;
+        let mut driver_recovery_rx = owner.shared().recovery_watch();
+        driver_recovery_rx.borrow_and_update();
 
         loop {
             owner.shared().check_health()?;
-            coordinator.check_terminal_health()?;
-            coordinator.launch_due(sparta_threshold, false)?;
+            coordinator.as_ref().unwrap().check_terminal_health()?;
+            coordinator
+                .as_mut()
+                .unwrap()
+                .launch_due(sparta_threshold, false)?;
 
-            // Reconcile any buffered authoritative owner terminal events (P0-6, P0-8).
+            // Reconcile any buffered authoritative owner terminal events (P0-6, P0-8) and
+            // detect guarded Tier 2 / Tier 3 / FailClosed escalations (ADR 011 §9).
+            let mut pending_recovery: Option<(RecoveryAction, SpikeReason, u64)> =
+                queued_recovery.take();
             while let Ok(ev) = terminal_rx.try_recv() {
                 match ev {
                     OwnerTerminalEvent::Committed {
@@ -946,6 +1080,362 @@ async fn run_partial<M: ModelSpec>(
                     OwnerTerminalEvent::Poisoned { reason } => {
                         bail!("fatal owner poison: {reason}");
                     }
+                    OwnerTerminalEvent::RecoveryNeeded {
+                        action,
+                        reason,
+                        recovery_generation,
+                    } => {
+                        // P0-10: Ignore stale/duplicate Tier 3 notices from an already-handled
+                        // recovery generation so parked applies never double-charge after heal!
+                        if matches!(action, RecoveryAction::EnterHealMode)
+                            && recovery_generation > 0
+                            && recovery_generation <= handled_recovery_gen
+                        {
+                            continue;
+                        }
+                        pending_recovery = Some((action, reason, recovery_generation));
+                    }
+                }
+            }
+
+            if let Some((mut action, reason, event_rec_gen)) = pending_recovery {
+                if matches!(action, RecoveryAction::EnterHealMode)
+                    && event_rec_gen > 0
+                    && event_rec_gen <= handled_recovery_gen
+                {
+                    continue;
+                }
+                // Handle Tier 2 reset -> optional Tier 3 escalation -> or direct Tier 3 / FailClosed.
+                if matches!(action, RecoveryAction::ResetOptimizer) {
+                    report(Progress::RecoveryStarted {
+                        peer: Some(peer_id),
+                        tier: 2,
+                        recovery_generation: 0,
+                        reason: super::safety::spike_reason_code(reason),
+                        recoveries_used: 0,
+                        max_recoveries: recovery_cfg.max_recoveries,
+                    });
+                    match owner.reset_optimizer().await? {
+                        ResetOptimizerOutcome::Reset {
+                            optimizer_generation,
+                            effective_lr,
+                            ..
+                        } => {
+                            let st = owner.shared().barrier_scoped().await?;
+                            let ov = match st {
+                                HostedStamp::One { owner_version, .. } => owner_version,
+                                HostedStamp::Full(im) => im.owner_version,
+                            };
+                            report(Progress::RecoveryCompleted {
+                                peer: Some(peer_id),
+                                recovery_generation: 0,
+                                source: RecoverySource::OptimizerReset,
+                                owner_version: ov,
+                                optimizer_generation,
+                                effective_lr,
+                            });
+                            continue;
+                        }
+                        ResetOptimizerOutcome::EscalatedUnsafe {
+                            action: next_action,
+                            ..
+                        } => {
+                            action = next_action;
+                        }
+                    }
+                }
+                if matches!(action, RecoveryAction::FailClosed) {
+                    let _ = owner.fail_recovery().await;
+                    report(Progress::RecoveryFailed {
+                        peer: Some(peer_id),
+                        recovery_generation: 0,
+                        recoveries_used: recovery_cfg.max_recoveries,
+                        cause: RecoveryFailureCode::BudgetExhausted,
+                    });
+                    bail!(
+                        "partial stage {stage_id} failed closed: recovery budget exhausted ({reason:?})"
+                    );
+                }
+                if matches!(action, RecoveryAction::EnterHealMode) {
+                    // P0-13: Cooperatively cancel and reconcile any in-flight driver attempt
+                    // BEFORE entering Tier 3 so post-Commit success or uncertainty is NEVER
+                    // discarded; if reconciliation still times out, abort + join + FAIL CLOSED
+                    // instead of detaching the driver task!
+                    if let Some(tok) = active_driver_cancel.take() {
+                        tok.cancel();
+                    }
+                    if let Some(mut h) = active_driver_task.take() {
+                        match timeout(opts.timeout + Duration::from_secs(5), &mut h).await {
+                            Ok(Ok(Ok(rep))) => {
+                                driver_holds_permit = false;
+                                if rep.prepared_reached {
+                                    prepared_attempts += 1;
+                                }
+                                if rep.local_updated {
+                                    reported_commits += 1;
+                                    completed_steps =
+                                        authoritative_commits.max(reported_commits) as usize;
+                                }
+                                if rep.commit_unknown || !rep.applied_delivered {
+                                    unknown_decisions += 1;
+                                }
+                                forward_bytes += rep.forward_bytes;
+                                backward_bytes += rep.backward_bytes;
+                                emit_attempt_terminal(&report, peer_id, &rep, false);
+                            }
+                            Ok(Ok(Err(DriveAttemptError::Uncertain { report: rep, .. }))) => {
+                                driver_holds_permit = false;
+                                unknown_decisions += 1;
+                                if rep.prepared_reached {
+                                    prepared_attempts += 1;
+                                }
+                                forward_bytes += rep.forward_bytes;
+                                backward_bytes += rep.backward_bytes;
+                                emit_attempt_terminal(&report, peer_id, &rep, false);
+                            }
+                            Ok(Ok(Err(DriveAttemptError::GuardRejected { report: grej }))) => {
+                                if driver_holds_permit {
+                                    if let Some(gate) = opts.attempt_gate.as_ref() {
+                                        gate.add_permits(1);
+                                    }
+                                    driver_holds_permit = false;
+                                }
+                                let rejected_batch = pending_batch.take();
+                                let violation =
+                                    guard_rejection_to_violation(&grej, completed_steps);
+                                let seq_id = next_attempt_seq.saturating_sub(1);
+                                emit_step_rejected_events(
+                                    &report,
+                                    Some(peer_id),
+                                    identity.plan.run_id,
+                                    Some(grej.stage),
+                                    seq_id,
+                                    completed_steps as u64,
+                                    &violation,
+                                    grej.mean_loss,
+                                    grej.global_grad_norm,
+                                    grej.component_name.clone(),
+                                    grej.consecutive_rejections,
+                                    grej.recovery_tier,
+                                    rejected_batch.as_ref().and_then(|(b, f)| {
+                                        f.as_deref()
+                                            .or_else(|| {
+                                                qstate.as_ref().map(|qs| qs.current_filter().as_ref())
+                                            })
+                                            .map(|flt| (b.provenance(), flt))
+                                    }),
+                                );
+                                if let (Some((b, _)), Some(qs), Some(cidx)) = (
+                                    rejected_batch.as_ref(),
+                                    qstate.as_mut(),
+                                    corpus_index.as_ref(),
+                                ) {
+                                    let rej_health = if grej.local_healthy {
+                                        super::recovery::WorkerHealth::Healthy
+                                    } else {
+                                        super::recovery::WorkerHealth::Stabilizing
+                                    };
+                                    if let Some(qev) = qs.on_rejected_batch(
+                                        &violation,
+                                        rej_health,
+                                        grej.local_origin,
+                                        seq_id,
+                                        b.provenance(),
+                                        last_observed_nonempty,
+                                        cidx,
+                                        Some(&transport),
+                                    ) {
+                                        report(qev);
+                                    }
+                                }
+                                aborts += 1;
+                            }
+                            Ok(Ok(Err(DriveAttemptError::Aborted(_)))) => {
+                                if driver_holds_permit {
+                                    if let Some(gate) = opts.attempt_gate.as_ref() {
+                                        gate.add_permits(1);
+                                    }
+                                    driver_holds_permit = false;
+                                }
+                                aborts += 1;
+                            }
+                            Err(_) => {
+                                // P0-13: Never detach an unreconciled driver task! Abort, await
+                                // termination, and fail closed so post-Commit uncertainty is never lost.
+                                h.abort();
+                                let _ = h.await;
+                                driver_holds_permit = false;
+                                unknown_decisions += 1;
+                                let _ = owner.fail_recovery().await;
+                                report(Progress::RecoveryFailed {
+                                    peer: Some(peer_id),
+                                    recovery_generation: event_rec_gen,
+                                    recoveries_used: recovery_cfg.max_recoveries,
+                                    cause: RecoveryFailureCode::DeadlineElapsed,
+                                });
+                                bail!(
+                                    "partial driver failed to reconcile in-flight attempt before Tier 3 recovery"
+                                );
+                            }
+                            Ok(Err(join_err)) => {
+                                driver_holds_permit = false;
+                                unknown_decisions += 1;
+                                let _ = owner.fail_recovery().await;
+                                bail!(
+                                    "partial driver task panicked during Tier 3 reconciliation: {join_err}"
+                                );
+                            }
+                        }
+                    }
+                    pending_batch = None;
+                    // P0-08: Briefly drain active RPC handlers so any in-flight `GuardRejected`
+                    // reply flushes cleanly to the upstream peer before closing the service!
+                    if let Some(svc) = service.take() {
+                        svc.drain_and_close(Duration::from_secs(1)).await;
+                    }
+                    if let Some(pub_h) = publisher.take() {
+                        pub_h.close().await;
+                    }
+                    let discarded_credit = session
+                        .as_ref()
+                        .map_or(0, |s| s.control().progress().since_sync_tokens);
+                    if let Some(mut old_coord) = coordinator.take() {
+                        old_coord.abort_and_reap().await;
+                        let old_sessions = old_coord.close().await;
+                        session = None;
+                        for s in old_sessions {
+                            if let Ok(stage) = Arc::try_unwrap(s) {
+                                let _ = stage.close().await;
+                            }
+                        }
+                    }
+                    let (rec_gen, old_ov, old_stamps) = owner.begin_recovery(reason).await?;
+                    handled_recovery_gen = handled_recovery_gen.max(rec_gen);
+                    // P0-05: Key baseline_rounds by exact global StageId!
+                    let baseline_rounds: std::collections::BTreeMap<StageId, u64> = old_stamps
+                        .iter()
+                        .map(|s| (s.stage_id, s.stage_round))
+                        .collect();
+                    report(Progress::RecoveryStarted {
+                        peer: Some(peer_id),
+                        tier: 3,
+                        recovery_generation: rec_gen,
+                        reason: super::safety::spike_reason_code(reason),
+                        recoveries_used: rec_gen.min(u64::from(u32::MAX)) as u32,
+                        max_recoveries: recovery_cfg.max_recoveries,
+                    });
+                    let heal_res = run_clustered_tier3_healing(
+                        &transport,
+                        &identity,
+                        RecoveryTarget::Partial {
+                            owner: &owner,
+                            stage_id,
+                        },
+                        old_ov,
+                        rec_gen,
+                        &baseline_rounds,
+                        &recovery_cfg,
+                        safety.recovery_observer.as_ref(),
+                        inherited_obs_peer,
+                        config.bandwidth_mbps,
+                        config.wire_precision,
+                        discarded_credit,
+                        &stop,
+                        &report,
+                    )
+                    .await;
+                    let healed = match heal_res {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            let _ = owner.fail_recovery().await;
+                            report(Progress::RecoveryFailed {
+                                peer: Some(peer_id),
+                                recovery_generation: rec_gen,
+                                recoveries_used: rec_gen.min(u64::from(u32::MAX)) as u32,
+                                cause: err.code,
+                            });
+                            return Err(err.error);
+                        }
+                    };
+                    // Rejoin normal stage-k SPARTA session, rebuild coordinator, re-register fresh
+                    // pipeline service + publisher with incremented service_epoch (ADR 011 §9.11)!
+                    let st_round = healed
+                        .stamp
+                        .stages
+                        .iter()
+                        .find(|s| s.stage_id == stage_id)
+                        .map_or(0, |s| s.stage_round);
+                    let mut init = LocalProgress::trainer(config.bandwidth_mbps);
+                    init.stage_round = st_round;
+                    init.closed_round = st_round;
+                    let new_sess = Arc::new(
+                        transport
+                            .join_stage(identity.plan.run_id, stage_id, init)
+                            .await?,
+                    );
+                    new_sess.wait_ready(config.startup_timeout).await?;
+                    let (new_coord, new_changes) = MultiStageCoordinator::new(
+                        vec![(new_sess.clone(), binding)],
+                        owner.shared(),
+                        codec,
+                        limits,
+                    )?;
+                    owner.shared().set_controls(new_coord.controls()).await?;
+                    let new_epoch = transport.next_pipeline_service_epoch()?;
+                    let new_pipe_cfg = PipelineConfig::new(
+                        identity.plan.run_id,
+                        identity.pipeline.clone(),
+                        limits,
+                        u16::try_from(config.batch)?,
+                        u32::try_from(config.context)?,
+                        vocab_size,
+                        ContactRole::Partial(stage_id),
+                        new_epoch,
+                        opts.max_inflight_microbatches,
+                        opts.max_activation_bytes,
+                        opts.timeout,
+                    )?
+                    .with_stage_generation(new_sess.generation())
+                    .with_guarded(guarded);
+                    if !is_driver {
+                        service = Some(transport.register_pipeline_service(
+                            new_pipe_cfg.clone(),
+                            owner_port.clone(),
+                            shared_state.clone(),
+                            Some(worker_report_tx.clone()),
+                            &stop,
+                        )?);
+                    }
+                    publisher = Some(
+                        PipelinePublisher::start(
+                            transport.clone(),
+                            &identity,
+                            ContactRole::Partial(stage_id),
+                            false,
+                            new_epoch,
+                            opts.max_inflight_microbatches,
+                            opts.max_activation_bytes,
+                        )
+                        .await?,
+                    );
+                    pipe_cfg_opt = Some(new_pipe_cfg);
+                    session = Some(new_sess);
+                    coordinator = Some(new_coord);
+                    stage_changes = new_changes;
+                    stage_changes_open = true;
+                    no_progress_deadline = tokio::time::Instant::now() + no_progress_budget;
+                    // P1-10: Reopen owner publication fence ONLY after sessions, coordinator,
+                    // controls, service, and publisher are completely live!
+                    let final_lr = owner.finish_recovery(rec_gen).await?;
+                    report(Progress::RecoveryCompleted {
+                        peer: Some(peer_id),
+                        recovery_generation: rec_gen,
+                        source: healed.source,
+                        owner_version: healed.stamp.owner_version,
+                        optimizer_generation: healed.optimizer_generation,
+                        effective_lr: final_lr,
+                    });
+                    continue;
                 }
             }
 
@@ -973,7 +1463,7 @@ async fn run_partial<M: ModelSpec>(
             if is_driver
                 && completed_steps < target_steps
                 && active_driver_task.is_none()
-                && let Some(batch_arc) = pending_batch.as_ref()
+                && let Some((batch_arc, _)) = pending_batch.as_ref()
                 && tokio::time::Instant::now() >= retry_after
             {
                 let has_route = !pipe_net.routes(identity.plan.run_id, 1).is_empty();
@@ -982,6 +1472,7 @@ async fn run_partial<M: ModelSpec>(
                         Some(gate) => match gate.try_acquire() {
                             Ok(permit) => {
                                 permit.forget();
+                                driver_holds_permit = true;
                                 true
                             }
                             Err(_) => false,
@@ -1000,10 +1491,11 @@ async fn run_partial<M: ModelSpec>(
                             .context("driver attempt sequence overflow")?;
                         total_attempts += 1;
                         let net_c = pipe_net.clone();
-                        let cfg_c = pipe_cfg.clone();
+                        let cfg_c = pipe_cfg_opt.as_ref().unwrap().clone();
                         let port_c = owner_port.clone();
                         let sh_c = shared_state.clone();
                         let stop_c = driver_attempt_stop.child_token();
+                        active_driver_cancel = Some(stop_c.clone());
                         let batch_u16 = config.batch as u16;
                         let ctx_u32 = config.context as u32;
                         let w_offer = opts.max_inflight_microbatches;
@@ -1066,6 +1558,18 @@ async fn run_partial<M: ModelSpec>(
                         Some(OwnerTerminalEvent::Poisoned { reason }) => {
                             bail!("fatal owner poison: {reason}");
                         }
+                        Some(OwnerTerminalEvent::RecoveryNeeded {
+                            action,
+                            reason,
+                            recovery_generation,
+                        }) => {
+                            if !(matches!(action, RecoveryAction::EnterHealMode)
+                                && recovery_generation > 0
+                                && recovery_generation <= handled_recovery_gen)
+                            {
+                                queued_recovery = Some((action, reason, recovery_generation));
+                            }
+                        }
                         None => bail!("partial owner terminal channel closed unexpectedly"),
                     }
                 }
@@ -1079,11 +1583,39 @@ async fn run_partial<M: ModelSpec>(
                     && active_driver_task.is_none()
                     && pending_batch.is_some()
                     && opts.attempt_gate.as_ref().is_some_and(|g| g.available_permits() == 0) => {}
-                // P2-8: Fetch next driver HostBatch inside select! so cancellation & coordinator stay responsive.
-                b = async { feeder.as_mut().unwrap().next().await }, if is_driver && pending_batch.is_none() && feeder.is_some() => {
-                    pending_batch = Some(Arc::new(b?));
+                // P1-02: Refresh quarantine filter proactively when org votes or bans change!
+                Ok(()) = qwatch.changed(), if is_driver && guarded => {
+                    qwatch.borrow_and_update();
+                    if let (Some(qs), Some(cidx)) = (qstate.as_mut(), corpus_index.as_ref())
+                        && let Some(ev) = qs.refresh_filter(last_observed_nonempty, cidx, Some(&transport))
+                    {
+                        report(ev);
+                    }
                 }
-                res = coordinator.next_completion(), if coordinator.has_pending() => {
+                // P2-8 + P1-01/P1-02: Refresh filter BEFORE fetching next driver HostBatch and
+                // retain its exact admitted DocumentFilter alongside the batch!
+                b = async {
+                    match feeder.as_mut().unwrap() {
+                        PartialFeeder::Unguarded(f) => f.next().await.map(|b| (b, 0u64, None)),
+                        PartialFeeder::Guarded(gf) => {
+                            let filter = qstate.as_ref().unwrap().current_filter().clone();
+                            gf.next(filter).await.map(|(b, n, f)| (b, n, Some(f)))
+                        }
+                    }
+                }, if is_driver && pending_batch.is_none() && feeder.is_some() => {
+                    let (batch, obs_ne, admitted_filter) = b?;
+                    last_observed_nonempty = last_observed_nonempty.max(obs_ne);
+                    // High P1-3: Refresh quarantine filter as observed usable docs grow so
+                    // quorum exclusions activate promptly once anti-starvation headroom opens!
+                    if let (Some(qs), Some(cidx)) = (qstate.as_mut(), corpus_index.as_ref())
+                        && let Some(ev) = qs.refresh_filter(last_observed_nonempty, cidx, Some(&transport))
+                    {
+                        report(ev);
+                    }
+                    pending_batch = Some((Arc::new(batch), admitted_filter));
+                }
+                res = async { coordinator.as_mut().unwrap().next_completion().await },
+                    if coordinator.as_ref().is_some_and(|c| c.has_pending()) => {
                     if let Some(ev) = res? {
                         report(ev);
                     }
@@ -1095,9 +1627,11 @@ async fn run_partial<M: ModelSpec>(
                 }
                 res = async { active_driver_task.as_mut().unwrap().await }, if active_driver_task.is_some() => {
                     active_driver_task = None;
+                    active_driver_cancel = None;
                     let attempt_res = res.context("driver attempt task panicked")?;
                     match attempt_res {
                         Ok(rep) => {
+                            driver_holds_permit = false;
                             pending_batch = None;
                             if rep.prepared_reached {
                                 prepared_attempts += 1;
@@ -1142,6 +1676,7 @@ async fn run_partial<M: ModelSpec>(
                             }
                         }
                         Err(DriveAttemptError::Uncertain { report: rep, .. }) => {
+                            driver_holds_permit = false;
                             // P0-6: Typed post-Commit uncertainty ALWAYS increments unknown_decisions
                             // and emits terminal evidence; NEVER replays batch!
                             unknown_decisions += 1;
@@ -1154,12 +1689,155 @@ async fn run_partial<M: ModelSpec>(
                             emit_attempt_terminal(&report, peer_id, &rep, false);
                             retry_after = tokio::time::Instant::now() + Duration::from_millis(100);
                         }
-                        Err(DriveAttemptError::Aborted(err)) => {
-                            if let Some(gate) = opts.attempt_gate.as_ref() {
-                                gate.add_permits(1);
+                        Err(DriveAttemptError::GuardRejected { report: grej }) => {
+                            // ADR 011 §8.8 + P1-06: Clear pending_batch, restore attempt gate permit,
+                            // emit full provenance diagnostics + quarantine update (ONLY publishing
+                            // org votes when `grej.local_origin == true` — P0-09!), do NOT count step!
+                            if driver_holds_permit {
+                                if let Some(gate) = opts.attempt_gate.as_ref() {
+                                    gate.add_permits(1);
+                                }
+                                driver_holds_permit = false;
                             }
                             aborts += 1;
-                            if !err.to_string().contains("no_route")
+                            let rejected_batch = pending_batch.take();
+                            let violation = guard_rejection_to_violation(&grej, completed_steps);
+                            let seq_id = next_attempt_seq.saturating_sub(1);
+                            emit_step_rejected_events(
+                                &report,
+                                Some(peer_id),
+                                identity.plan.run_id,
+                                Some(grej.stage),
+                                seq_id,
+                                completed_steps as u64,
+                                &violation,
+                                grej.mean_loss,
+                                grej.global_grad_norm,
+                                grej.component_name.clone(),
+                                grej.consecutive_rejections,
+                                grej.recovery_tier,
+                                rejected_batch.as_ref().and_then(|(b, f)| {
+                                    f.as_deref()
+                                        .or_else(|| qstate.as_ref().map(|qs| qs.current_filter().as_ref()))
+                                        .map(|flt| (b.provenance(), flt))
+                                }),
+                            );
+                            if let (Some((b, _)), Some(qs), Some(cidx)) = (
+                                rejected_batch.as_ref(),
+                                qstate.as_mut(),
+                                corpus_index.as_ref(),
+                            ) {
+                                // P0-09: Supply real local worker health (not hardcoded Healthy)
+                                // so Stabilizing workers never cast organization quarantine votes!
+                                let rej_health = if grej.local_healthy {
+                                    super::recovery::WorkerHealth::Healthy
+                                } else {
+                                    super::recovery::WorkerHealth::Stabilizing
+                                };
+                                if let Some(qev) = qs.on_rejected_batch(
+                                    &violation,
+                                    rej_health,
+                                    grej.local_origin,
+                                    seq_id,
+                                    b.provenance(),
+                                    last_observed_nonempty,
+                                    cidx,
+                                    Some(&transport),
+                                ) {
+                                    report(qev);
+                                }
+                            }
+                            // P0-08 / P0-09 / High P1-1: Drive local Tier 2 / Tier 3 / FailClosed
+                            // strictly AFTER emitting rejection telemetry and quarantine so
+                            // rejection provenance and health-gated publication never race!
+                            driver_recovery_rx.borrow_and_update();
+                            if grej.local_origin {
+                                if grej.fail_closed {
+                                    queued_recovery =
+                                        Some((RecoveryAction::FailClosed, violation.reason, 0));
+                                } else if grej.recovery_tier == 3 {
+                                    queued_recovery = Some((
+                                        RecoveryAction::EnterHealMode,
+                                        violation.reason,
+                                        handled_recovery_gen.saturating_add(1),
+                                    ));
+                                } else if grej.recovery_tier == 2 {
+                                    queued_recovery =
+                                        Some((RecoveryAction::ResetOptimizer, violation.reason, 0));
+                                }
+                            }
+                            retry_after = tokio::time::Instant::now() + Duration::from_millis(50);
+                        }
+                        Err(DriveAttemptError::Aborted(err)) => {
+                            if driver_holds_permit {
+                                if let Some(gate) = opts.attempt_gate.as_ref() {
+                                    gate.add_permits(1);
+                                }
+                                driver_holds_permit = false;
+                            }
+                            aborts += 1;
+                            // High P1-1: Synchronize with the FIFO owner actor (`barrier_scoped`)
+                            // to establish happens-before ordering for any in-flight `CheckGuardStep`
+                            // that raced the RPC deadline, then reconcile `driver_recovery_rx` so
+                            // rejection provenance and Tier 2/3/FailClosed recovery are never lost!
+                            if guarded {
+                                let _ = owner.shared().barrier_scoped().await;
+                            }
+                            if driver_recovery_rx.has_changed().unwrap_or(false)
+                                && let Some(notice) = *driver_recovery_rx.borrow_and_update()
+                                && !(matches!(notice.action, RecoveryAction::EnterHealMode)
+                                    && notice.recovery_generation > 0
+                                    && notice.recovery_generation <= handled_recovery_gen)
+                            {
+                                let rejected_batch = pending_batch.take();
+                                let violation = GuardViolation {
+                                    reason: notice.reason,
+                                    source: SpikeSource::GlobalGradNorm,
+                                    stage: Some(stage_id),
+                                    component: None,
+                                    observed: None,
+                                    non_finite: None,
+                                    median: None,
+                                    mad: None,
+                                    threshold: None,
+                                    accepted_samples: completed_steps,
+                                    existing_weights_unsafe: false,
+                                };
+                                let seq_id = next_attempt_seq.saturating_sub(1);
+                                let tier = match notice.action {
+                                    RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                                    RecoveryAction::ResetOptimizer => 2,
+                                    RecoveryAction::EnterHealMode | RecoveryAction::FailClosed => 3,
+                                };
+                                emit_step_rejected_events(
+                                    &report,
+                                    Some(peer_id),
+                                    identity.plan.run_id,
+                                    Some(stage_id),
+                                    seq_id,
+                                    completed_steps as u64,
+                                    &violation,
+                                    None,
+                                    None,
+                                    None,
+                                    0,
+                                    tier,
+                                    rejected_batch.as_ref().and_then(|(b, f)| {
+                                        f.as_deref()
+                                            .or_else(|| {
+                                                qstate
+                                                    .as_ref()
+                                                    .map(|qs| qs.current_filter().as_ref())
+                                            })
+                                            .map(|flt| (b.provenance(), flt))
+                                    }),
+                                );
+                                queued_recovery = Some((
+                                    notice.action,
+                                    notice.reason,
+                                    notice.recovery_generation,
+                                ));
+                            } else if !err.to_string().contains("no_route")
                                 && !err.to_string().contains("Busy")
                             {
                                 pending_batch = None;
@@ -1274,7 +1952,9 @@ async fn run_partial<M: ModelSpec>(
                 backward_bytes += rep.backward_bytes;
                 emit_attempt_terminal(&report, peer_id, &rep, false);
             }
-            Ok(Err(DriveAttemptError::Aborted(_))) | Err(_) => {
+            Ok(Err(DriveAttemptError::GuardRejected { .. }))
+            | Ok(Err(DriveAttemptError::Aborted(_)))
+            | Err(_) => {
                 aborts += 1;
             }
         }
@@ -1313,6 +1993,7 @@ async fn run_partial<M: ModelSpec>(
             OwnerTerminalEvent::Poisoned { reason } => {
                 fatal_poison.get_or_insert_with(|| anyhow::anyhow!("fatal owner poison: {reason}"));
             }
+            OwnerTerminalEvent::RecoveryNeeded { .. } => {}
         }
     }
     while let Ok(rep) = worker_report_rx.try_recv() {
@@ -1383,32 +2064,34 @@ async fn run_partial<M: ModelSpec>(
     // 2. Final SPARTA drain (P2-8): drain existing busy stages FIRST, then on normal non-leave_at
     //    completion launch one final eligible drain round and drain again; check inner errors!
     let mut drain_err: Option<anyhow::Error> = None;
-    if run_res.is_ok() && owner_healthy && !stop.is_cancelled() {
-        let drain_budget = Duration::from_secs(30).min(config.timeout);
-        match timeout(drain_budget, coordinator.drain(&report)).await {
-            Ok(Ok(())) => {
-                if !retired_via_leave_at {
-                    if let Err(e) = coordinator.launch_due(sparta_threshold, true) {
-                        drain_err = Some(e);
-                    } else {
-                        match timeout(drain_budget, coordinator.drain(&report)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => drain_err = Some(e),
-                            Err(_) => coordinator.abort_and_reap().await,
+    let mut stage_sparta = (0, 0, 0, 0, 0);
+    let mut sessions = Vec::new();
+    if let Some(mut coord) = coordinator.take() {
+        if run_res.is_ok() && owner_healthy && !stop.is_cancelled() {
+            let drain_budget = Duration::from_secs(30).min(config.timeout);
+            match timeout(drain_budget, coord.drain(&report)).await {
+                Ok(Ok(())) => {
+                    if !retired_via_leave_at {
+                        if let Err(e) = coord.launch_due(sparta_threshold, true) {
+                            drain_err = Some(e);
+                        } else {
+                            match timeout(drain_budget, coord.drain(&report)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => drain_err = Some(e),
+                                Err(_) => coord.abort_and_reap().await,
+                            }
                         }
                     }
                 }
+                Ok(Err(e)) => drain_err = Some(e),
+                Err(_) => coord.abort_and_reap().await,
             }
-            Ok(Err(e)) => drain_err = Some(e),
-            Err(_) => coordinator.abort_and_reap().await,
+        } else {
+            coord.abort_and_reap().await;
         }
-    } else {
-        coordinator.abort_and_reap().await;
+        stage_sparta = coord.stage_counters(stage_id).unwrap_or((0, 0, 0, 0, 0));
+        sessions = coord.close().await;
     }
-    let stage_sparta = coordinator
-        .stage_counters(stage_id)
-        .unwrap_or((0, 0, 0, 0, 0));
-    let sessions = coordinator.close().await;
 
     // 3. Emit final health & PartialReport (with REAL coordinator stats, P2-8) and save checkpoint
     //    ONLY when healthy (P0-8).
@@ -1439,7 +2122,9 @@ async fn run_partial<M: ModelSpec>(
                 owner_version,
                 stage,
             }) => {
-                let credit = session.control().progress().since_sync_tokens;
+                let credit = session
+                    .as_ref()
+                    .map_or(0, |s| s.control().progress().since_sync_tokens);
                 let mean_loss = (loss_count > 0).then_some(loss_sum / (loss_count as f64));
                 report(Progress::PartialReport {
                     peer: peer_hex.clone(),
@@ -1580,14 +2265,17 @@ fn should_lead_stage0_fallback(
     ) == Some(local_peer)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_full_fallback<M: ModelSpec>(
     config: TrainingConfig,
     model: M,
     train: TrainOptions,
     opts: PipelineOptions,
+    safety: TrainingSafetyOptions,
     stop: CancellationToken,
     report: impl Fn(Progress),
 ) -> Result<()> {
+    let guarded = safety.is_guarded();
     let vocab_size = model.metadata()?.tokens.vocab_size;
     let limits = RoundLimits::new(config.timeout)?;
     let writer_grace = opts
@@ -1602,12 +2290,13 @@ async fn run_full_fallback<M: ModelSpec>(
         max_committed_steps: None,
     };
     // P0-1 + P0-3 + P2-7: Pass imported plan, full WorkerLimits, and assigned worker_index!
-    let (owner, prepared, owner_thread) = ModelOwner::start_trainer_with_fallback(
+    let (owner, prepared, owner_thread) = ModelOwner::start_trainer_with_safety(
         model,
         config.clone(),
         opts.worker_index,
         opts.plan.clone(),
         Some((opts.fallback_replica_bytes, fb_worker_limits)),
+        safety.clone(),
     )
     .await?;
     let mut health_rx = owner.shared().health_watch();
@@ -1645,8 +2334,14 @@ async fn run_full_fallback<M: ModelSpec>(
     let mut coordinator: Option<MultiStageCoordinator> = None;
     let mut service = None;
     let mut publisher: Option<PipelinePublisher> = None;
-    let mut feeder = None;
+    let mut feeder: Option<PartialFeeder> = None;
     let mut stage0_fb_feeder = None;
+    let mut qstate: Option<QuarantineFilterState> = None;
+    let mut corpus_index: Option<crate::data::CorpusIndex> = None;
+    let mut qwatch = transport.quarantine_watch();
+    let mut qwatch_open = guarded && safety.quarantine.quarantine_quorum > 0;
+    let mut attempt_seq: u64 = 0;
+    let mut last_observed_nonempty: u64 = 0;
 
     let target_steps = config.leave_at.unwrap_or(config.steps);
     let tokens_per_step = (config.batch as u64) * (config.context as u64);
@@ -1744,7 +2439,8 @@ async fn run_full_fallback<M: ModelSpec>(
             opts.max_inflight_microbatches,
             opts.max_activation_bytes,
             opts.timeout,
-        )?;
+        )?
+        .with_guarded(guarded);
         service = Some(transport.register_pipeline_service(
             pipe_cfg.clone(),
             owner_port.clone(),
@@ -1799,12 +2495,31 @@ async fn run_full_fallback<M: ModelSpec>(
             .map(usize::from)
             .unwrap_or(2)
             .clamp(1, 4);
-        feeder = Some(
-            prepared
-                .corpus
-                .stream(seed, config.batch, config.context, workers)?
-                .feed()?,
-        );
+        if guarded {
+            let idx = prepared.corpus.index().clone();
+            let cid = idx.corpus_id();
+            qstate = Some(QuarantineFilterState::new(&idx, safety.quarantine.clone()));
+            corpus_index = Some(idx);
+            feeder = Some(PartialFeeder::Guarded(
+                prepared
+                    .corpus
+                    .stream_filtered(
+                        seed,
+                        config.batch,
+                        config.context,
+                        workers,
+                        Arc::new(DocumentFilter::empty(cid)),
+                    )?
+                    .feed_guarded()?,
+            ));
+        } else {
+            feeder = Some(PartialFeeder::Unguarded(
+                prepared
+                    .corpus
+                    .stream(seed, config.batch, config.context, workers)?
+                    .feed()?,
+            ));
+        }
         // P1-23: Separate corpus stream for optional stage-0 fallback prefix initiation!
         stage0_fb_feeder = Some(
             prepared
@@ -1904,7 +2619,14 @@ async fn run_full_fallback<M: ModelSpec>(
                 }
             }
 
-            let batch = tokio::select! {
+            if let (Some(q), Some(idx)) = (qstate.as_mut(), corpus_index.as_ref())
+                && let Some(ev) =
+                    q.refresh_filter(last_observed_nonempty, idx, Some(&transport))
+            {
+                report(ev);
+            }
+
+            let (batch, observed_nonempty, admitted_filter) = tokio::select! {
                 _ = stop.cancelled() => break,
                 res = health_rx.changed() => {
                     match res {
@@ -1922,6 +2644,19 @@ async fn run_full_fallback<M: ModelSpec>(
                 maybe_stage = stage_changes.recv(), if stage_changes_open => {
                     if maybe_stage.is_none() {
                         stage_changes_open = false;
+                    }
+                    continue;
+                }
+                res = qwatch.changed(), if qwatch_open => {
+                    if res.is_ok() {
+                        if let (Some(q), Some(idx)) = (qstate.as_mut(), corpus_index.as_ref())
+                            && let Some(ev) =
+                                q.refresh_filter(last_observed_nonempty, idx, Some(&transport))
+                        {
+                            report(ev);
+                        }
+                    } else {
+                        qwatch_open = false;
                     }
                     continue;
                 }
@@ -1965,18 +2700,99 @@ async fn run_full_fallback<M: ModelSpec>(
                             fallback_bwd_bytes += rep.backward_bytes;
                             emit_attempt_terminal(&report, peer_id, &rep, true);
                         }
-                        Ok(Err(DriveAttemptError::Aborted(_))) | Err(_) => {
+                        Ok(Err(DriveAttemptError::GuardRejected { .. }))
+                        | Ok(Err(DriveAttemptError::Aborted(_)))
+                        | Err(_) => {
                             fallback_aborts += 1;
                         }
                     }
                     next_stage0_try = tokio::time::Instant::now() + Duration::from_millis(250);
                     continue;
                 }
-                b = feeder.as_mut().unwrap().next() => b?,
+                b = async {
+                    match feeder.as_mut().unwrap() {
+                        PartialFeeder::Unguarded(f) => f.next().await.map(|b| (b, 0u64, None)),
+                        PartialFeeder::Guarded(gf) => {
+                            let filter = qstate.as_ref().unwrap().current_filter().clone();
+                            gf.next(filter).await.map(|(b, n, f)| (b, n, Some(f)))
+                        }
+                    }
+                } => b?,
             };
 
+            last_observed_nonempty = last_observed_nonempty.max(observed_nonempty);
+            attempt_seq = attempt_seq.saturating_add(1);
             let next_step = completed_steps + 1;
-            let loss = owner.step(batch, next_step, tokens_per_step).await?;
+            let loss = if guarded {
+                let prov = batch.provenance().clone();
+                match owner.guarded_step(batch, tokens_per_step).await? {
+                    GuardedStepReport::Committed { mean_loss, .. } => mean_loss,
+                    GuardedStepReport::Rejected {
+                        violation,
+                        action,
+                        health,
+                        mean_loss,
+                        global_grad_norm,
+                        component_name,
+                        consecutive_rejections,
+                        ..
+                    } => {
+                        let tier = match action {
+                            RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                            RecoveryAction::ResetOptimizer => 2,
+                            RecoveryAction::EnterHealMode | RecoveryAction::FailClosed => 3,
+                        };
+                        if let (Some(q), Some(idx)) = (qstate.as_mut(), corpus_index.as_ref()) {
+                            let filter_ref = admitted_filter
+                                .as_deref()
+                                .unwrap_or_else(|| q.current_filter().as_ref());
+                            emit_step_rejected_events(
+                                &report,
+                                Some(peer_id),
+                                identity.plan.run_id,
+                                None,
+                                attempt_seq,
+                                completed_steps as u64,
+                                &violation,
+                                mean_loss,
+                                global_grad_norm,
+                                component_name,
+                                consecutive_rejections,
+                                tier,
+                                Some((&prov, filter_ref)),
+                            );
+                            if let Some(ev) = q.on_rejected_batch(
+                                &violation,
+                                health,
+                                true,
+                                attempt_seq,
+                                &prov,
+                                observed_nonempty,
+                                idx,
+                                Some(&transport),
+                            ) {
+                                report(ev);
+                            }
+                        }
+                        if matches!(
+                            action,
+                            RecoveryAction::EnterHealMode | RecoveryAction::FailClosed
+                        ) {
+                            let _ = owner.fail_recovery().await;
+                            bail!(
+                                "full fallback local weights failed guard ({action:?}, reason={:?})",
+                                violation.reason
+                            );
+                        }
+                        if matches!(action, RecoveryAction::ResetOptimizer) {
+                            let _ = owner.reset_optimizer().await?;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                owner.step(batch, next_step, tokens_per_step).await?
+            };
             completed_steps = next_step;
             step_loss_sum += loss;
             step_loss_count += 1;
@@ -2119,7 +2935,9 @@ async fn run_full_fallback<M: ModelSpec>(
                 fallback_bwd_bytes += rep.backward_bytes;
                 emit_attempt_terminal(&report, peer_id, &rep, true);
             }
-            Ok(Err(DriveAttemptError::Aborted(_))) | Err(_) => {
+            Ok(Err(DriveAttemptError::GuardRejected { .. }))
+            | Ok(Err(DriveAttemptError::Aborted(_)))
+            | Err(_) => {
                 fallback_aborts += 1;
             }
         }

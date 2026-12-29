@@ -44,6 +44,7 @@ use crate::{
         owner::AuthorizeCommit,
         stage_worker::{AttemptCancel, OwnedStageInput, WorkerMetrics},
     },
+    data::{CorpusId, DocumentCoordinate},
     models::spec::{Digest, ImageStamp, LoadScope, StageId},
     net::{
         protocol::{
@@ -59,14 +60,16 @@ use crate::{
                 DocOrder, ObserverDirectory, ObserverFact, ObserverRecordV1, encode_observer,
             },
             pipeline::{
-                Attempt, Control as PipelineControl, OpenBody as PipelineOpenBody, Summary,
-                sign_open, split_signature, verify_open_proof,
+                Attempt, Control as PipelineControl, OpenBody as PipelineOpenBody,
+                PIPELINE_GUARDED_ALPN, Summary, sign_open, split_signature,
+                verify_open_proof_version,
             },
             pipeline_directory::{
                 PipelineDirectory, PipelineFact, PipelineRecordV1, RoutePin, encode_pipeline_record,
             },
             pipeline_sentinel::PipelineSentinelMetrics,
             progress::{Event, LocalProgress, ProgressTable, StageProgress},
+            quarantine::{QuarantineTable, QuarantineVote},
             scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
             sentinel::{Accusation, SentinelConfig, SentinelGate, SentinelMode},
         },
@@ -595,6 +598,8 @@ struct SimEndpointState {
     org: Mutex<OrgStore<Accusation>>,
     ban_tx: watch::Sender<BTreeSet<PeerId>>,
     ledger: Mutex<SimLedgerStore>,
+    quarantine: Mutex<SimQuarantineStore>,
+    quarantine_tx: watch::Sender<u64>,
     directory: Mutex<ObserverDirectory>,
     directory_tx: watch::Sender<u64>,
     directory_rows: Mutex<BTreeMap<PeerId, (DocOrder, ObserverRecordV1)>>,
@@ -611,6 +616,20 @@ struct SimEndpointState {
     boundary_limits: Mutex<BoundaryLimits>,
     tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct SimQuarantineStore {
+    table: QuarantineTable,
+    votes: BTreeSet<QuarantineVote>,
+}
+
+impl SimQuarantineStore {
+    fn observe(&mut self, vote: QuarantineVote) -> bool {
+        let inserted = self.votes.insert(vote);
+        let changed = self.table.observe(vote).changed;
+        inserted || changed
+    }
 }
 
 #[derive(Default)]
@@ -908,6 +927,7 @@ impl FabricState {
                 svc.shared.lock().unwrap().on_peer_banned(banned);
             }
             node.cancel_pinned_attempts(&[banned]);
+            node.quarantine_tx.send_modify(|v| *v = v.wrapping_add(1));
             node.directory_tx.send_modify(|v| *v = v.wrapping_add(1));
             node.pipeline_route_tx
                 .send_modify(|v| *v = v.wrapping_add(1));
@@ -1022,8 +1042,31 @@ impl FabricState {
         }
     }
 
-    /// Replays per-node organization accusation, work-ledger, and observer-directory caches
-    /// across reachable live neighbors until a pass admits nothing.
+    fn deliver_quarantine_vote(&self, from: PeerId, vote: QuarantineVote) {
+        let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
+        let targets: Vec<Arc<SimEndpointState>> = self
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.id != from && !n.closed.load(SeqCst))
+            .cloned()
+            .collect();
+        for target in targets {
+            if self.is_partitioned(from, target.id)
+                || target.is_banned(&from)
+                || self.rng_gossip.lock().unwrap().chance(drop_rate)
+            {
+                continue;
+            }
+            if target.quarantine.lock().unwrap().observe(vote) {
+                target.quarantine_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        }
+    }
+
+    /// Replays per-node organization accusation, work-ledger, observer-directory, pipeline-directory,
+    /// and quarantine caches across reachable live neighbors until a pass admits nothing.
     fn replay_org_topic(&self) {
         let drop_rate = self.faults.lock().unwrap().gossip_drop_rate;
         let nodes: Vec<Arc<SimEndpointState>> = self
@@ -1066,11 +1109,20 @@ impl FabricState {
                     .values()
                     .cloned()
                     .collect();
+                let q_votes: Vec<QuarantineVote> = src
+                    .quarantine
+                    .lock()
+                    .unwrap()
+                    .votes
+                    .iter()
+                    .copied()
+                    .collect();
                 if cached.is_empty()
                     && receipts.is_empty()
                     && attestations.is_empty()
                     && obs_rows.is_empty()
                     && pipe_rows.is_empty()
+                    && q_votes.is_empty()
                 {
                     continue;
                 }
@@ -1114,6 +1166,14 @@ impl FabricState {
                         if !self.rng_gossip.lock().unwrap().chance(drop_rate)
                             && dst.observe_pipeline_row(*order, rec.clone(), mono_us)
                         {
+                            changed = true;
+                        }
+                    }
+                    for &vote in &q_votes {
+                        if !self.rng_gossip.lock().unwrap().chance(drop_rate)
+                            && dst.quarantine.lock().unwrap().observe(vote)
+                        {
+                            dst.quarantine_tx.send_modify(|v| *v = v.wrapping_add(1));
                             changed = true;
                         }
                     }
@@ -1449,6 +1509,7 @@ impl SimNetwork {
         let ep_budget = budget.0.shared_endpoint();
         let boundary_admission = ep_budget.bulk_admission().clone();
 
+        let (quarantine_tx, _) = watch::channel(0u64);
         let endpoint = Arc::new(SimEndpointState {
             id,
             secret_key,
@@ -1459,6 +1520,8 @@ impl SimNetwork {
             org: Mutex::new(OrgStore::new(id, sentinel.ban_quorum)),
             ban_tx,
             ledger: Mutex::default(),
+            quarantine: Mutex::default(),
+            quarantine_tx,
             directory: Mutex::new(ObserverDirectory::default()),
             directory_tx,
             directory_rows: Mutex::default(),
@@ -1722,6 +1785,38 @@ impl Organization for SimPeerNet {
             self.fabric
                 .deliver_attestation(self.endpoint.id, attestation);
         }
+    }
+}
+
+impl crate::net::transport::io::QuarantineOrg for SimPeerNet {
+    type QuarantineWatch = watch::Receiver<u64>;
+
+    fn quarantine_watch(&self) -> Self::QuarantineWatch {
+        self.endpoint.quarantine_tx.subscribe()
+    }
+
+    fn publish_quarantine_vote(&self, vote: QuarantineVote) -> Result<()> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
+        ensure!(vote.voter == self.endpoint.id, "quarantine voter mismatch");
+        if self.endpoint.quarantine.lock().unwrap().observe(vote) {
+            self.endpoint
+                .quarantine_tx
+                .send_modify(|v| *v = v.wrapping_add(1));
+        }
+        self.fabric.deliver_quarantine_vote(self.endpoint.id, vote);
+        Ok(())
+    }
+
+    fn quarantine_snapshot(
+        &self,
+        corpus: CorpusId,
+        quorum: usize,
+        limit: usize,
+    ) -> Vec<DocumentCoordinate> {
+        let local = self.endpoint.id;
+        let q = self.endpoint.quarantine.lock().unwrap();
+        q.table
+            .effective_rows(corpus, local, quorum, |p| self.endpoint.is_banned(p), limit)
     }
 }
 
@@ -2158,6 +2253,7 @@ impl SimStage {
                 self.stage.sentinel.clone(),
                 snapshot.clone(),
                 weight,
+                None,
             ) => r?,
         };
         ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
@@ -2300,6 +2396,45 @@ impl SimNode {
         if self.fabric.apply_accusation(&self.endpoint, &acc) {
             self.fabric.deliver_accusation(self.endpoint.id, acc);
         }
+    }
+
+    /// Publishes a quarantine vote authored by this simulated node and replicates it.
+    pub fn publish_quarantine_vote(&self, vote: QuarantineVote) -> Result<()> {
+        ensure!(!self.endpoint.closed.load(SeqCst), "sim node closed");
+        ensure!(vote.voter == self.endpoint.id, "quarantine voter mismatch");
+        if self.endpoint.quarantine.lock().unwrap().observe(vote) {
+            self.endpoint
+                .quarantine_tx
+                .send_modify(|v| *v = v.wrapping_add(1));
+        }
+        self.fabric.deliver_quarantine_vote(self.endpoint.id, vote);
+        Ok(())
+    }
+
+    /// Returns deterministically ordered remote quarantine exclusions for `corpus`.
+    pub fn quarantine_snapshot(
+        &self,
+        corpus: CorpusId,
+        quorum: usize,
+        limit: usize,
+    ) -> Vec<DocumentCoordinate> {
+        let local = self.endpoint.id;
+        let q = self.endpoint.quarantine.lock().unwrap();
+        q.table
+            .effective_rows(corpus, local, quorum, |p| self.endpoint.is_banned(p), limit)
+    }
+
+    /// Returns the number of eligible non-self non-banned votes for `(corpus, coord)`.
+    pub fn quarantine_vote_count(&self, corpus: CorpusId, coord: DocumentCoordinate) -> usize {
+        let local = self.endpoint.id;
+        let q = self.endpoint.quarantine.lock().unwrap();
+        q.table
+            .eligible_vote_count(corpus, coord, local, |p| self.endpoint.is_banned(p))
+    }
+
+    /// Returns a watch firing whenever quarantine votes or ban eligibility change on this node.
+    pub fn quarantine_watch(&self) -> watch::Receiver<u64> {
+        self.endpoint.quarantine_tx.subscribe()
     }
 
     /// Publishes an [`ObserverRecordV1`] into this node's simulated `iroh-docs` directory
@@ -2660,6 +2795,9 @@ impl SimNode {
                 error, ..
             })
             | Err(crate::net::transport::pipeline::DriveAttemptError::Aborted(error)) => Err(error),
+            Err(crate::net::transport::pipeline::DriveAttemptError::GuardRejected { report }) => {
+                bail!("guard_rejected: {report:?}")
+            }
         }
     }
 
@@ -2921,8 +3059,13 @@ impl PipelineNet for SimPipelineNet {
         sign_open(&self.invite_key(), body)
     }
 
-    fn check_open(&self, remote: PeerId, open: &PipelineControl) -> Result<Digest> {
-        verify_open_proof(&self.invite_key(), remote, self.endpoint.id, open)
+    fn check_open_version(
+        &self,
+        remote: PeerId,
+        open: &PipelineControl,
+        version: u8,
+    ) -> Result<Digest> {
+        verify_open_proof_version(&self.invite_key(), remote, self.endpoint.id, open, version)
     }
 
     fn check_pin(&self, pin: &RoutePin) -> bool {
@@ -3011,10 +3154,11 @@ impl PipelineNet for SimPipelineNet {
         on_authorized()
     }
 
-    fn open_pinned<'a>(
+    fn open_pinned_with_alpn<'a>(
         &'a self,
         pin: &'a RoutePin,
         _address: &'a [u8],
+        alpn: &'static [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(SimSend, SimRecv)>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -3054,6 +3198,12 @@ impl PipelineNet for SimPipelineNet {
                 .clone()
                 .context("remote sim node has no pipeline service")?;
             ensure!(!svc.stop.is_cancelled(), "remote pipeline service stopping");
+            let want_guarded = alpn == PIPELINE_GUARDED_ALPN;
+            ensure!(
+                svc.config.guarded == want_guarded,
+                "incompatible_alpn: remote sim pipeline service guarded={} != requested {want_guarded}",
+                svc.config.guarded
+            );
 
             target.reap_tasks();
             let mut tasks = target.tasks.lock().unwrap();
@@ -3107,7 +3257,8 @@ impl PipelineNet for SimPipelineNet {
                             let _ = rtx.send(*rep);
                         }
                     }
-                    Err(ServeEdgeError::Aborted(_)) => {}
+                    Err(ServeEdgeError::GuardRejected { .. }) | Err(ServeEdgeError::Aborted(_)) => {
+                    }
                 }
             });
             Ok((a_tx, a_rx))
@@ -3405,6 +3556,22 @@ impl PipelineOwnerPort for SimOwnerPort {
         rx.await?
     }
 
+    async fn check_guard_step(
+        &self,
+        handle: OwnerAttemptHandle,
+        scale: f64,
+        _global_norm: f64,
+        _mean_loss: f64,
+        _is_driver: bool,
+    ) -> Result<crate::core::server::owner::GuardCheckOutcome> {
+        self.scale_step(handle, scale).await?;
+        Ok(crate::core::server::owner::GuardCheckOutcome::Ready)
+    }
+
+    async fn record_guard_committed(&self, _mean_loss: f64, _global_norm: f64) -> Result<()> {
+        Ok(())
+    }
+
     async fn mark_commit_started(&self, handle: OwnerAttemptHandle) -> Result<Option<Instant>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -3444,7 +3611,7 @@ impl PipelineOwnerPort for SimOwnerPort {
 /// Virtual-time single-stage Partial owner pump driven on a Tokio `LocalSet` (zero OS threads).
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) async fn run_sim_partial_owner<T: StageModule>(
-    mut host: crate::core::server::owner::StageHost<T, tch::nn::Optimizer>,
+    mut host: crate::core::server::owner::StageHost<T, crate::core::server::owner::StageOptimizer>,
     pipeline: Pipeline,
     control: StageControl,
     limits: WorkerLimits,
@@ -3601,7 +3768,7 @@ pub(crate) async fn run_sim_partial_owner<T: StageModule>(
                         now,
                         |writer_dl, mutate| authorize(writer_dl.map(|d| origin + d), mutate),
                     )
-                    .map(|(_, pv, tokens, _)| (true, pv, tokens));
+                    .map(|(_, pv, tokens, _, _)| (true, pv, tokens));
                 let _ = reply.send(res);
             }
             SimOwnerCmd::AbortAttempt {
@@ -3640,7 +3807,9 @@ pub(crate) async fn run_sim_fallback_owner<M: ModelSpec>(
     model: M,
     pipeline: Pipeline,
     tokens: TokenSpec,
-    mut hosts: Vec<crate::core::server::owner::StageHost<M::Stage, tch::nn::Optimizer>>,
+    mut hosts: Vec<
+        crate::core::server::owner::StageHost<M::Stage, crate::core::server::owner::StageOptimizer>,
+    >,
     limits: WorkerLimits,
     max_replica_bytes: u64,
     origin: Instant,
@@ -3895,10 +4064,12 @@ pub(crate) async fn run_sim_fallback_owner<M: ModelSpec>(
                 let res = (|| {
                     let x = tch::Tensor::f_from_slice(&x_ids)?.f_view([batch, context])?;
                     let y = tch::Tensor::f_from_slice(&y_ids)?.f_view([batch, context])?;
-                    let (mods, mut opts): (Vec<_>, Vec<_>) = hosts
-                        .iter_mut()
-                        .map(|h| (&h.weights.module, &mut h.optimizer))
-                        .unzip();
+                    let mut mods = Vec::with_capacity(hosts.len());
+                    let mut opts = Vec::with_capacity(hosts.len());
+                    for h in &mut hosts {
+                        mods.push(&h.weights.module);
+                        opts.push(h.optimizer.as_native_mut()?);
+                    }
                     let loss =
                         crate::core::optimization::optimizer_sparta_async_nstep::optimize_pipeline(
                             &mods, &mut opts, &x, &y, step,
@@ -4042,7 +4213,9 @@ pub mod partial_harness {
                 Device::Cpu,
             )?;
             let weights = loaded.stages.into_iter().next().context("missing stage")?;
-            let optimizer = tch::nn::AdamW::default().build(&weights.store, lr)?;
+            let optimizer = crate::core::server::owner::StageOptimizer::Native(
+                tch::nn::AdamW::default().build(&weights.store, lr)?,
+            );
             let sparta = Sparta::new(&weights.store, 0)?;
             let host = crate::core::server::owner::StageHost {
                 weights,
@@ -4224,7 +4397,9 @@ pub mod partial_harness {
             )?;
             let mut hosts = Vec::with_capacity(loaded.stages.len());
             for weights in loaded.stages {
-                let optimizer = tch::nn::AdamW::default().build(&weights.store, lr)?;
+                let optimizer = crate::core::server::owner::StageOptimizer::Native(
+                    tch::nn::AdamW::default().build(&weights.store, lr)?,
+                );
                 let sparta = Sparta::new(&weights.store, 0)?;
                 hosts.push(crate::core::server::owner::StageHost {
                     weights,

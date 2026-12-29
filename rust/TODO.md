@@ -1,16 +1,12 @@
 # Rust Agora TODO & Research Backlog
 
-## 1. Gradient Spikes, Data Provenance & CRDT Coordination
+## 1. Gradient Spikes, Data Provenance & CRDT Coordination ✅ Done
 - **Reference:** [Scaling Marin's Open LLM Pre-Training — Closing Q&A](https://openathena.ai/blog/scaling-marins-open-llm-pre-training/#closing-qa)
-- **Core insight (Will Held / Marin):**
-  - At scale, healthy pretraining moves **smoothly and slowly**: eventual consistency via CRDTs over the mandatory cluster-wide gossip topic (`agora-v4 org`) is sufficient for coordination (peer bans, post-SENTINEL work ledger, and optional bad-document quarantine), while **fast sudden movements** signal either a Byzantine peer or a bad/contaminated training document.
-  - Because `data.rs` already has a deterministic Parquet data loader (`corpus_id`, `producer_seed`, `epoch`, physical row index), any sudden **hard gradient spike** (upward) or **sudden downward loss spike** (contaminated/memorized document slipping past filtering) can immediately be traced to the exact `(shard, physical_row)` window trained on in the last few steps.
-  - Gradual unexpected growth across many steps points to architecture/optimizer dynamics (e.g., embedding / `lm_head` norm drift) rather than a single bad step.
-- **Concrete items to implement:**
-  - Record exact `(shard, physical_row)` provenance for every `HostBatch` window in `data.rs` so spike logs immediately print which document(s) triggered an upward grad-norm spike or downward loss-drop anomaly.
-  - Add a local pre-commit **spike guard** (upward grad-norm spike + downward loss-drop detector) alongside `checked_clip_and_step` so honest peers skip/log bad batches locally *before* they propagate into SPARTA weights (preventing false SENTINEL accusations against honest peers).
-  - Track per-component norm telemetry (embeddings, DeltaNet blocks, full-attention blocks, `lm_head`) over rounds so Observers can spot slow architectural growth distinct from hard single-step spikes.
-  - Explore an optional G-Set **Data Quarantine CRDT** on `agora-v4 org` so quorum-flagged poisoned `(corpus_id, physical_row)` documents can be skipped cluster-wide without consensus.
+- **Implemented per [ADR 011](arch/011-spike-guard-provenance-recovery.md):**
+  - Exact shard-local physical document provenance `(corpus_id, shard_idx, physical_row, epoch)` through multi-threaded Parquet tokenization, packing, shifted targets, and immutable `DocumentFilter` / `GuardedFeeder` (`src/data.rs`).
+  - Pure Sans-I/O `SpikeGuard` (upward pre-clip grad spikes, sudden downward loss drops, non-finite & component parameter/moment/update ceilings), `ComponentDriftMonitor` (slow architectural drift warnings), `RecoveryController` (Tier 1 atomic reject + Tier 2 AdamW reset with LR warmup + Tier 3 weight healing + finite lifetime recovery budget), `PartitionCoverage`, and `LocalQuarantine` (`src/core/optimization/spike_guard.rs`, `src/core/server/recovery.rs`).
+  - Transactional `GuardedAdamW` (`src/core/optimization/guarded_adamw.rs`) preserving byte-identical master/moment/step state on rejection, guarded `/2` Partial pipeline protocol (`agora/pipeline/2`), Observer CPU component-norm monitoring, Solo verified recovery checkpoint rollback, and clustered Tier 3 healing via trusted Observer `agora/boundary/2` checkpoints or receive-only SPARTA pull-only recovery (`src/core/server/healing.rs`).
+  - Bounded G-Set `QuarantineTable` CRDT (`src/net/protocol/quarantine.rs`) replicated over the 6-prefix `iroh-docs` organization document (`quarantine/<corpus>/<shard>/<row>`) with lazy ban filtering, persistent restart survival, and CLI/JSON opt-in (`--spike-guard`, `--max-recoveries`, `--recovery-observer`, `--quarantine-quorum`, `--publish-quarantine`, `--component-norms`).
 
 ## 2. OLMicro Intermediate Checkpoints (`allenai/olmicro`) ✅ Done
 - [AI2 lists 1,707 checkpoints across five model sizes](https://github.com/allenai/olmicro#models). The [275M model card](https://huggingface.co/allenai/olmicro-275m-base#checkpoints) lists 212 intermediate branches.
@@ -18,10 +14,8 @@
 - Exposed `--weights <FILE>` on `plan`, `train`, and `observe` (CLI > JSON > default base), starting each trainer stage with fresh AdamW state (Python-pickled `olmo-core` DCP import explicitly excluded).
 
 ## 3. Replace Custom Org Replay with `iroh-docs` + Post-SENTINEL Contribution Ledger ✅ (Slice 2A + Persistent Mode Done)
-- **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable` and `WorkLedger` (`src/net/protocol/ledger.rs`), covering `ban/<target>`, `receipt/<run>/<stage>/<round>/<group>/<start>-<end>`, `attest/<run>/<stage>/<round>/<group>/<reducer>`, `observer/<peer>`, and `pipeline/<peer>` with prefix `DownloadPolicy` and 16 KiB entry cap.
+- **Implemented:** `iroh-docs = "0.101"` + `iroh-blobs = "0.103"` + `iroh-gossip = "0.101"` behind `Organization` (`src/net/transport/org_doc.rs`) feeding pure Sans-I/O `BanTable`, `WorkLedger`, and `QuarantineTable` (`src/net/protocol/ledger.rs`, `src/net/protocol/quarantine.rs`), covering all 6 prefixes (`ban/`, `receipt/`, `attest/`, `observer/`, `pipeline/`, and `quarantine/`) with unified `DownloadPolicy` and 16 KiB entry cap.
 - **Persistent Observer mode (Done per [ADR 010](arch/010-persistent-iroh-docs.md)):** Opt-in `--state-dir DIR` / `"org_state_dir"` on `agora-server observe` backed by `Docs::persistent` + `FsStore`, exclusive `DIR/LOCK`, stable `endpoint.key` / creator `seed.key` / strict `manifest.json`, offline signature-verified replay before admission, obsolete local service withdrawal, protected GC + disk/row quota guards, and ordered drain/flush/close shutdown.
-- **Remaining optional key:**
-  - `quarantine/<corpus>/<row>` — optional quorum-flagged poisoned/contaminated document rows (Item 1).
 
 ## 4. Remaining Hardening & Phase 2/3 Roadmap
 - **Astra review follow-ups (remaining P1/P2):**

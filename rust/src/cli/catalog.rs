@@ -5,8 +5,8 @@ use std::path::Path;
 
 use agora_server::{
     core::{
-        ObserverConfig, ObserverOptions, PipelineOptions, Progress, RunPlanV1, TrainOptions,
-        TrainingConfig,
+        ObserverConfig, ObserverOptions, ObserverSafetyOptions, PipelineOptions, Progress,
+        RunPlanV1, TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::{
             descriptor::{RunInputs, build_run_identity},
             runtime::{LocalWorker, write_run_plan_atomic},
@@ -99,18 +99,38 @@ impl ModelId {
     /// Validates an [`ObserverConfig`] against the chosen model specification (default options).
     #[allow(dead_code)]
     pub(super) fn validate_observer(self, cfg: &ObserverConfig) -> Result<()> {
-        self.validate_observer_with_options(cfg, &ObserverOptions::default())
+        self.validate_observer_with_safety(
+            cfg,
+            &ObserverOptions::default(),
+            &ObserverSafetyOptions::default(),
+        )
+    }
+
+    /// Returns the stage count resolved from `cfg.split` without opening the corpus.
+    pub(super) fn stage_count(self, cfg: &TrainingConfig) -> Result<u16> {
+        match self {
+            Self::Olmicro => Ok(Olmicro.pipeline(&cfg.split)?.stage_count()),
+            #[cfg(feature = "test-hooks")]
+            Self::Toy => {
+                let (toy, _) = agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)
+                    .with_context(|| {
+                        format!("opening toy fixture at {}", cfg.model_dir.display())
+                    })?;
+                Ok(toy.pipeline(&cfg.split)?.stage_count())
+            }
+        }
     }
 
     /// Validates an [`ObserverConfig`] and [`ObserverOptions`] against the chosen model specification.
-    pub(super) fn validate_observer_with_options(
+    pub(super) fn validate_observer_with_safety(
         self,
         cfg: &ObserverConfig,
         options: &ObserverOptions,
+        safety: &ObserverSafetyOptions,
     ) -> Result<()> {
         match self {
             Self::Olmicro => {
-                cfg.validate_with_options(&Olmicro, options)?;
+                cfg.validate_with_safety(&Olmicro, options, safety)?;
                 Ok(())
             }
             #[cfg(feature = "test-hooks")]
@@ -119,7 +139,7 @@ impl ModelId {
                     .with_context(|| {
                         format!("opening toy fixture at {}", cfg.model_dir.display())
                     })?;
-                cfg.validate_with_options(&toy, options)?;
+                cfg.validate_with_safety(&toy, options, safety)?;
                 Ok(())
             }
         }
@@ -329,119 +349,138 @@ impl ModelId {
         Ok(identity.plan)
     }
 
-    /// Runs a direct Partial Trainer or Full-Fallback Trainer honoring cooperative shutdown.
-    pub(super) async fn run_pipeline_with_stop(
+    /// Runs a direct Partial Trainer or Full-Fallback Trainer with companion safety options.
+    pub(super) async fn run_pipeline_with_safety(
         self,
         cfg: TrainingConfig,
         train: TrainOptions,
         pipeline: PipelineOptions,
+        safety: TrainingSafetyOptions,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
         match self {
             Self::Olmicro => {
-                cfg.run_pipeline_with_stop(Olmicro, train, pipeline, stop, report)
+                cfg.run_pipeline_with_safety(Olmicro, train, pipeline, safety, stop, report)
                     .await
             }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run_pipeline_with_stop(toy, train, pipeline, stop, report)
+                cfg.run_pipeline_with_safety(toy, train, pipeline, safety, stop, report)
                     .await
             }
         }
     }
 
-    /// Runs an ordinary Full Trainer inside a mixed `--local-roles` group using the supervisor
-    /// start barrier (bypassing standalone all-stage peer discovery wait).
-    pub(super) async fn run_mixed_full_with_stop(
+    /// Runs an ordinary Full Trainer inside a mixed `--local-roles` group with companion safety options.
+    pub(super) async fn run_mixed_full_with_safety(
         self,
         cfg: TrainingConfig,
         opts: TrainOptions,
+        safety: TrainingSafetyOptions,
         stop: CancellationToken,
         start_gate: std::sync::Arc<tokio::sync::Notify>,
         report: impl Fn(Progress),
     ) -> Result<()> {
         match self {
             Self::Olmicro => {
-                cfg.run_mixed_full_with_stop(Olmicro, opts, stop, start_gate, report)
+                cfg.run_mixed_full_with_safety(Olmicro, opts, safety, stop, start_gate, report)
                     .await
             }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run_mixed_full_with_stop(toy, opts, stop, start_gate, report)
+                cfg.run_mixed_full_with_safety(toy, opts, safety, stop, start_gate, report)
                     .await
             }
         }
     }
 
-    /// Runs a direct trainer for this model honoring cooperative shutdown via `stop` (P0.13).
-    pub(super) async fn run_with_stop(
+    /// Runs a direct trainer for this model with companion safety options (P0.13, ADR 011).
+    pub(super) async fn run_with_safety(
         self,
         cfg: TrainingConfig,
         opts: TrainOptions,
+        safety: TrainingSafetyOptions,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
         match self {
-            Self::Olmicro => cfg.run_with_stop(Olmicro, opts, stop, report).await,
+            Self::Olmicro => {
+                cfg.run_with_safety(Olmicro, opts, safety, stop, report)
+                    .await
+            }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run_with_stop(toy, opts, stop, report).await
+                cfg.run_with_safety(toy, opts, safety, stop, report).await
             }
         }
     }
 
-    /// Runs a prebound local worker for this model.
-    pub(super) async fn run_local(
+    /// Runs a prebound local worker for this model with companion safety options.
+    pub(super) async fn run_local_with_safety(
         self,
         cfg: TrainingConfig,
         worker: LocalWorker,
+        safety: TrainingSafetyOptions,
         report: impl Fn(Progress),
     ) -> Result<()> {
         match self {
-            Self::Olmicro => cfg.run_local(Olmicro, worker, report).await,
+            Self::Olmicro => {
+                cfg.run_local_with_safety(Olmicro, worker, safety, report)
+                    .await
+            }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run_local(toy, worker, report).await
+                cfg.run_local_with_safety(toy, worker, safety, report).await
             }
         }
     }
 
     /// Runs a CPU-only Full Observer with default (ephemeral) options until `stop` is cancelled.
-    #[allow(dead_code)]
     pub(super) async fn observe(
         self,
         cfg: ObserverConfig,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        self.observe_with_options(cfg, ObserverOptions::default(), stop, report)
-            .await
+        self.observe_with_safety(
+            cfg,
+            ObserverOptions::default(),
+            ObserverSafetyOptions::default(),
+            stop,
+            report,
+        )
+        .await
     }
 
-    /// Runs a CPU-only Full Observer with explicit [`ObserverOptions`] until `stop` is cancelled.
-    pub(super) async fn observe_with_options(
+    /// Runs a CPU-only Full Observer with explicit [`ObserverOptions`] and [`ObserverSafetyOptions`].
+    pub(super) async fn observe_with_safety(
         self,
         cfg: ObserverConfig,
         options: ObserverOptions,
+        safety: ObserverSafetyOptions,
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
         match self {
-            Self::Olmicro => cfg.run_with_options(Olmicro, options, stop, report).await,
+            Self::Olmicro => {
+                cfg.run_with_safety(Olmicro, options, safety, stop, report)
+                    .await
+            }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
                 let (toy, _) =
                     agora_server::models::toy::ToyCausalLm::open_fixture(&cfg.model_dir)?;
-                cfg.run_with_options(toy, options, stop, report).await
+                cfg.run_with_safety(toy, options, safety, stop, report)
+                    .await
             }
         }
     }

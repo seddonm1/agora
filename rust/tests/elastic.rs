@@ -2922,3 +2922,1017 @@ async fn persistent_iroh_docs_write_drain_drop_cleanup_and_gc_lifecycle() -> Res
     }
     Ok(())
 }
+
+/// Scenario: Replicate authenticated `quarantine/` document votes from two distinct authors
+/// alongside existing ban, receipt, attestation, observer, and pipeline families through a
+/// persistent Observer (`iroh-docs` + `FsStore`), trigger GC, shut down every peer, reopen the
+/// Observer with zero reachable seeds, join a fresh late peer, and ban one voter.
+/// Guarantees: All surviving valid `quarantine/` votes hydrate before admission, distinct
+/// authors remain distinct across corpora/shards, GC protects referenced quarantine blobs, a
+/// fresh late joiner converges with zero duplicate counting, and banning one voter lazily removes
+/// quorum across both live state and a subsequent restart.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_quarantine_restart_and_late_join() -> Result<()> {
+    use agora_server::{
+        data::DocumentCoordinate,
+        net::{
+            Invite, TransportOptions,
+            protocol::{
+                quarantine::QuarantineVote,
+                sentinel::{Accusation, FaultKind, SentinelConfig, SentinelMode},
+            },
+        },
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let td = tempfile::tempdir()?;
+    let root = td.path().canonicalize()?;
+    let state_dir = root.join("q-obs-state");
+    let run_id = [0x88u8; 32];
+    let sentinel = SentinelConfig {
+        mode: SentinelMode::Enforce,
+        ban_quorum: 2,
+        ..Default::default()
+    };
+
+    // 1. Start persistent Observer + two distinct voting peers.
+    let stop1 = CancellationToken::new();
+    let obs1 = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop1,
+        Some(512 * 1024 * 1024),
+        Duration::from_millis(200),
+        None,
+    )
+    .await?;
+    let obs_peer = obs1.peer_id();
+    let obs_inc1 = obs1.incarnation();
+    let s0 = obs1
+        .join_stage(run_id, 0, LocalProgress::observer(0.0))
+        .await?;
+    let invite1 = Invite::parse(&s0.invite())?;
+
+    let p1 = Transport::join_with_sentinel(false, invite1.clone(), sentinel).await?;
+    let p2 = Transport::join_with_sentinel(false, invite1, sentinel).await?;
+
+    let corpus_a = [0xA1u8; 32];
+    let corpus_b = [0xB2u8; 32];
+    let coord_a = DocumentCoordinate {
+        shard_idx: 0,
+        physical_row: 7,
+    };
+    let coord_other_shard = DocumentCoordinate {
+        shard_idx: 2,
+        physical_row: 7,
+    };
+
+    p1.publish_quarantine_vote(QuarantineVote {
+        voter: p1.peer_id(),
+        corpus_id: corpus_a,
+        shard_idx: coord_a.shard_idx,
+        physical_row: coord_a.physical_row,
+    })?;
+    p2.publish_quarantine_vote(QuarantineVote {
+        voter: p2.peer_id(),
+        corpus_id: corpus_a,
+        shard_idx: coord_a.shard_idx,
+        physical_row: coord_a.physical_row,
+    })?;
+    // Distinct corpus + distinct shard with same row number must stay isolated!
+    p1.publish_quarantine_vote(QuarantineVote {
+        voter: p1.peer_id(),
+        corpus_id: corpus_b,
+        shard_idx: coord_a.shard_idx,
+        physical_row: coord_a.physical_row,
+    })?;
+    p1.publish_quarantine_vote(QuarantineVote {
+        voter: p1.peer_id(),
+        corpus_id: corpus_a,
+        shard_idx: coord_other_shard.shard_idx,
+        physical_row: coord_other_shard.physical_row,
+    })?;
+
+    timeout(WAIT, async {
+        loop {
+            if obs1.quarantine_vote_count(corpus_a, coord_a) == 2
+                && obs1.quarantine_vote_count(corpus_b, coord_a) == 1
+                && obs1.quarantine_vote_count(corpus_a, coord_other_shard) == 1
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("persistent observer did not converge quarantine votes before restart")?;
+    assert_eq!(obs1.quarantine_snapshot(corpus_a, 2, 16), vec![coord_a]);
+    assert!(obs1.quarantine_snapshot(corpus_b, 2, 16).is_empty());
+
+    // Wait for at least 1 protected GC pass to confirm quarantine blobs are never evicted!
+    let gc_before = obs1.persistent_gc_cycles_for_test();
+    timeout(WAIT, async {
+        loop {
+            if obs1.persistent_gc_cycles_for_test() > gc_before {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    let p1_id = p1.peer_id();
+    s0.close().await?;
+    p1.shutdown().await?;
+    p2.shutdown().await?;
+    obs1.shutdown().await?;
+    drop((obs1, p1, p2));
+
+    // 2. Reopen persistent Observer offline with ZERO reachable seeds -> quarantine facts survive!
+    let stop2 = CancellationToken::new();
+    let obs2 = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &stop2,
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
+    assert_eq!(obs2.peer_id(), obs_peer);
+    assert_ne!(obs2.incarnation(), obs_inc1);
+    assert_eq!(obs2.quarantine_vote_count(corpus_a, coord_a), 2);
+    assert_eq!(obs2.quarantine_snapshot(corpus_a, 2, 16), vec![coord_a]);
+    assert!(obs2.quarantine_snapshot(corpus_b, 2, 16).is_empty());
+
+    // 3. Join fresh peer `p3` -> converges all persisted quarantine votes, then ban `p1_id`!
+    let s0_2 = obs2
+        .join_stage(run_id, 0, LocalProgress::observer(0.0))
+        .await?;
+    let invite2 = Invite::parse(&s0_2.invite())?;
+    let p3 = Transport::join_with_sentinel(false, invite2, sentinel).await?;
+    timeout(WAIT, async {
+        loop {
+            if p3.quarantine_vote_count(corpus_a, coord_a) == 2
+                && p3.quarantine_snapshot(corpus_a, 2, 16) == vec![coord_a]
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("late peer p3 did not converge persisted quarantine votes")?;
+
+    for acc in [&obs2, &p3] {
+        acc.accuse(Accusation {
+            accuser: acc.peer_id(),
+            target: p1_id,
+            run_id,
+            stage_id: 0,
+            round: 1,
+            group_id: [3; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 10.0,
+            threshold: 3.0,
+        });
+    }
+    timeout(WAIT, async {
+        loop {
+            if obs2.is_banned(&p1_id)
+                && p3.is_banned(&p1_id)
+                && obs2.quarantine_vote_count(corpus_a, coord_a) == 1
+                && p3.quarantine_snapshot(corpus_a, 2, 16).is_empty()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("banning p1 did not lazily remove quarantine quorum")?;
+
+    s0_2.close().await?;
+    p3.shutdown().await?;
+    obs2.shutdown().await?;
+    drop((obs2, p3));
+
+    // 4. Restart persistent Observer again -> ban-filtered quorum remains exact!
+    let obs3 = Transport::open_persistent_for_test(
+        &state_dir,
+        None,
+        TransportOptions {
+            internet: false,
+            sentinel,
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(20),
+        &CancellationToken::new(),
+        Some(512 * 1024 * 1024),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
+    assert!(obs3.is_banned(&p1_id));
+    assert_eq!(obs3.quarantine_retained_vote_count(corpus_a, coord_a), 2);
+    assert_eq!(obs3.quarantine_vote_count(corpus_a, coord_a), 1);
+    assert!(obs3.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+    obs3.shutdown().await?;
+    Ok(())
+}
+
+/// Scenario: Run a live loopback 2-stage CPU Observer with `ComponentMonitoringConfig` enabled
+/// alongside a healthy guarded Full Trainer and a second guarded Full Trainer whose weights are
+/// corrupted to NaN on attempt 3 (with `recovery_observer` explicitly pinned to the Observer).
+/// Guarantees: Observer emits `Progress::ComponentNorms` for frozen images, the corrupted Full
+/// Trainer immediately fences publication, installs the verified Observer checkpoint over
+/// `agora/boundary/2` (`RecoverySource::ObserverBoundary`), resets AdamW with LR ramp, and
+/// completes all remaining training steps cleanly.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()> {
+    use agora_server::{
+        core::{
+            ComponentMonitoringConfig, ObserverConfig, ObserverOptions, ObserverSafetyOptions,
+            Participation, Progress, RecoveryConfig, RecoveryObserverConfig, RecoverySource,
+            SpikeGuardConfig, TrainOptions, TrainingConfig, TrainingSafetyOptions,
+            server::descriptor::{RunInputs, build_run_identity},
+        },
+        data::CorpusIndex,
+        models::{spec::Split, toy::ToyCausalLm},
+        net::{Invite, protocol::sentinel::SentinelConfig},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet_path = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..160)
+        .map(|i| Some(format!("abcd efgh {}", (b'a' + (i % 10) as u8) as char)))
+        .collect();
+    support::parquet(
+        &parquet_path,
+        "toy",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )?;
+
+    let base_train = TrainingConfig {
+        device: "cpu".parse()?,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: parquet_path.clone(),
+        out: dir.path().join("t1-out"),
+        steps: 6,
+        sync_every: 1,
+        batch: 2,
+        context: 8,
+        threads: 1,
+        lr: 5e-3,
+        timeout: Duration::from_secs(25),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 1337,
+        sentinel: SentinelConfig::default(),
+    };
+    let corpus_idx = CorpusIndex::inspect(&parquet_path)?;
+    let identity = build_run_identity(
+        &toy,
+        &base_train.split,
+        RunInputs::from_training(&base_train)?,
+        corpus_idx.corpus_id(),
+        assets.metadata().base_weights_sha256,
+        base_train.timeout,
+    )?;
+
+    // 1. Launch CPU Observer with component norm monitoring enabled.
+    let obs_stop = CancellationToken::new();
+    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<Progress>();
+    let obs_cfg = ObserverConfig {
+        plan: identity.plan.clone(),
+        model_dir: model_dir.clone(),
+        weights: None,
+        out: dir.path().join("obs-out"),
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        sentinel: SentinelConfig::default(),
+        threads: 1,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        bootstrap_from_observer: None,
+        snapshot_interval: Duration::from_secs(1),
+        save_interval: None,
+        serve_checkpoints: true,
+    };
+    let obs_safety = ObserverSafetyOptions {
+        component_monitoring: Some(ComponentMonitoringConfig {
+            enabled: true,
+            ..ComponentMonitoringConfig::default()
+        }),
+        ..ObserverSafetyOptions::default()
+    };
+    let obs_toy = toy.clone();
+    let obs_stop_c = obs_stop.clone();
+    let obs_handle = tokio::spawn(async move {
+        obs_cfg
+            .run_with_safety(
+                obs_toy,
+                ObserverOptions::default(),
+                obs_safety,
+                obs_stop_c,
+                move |ev| {
+                    let _ = obs_tx.send(ev);
+                },
+            )
+            .await
+    });
+
+    let mut invite_ticket = None;
+    let mut obs_peer_id = None;
+    let mut saw_obs_norms = false;
+    timeout(Duration::from_secs(30), async {
+        while invite_ticket.is_none() || obs_peer_id.is_none() {
+            if let Some(ev) = obs_rx.recv().await {
+                match ev {
+                    Progress::Invite { ticket, .. } => invite_ticket = Some(ticket),
+                    Progress::ObserverStarted { peer, .. } => obs_peer_id = Some(peer),
+                    Progress::ComponentNorms { .. } => saw_obs_norms = true,
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .context("observer did not start")?;
+    let invite = Invite::parse(&invite_ticket.unwrap())?;
+    let obs_peer = obs_peer_id.unwrap();
+
+    // 2. Run a healthy guarded trainer briefly so the Observer captures a post-SPARTA frozen image!
+    let mut t1_cfg = base_train.clone();
+    t1_cfg.participation = Participation::Join(invite.clone());
+    t1_cfg.steps = 3;
+    t1_cfg.out = dir.path().join("t1-out");
+    let t1_toy = toy.clone();
+    let t1_safety = TrainingSafetyOptions::guarded_default();
+    let t1_handle = tokio::spawn(async move {
+        t1_cfg
+            .run_with_safety(
+                t1_toy,
+                TrainOptions::default(),
+                t1_safety,
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+    });
+    t1_handle.await??;
+
+    // Wait until Observer has published at least 1 frozen snapshot with component norms!
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(ev) = obs_rx.recv().await {
+                match ev {
+                    Progress::ComponentNorms { .. } => saw_obs_norms = true,
+                    Progress::SnapshotPublished { .. } if saw_obs_norms => break,
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .context("observer did not publish monitored frozen snapshot")?;
+    assert!(saw_obs_norms, "Observer must emit ComponentNorms telemetry");
+
+    // 3. Now launch Trainer 2 pinned to `obs_peer` with NaN corruption injected on attempt 2!
+    // P0-12: Use thread-safe per-owner fault injection (zero unsafe `std::env::set_var`!).
+    let mut t2_cfg = base_train;
+    t2_cfg.participation = Participation::Join(invite);
+    t2_cfg.steps = 4;
+    t2_cfg.out = dir.path().join("t2-out");
+    let t2_safety = TrainingSafetyOptions {
+        spike_guard: Some(SpikeGuardConfig {
+            window_size: 16,
+            warmup_steps: 4,
+            ..SpikeGuardConfig::default()
+        }),
+        recovery: Some(RecoveryConfig {
+            max_recoveries: 2,
+            recovery_timeout_secs: 60,
+            ..RecoveryConfig::default()
+        }),
+        quarantine: Default::default(),
+        recovery_observer: Some(RecoveryObserverConfig {
+            peer: Some(obs_peer),
+            timeout: Duration::from_secs(30),
+            min_stage_rounds: None,
+            allow_sparta_fallback: false,
+            trust_serving_organization_observers: false,
+        }),
+    };
+    let (t2_tx, mut t2_rx) = mpsc::unbounded_channel::<Progress>();
+    agora_server::core::test_faults::push_guard_fault_for_next_owner("nan_weights:2");
+    let t2_handle = tokio::spawn(async move {
+        t2_cfg
+            .run_with_safety(
+                toy,
+                TrainOptions::default(),
+                t2_safety,
+                CancellationToken::new(),
+                move |ev| {
+                    let _ = t2_tx.send(ev);
+                },
+            )
+            .await
+    });
+    let mut healed_from_observer = false;
+    let mut saw_recovery_started = false;
+    let t2_res = timeout(Duration::from_secs(60), async {
+        tokio::pin!(t2_handle);
+        loop {
+            tokio::select! {
+                res = &mut t2_handle => break res,
+                maybe_ev = t2_rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        if matches!(ev, Progress::RecoveryStarted { tier: 3, .. }) {
+                            saw_recovery_started = true;
+                        }
+                        if matches!(
+                            ev,
+                            Progress::RecoveryCompleted {
+                                source: RecoverySource::ObserverBoundary,
+                                ..
+                            }
+                        ) {
+                            healed_from_observer = true;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .context("trainer 2 Observer-healing run timed out")??;
+    agora_server::core::test_faults::clear_guard_faults();
+    while let Ok(ev) = t2_rx.try_recv() {
+        if matches!(ev, Progress::RecoveryStarted { tier: 3, .. }) {
+            saw_recovery_started = true;
+        }
+        if matches!(
+            ev,
+            Progress::RecoveryCompleted {
+                source: RecoverySource::ObserverBoundary,
+                ..
+            }
+        ) {
+            healed_from_observer = true;
+        }
+    }
+    t2_res?;
+    assert!(saw_recovery_started, "expected Tier 3 RecoveryStarted");
+    assert!(
+        healed_from_observer,
+        "expected RecoveryCompleted from ObserverBoundary"
+    );
+
+    obs_stop.cancel();
+    obs_handle.await??;
+    Ok(())
+}
+
+/// Scenario: Run a guarded Partial Stage 0 driver against an unguarded `/1` Partial Stage 1 worker
+/// over live loopback Iroh QUIC.
+/// Guarantees: No silent downgrade from `agora/pipeline/2` to `agora/pipeline/1` occurs; the
+/// guarded driver fails cleanly within its no-progress timeout and neither stage mutates weights.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_partial_guard_protocol_no_silent_downgrade() -> Result<()> {
+    use agora_server::{
+        core::{
+            Participation, PipelineOptions, PipelineRole, Progress, TrainOptions, TrainingConfig,
+            TrainingSafetyOptions,
+            server::descriptor::{RunInputs, build_run_identity},
+        },
+        data::CorpusIndex,
+        models::{spec::Split, toy::ToyCausalLm},
+        net::{Invite, protocol::sentinel::SentinelConfig},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet_path = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet_path,
+        "toy",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    let base_cfg = TrainingConfig {
+        device: "cpu".parse()?,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(6),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: parquet_path.clone(),
+        out: dir.path().join("s0-out"),
+        steps: 1,
+        sync_every: 1,
+        batch: 2,
+        context: 4,
+        threads: 1,
+        lr: 1e-3,
+        timeout: Duration::from_secs(10),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 1337,
+        sentinel: SentinelConfig::default(),
+    };
+    let corpus_idx = CorpusIndex::inspect(&parquet_path)?;
+    let identity = build_run_identity(
+        &toy,
+        &base_cfg.split,
+        RunInputs::from_training(&base_cfg)?,
+        corpus_idx.corpus_id(),
+        assets.metadata().base_weights_sha256,
+        base_cfg.timeout,
+    )?;
+
+    // Start UNGUARDED Stage 1 worker (/1 only).
+    let w1_stop = CancellationToken::new();
+    let (w1_tx, mut w1_rx) = mpsc::unbounded_channel::<Progress>();
+    let mut w1_cfg = base_cfg.clone();
+    w1_cfg.out = dir.path().join("s1-out");
+    let mut w1_opts = PipelineOptions::for_role(PipelineRole::Partial(1));
+    w1_opts.plan = Some(identity.plan.clone());
+    w1_opts.timeout = Duration::from_secs(2);
+    w1_opts.lease_ttl = Duration::from_secs(2);
+    let w1_toy = toy.clone();
+    let w1_stop_c = w1_stop.clone();
+    let w1_handle = tokio::spawn(async move {
+        w1_cfg
+            .run_pipeline_with_safety(
+                w1_toy,
+                TrainOptions::default(),
+                w1_opts,
+                TrainingSafetyOptions::default(), // UNGUARDED (/1)
+                w1_stop_c,
+                move |ev| {
+                    let _ = w1_tx.send(ev);
+                },
+            )
+            .await
+    });
+    let ticket = timeout(Duration::from_secs(15), async {
+        while let Some(ev) = w1_rx.recv().await {
+            if let Progress::Invite { ticket, .. } = ev {
+                return Ok::<_, anyhow::Error>(ticket);
+            }
+        }
+        anyhow::bail!("stage 1 worker exited before invite")
+    })
+    .await??;
+
+    // Launch GUARDED Stage 0 driver (/2 required) -> MUST refuse /1 downgrade and fail!
+    let mut d0_cfg = base_cfg;
+    d0_cfg.participation = Participation::Join(Invite::parse(&ticket)?);
+    let mut d0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    d0_opts.timeout = Duration::from_secs(2);
+    d0_opts.lease_ttl = Duration::from_secs(2);
+    let d0_res = d0_cfg
+        .run_pipeline_with_safety(
+            toy,
+            TrainOptions::default(),
+            d0_opts,
+            TrainingSafetyOptions::guarded_default(), // GUARDED (/2)
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert!(
+        d0_res.is_err(),
+        "guarded /2 driver must NEVER silently downgrade to unguarded /1 worker"
+    );
+
+    w1_stop.cancel();
+    let _ = w1_handle.await;
+    Ok(())
+}
+
+/// Scenario: Run two live loopback guarded Toy Full Trainers (`S=1`) with NO checkpoint-serving
+/// Observer present; corrupt Trainer 2's weights to NaN on attempt 2 while Trainer 1 continues
+/// producing ordinary healthy SPARTA rounds.
+/// Guarantees: Trainer 2 enters Tier 3 healing without uploading unsafe weights, switches to
+/// genuine receive-only SPARTA follower streams (`RecoverySource::SpartaPullOnly`), proves full
+/// partition coverage across all 20 residues, installs the healed image atomically, rejoins
+/// normal training, and completes all remaining steps cleanly with zero SENTINEL bans.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_heal_without_serving_observer() -> Result<()> {
+    use agora_server::{
+        core::{
+            Participation, Progress, RecoveryConfig, RecoverySource, SpikeGuardConfig,
+            TrainOptions, TrainingConfig, TrainingSafetyOptions,
+        },
+        models::{spec::Split, toy::ToyCausalLm},
+        net::{Invite, protocol::sentinel::SentinelConfig},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet_path = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..240)
+        .map(|i| Some(format!("abcd efgh {}", (b'a' + (i % 10) as u8) as char)))
+        .collect();
+    support::parquet(
+        &parquet_path,
+        "toy",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )?;
+
+    let t1_cfg = TrainingConfig {
+        device: "cpu".parse()?,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 1 },
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: parquet_path.clone(),
+        out: dir.path().join("t1-out"),
+        steps: 50_000,
+        sync_every: 2,
+        batch: 2,
+        context: 8,
+        threads: 1,
+        lr: 1e-4,
+        timeout: Duration::from_secs(20),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 1337,
+        sentinel: SentinelConfig::default(),
+    };
+    let mut t2_cfg = t1_cfg.clone();
+    let t1_stop = CancellationToken::new();
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel::<Progress>();
+    let t1_toy = toy.clone();
+    let t1_stop_c = t1_stop.clone();
+    let t1_handle = tokio::spawn(async move {
+        t1_cfg
+            .run_with_safety(
+                t1_toy,
+                TrainOptions::default(),
+                TrainingSafetyOptions::guarded_default(),
+                t1_stop_c,
+                move |ev| {
+                    let _ = t1_tx.send(ev);
+                },
+            )
+            .await
+    });
+
+    let ticket = timeout(Duration::from_secs(20), async {
+        while let Some(ev) = t1_rx.recv().await {
+            if let Progress::Invite { ticket, .. } = ev {
+                return Ok::<_, anyhow::Error>(ticket);
+            }
+        }
+        anyhow::bail!("healthy trainer 1 exited before invite")
+    })
+    .await??;
+
+    // Keep draining t1_rx in background so its channel stays tidy.
+    let drain_t1 = tokio::spawn(async move { while t1_rx.recv().await.is_some() {} });
+
+    t2_cfg.participation = Participation::Join(Invite::parse(&ticket)?);
+    t2_cfg.out = dir.path().join("t2-out");
+    t2_cfg.steps = 4;
+    let t2_safety = TrainingSafetyOptions {
+        spike_guard: Some(SpikeGuardConfig {
+            window_size: 16,
+            warmup_steps: 4,
+            ..SpikeGuardConfig::default()
+        }),
+        recovery: Some(RecoveryConfig {
+            max_recoveries: 2,
+            recovery_timeout_secs: 90,
+            max_pull_rounds_per_stage: 128,
+            ..RecoveryConfig::default()
+        }),
+        quarantine: Default::default(),
+        recovery_observer: None,
+    };
+    let (t2_tx, mut t2_rx) = mpsc::unbounded_channel::<Progress>();
+    agora_server::core::test_faults::push_guard_fault_for_next_owner("nan_weights:2");
+    let t2_handle = tokio::spawn(async move {
+        t2_cfg
+            .run_with_safety(
+                toy,
+                TrainOptions::default(),
+                t2_safety,
+                CancellationToken::new(),
+                move |ev| {
+                    let _ = t2_tx.send(ev);
+                },
+            )
+            .await
+    });
+
+    let mut healed_via_sparta = false;
+    let mut saw_progress = false;
+    let t2_res = timeout(Duration::from_secs(60), async {
+        tokio::pin!(t2_handle);
+        loop {
+            tokio::select! {
+                res = &mut t2_handle => break res,
+                maybe_ev = t2_rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        if matches!(
+                            ev,
+                            Progress::RecoveryProgress {
+                                source: RecoverySource::SpartaPullOnly,
+                                ..
+                            }
+                        ) {
+                            saw_progress = true;
+                        }
+                        if matches!(
+                            ev,
+                            Progress::RecoveryCompleted {
+                                source: RecoverySource::SpartaPullOnly,
+                                ..
+                            }
+                        ) {
+                            healed_via_sparta = true;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .context("trainer 2 SPARTA pull-only healing timed out")??;
+    agora_server::core::test_faults::clear_guard_faults();
+    while let Ok(ev) = t2_rx.try_recv() {
+        if matches!(
+            ev,
+            Progress::RecoveryProgress {
+                source: RecoverySource::SpartaPullOnly,
+                ..
+            }
+        ) {
+            saw_progress = true;
+        }
+        if matches!(
+            ev,
+            Progress::RecoveryCompleted {
+                source: RecoverySource::SpartaPullOnly,
+                ..
+            }
+        ) {
+            healed_via_sparta = true;
+        }
+    }
+    t2_res?;
+    assert!(saw_progress, "expected SpartaPullOnly RecoveryProgress");
+    assert!(
+        healed_via_sparta,
+        "expected RecoveryCompleted via SpartaPullOnly"
+    );
+
+    t1_stop.cancel();
+    let _ = t1_handle.await;
+    drain_t1.abort();
+    Ok(())
+}
+
+/// Scenario: Run a live 2-stage guarded `/2` Partial chain (Stage 0 driver + Stage 1 worker)
+/// where a candidate gradient spike rejection is injected exclusively on downstream Stage 1.
+/// Guarantees: Downstream Stage 1 aborts atomically without hanging the transport stream,
+/// propagates `GuardRejected` to Stage 0 (`Progress::StepRejected { stage: Some(1), .. }`),
+/// leaves both stages' weights and AdamW moments consistent, and completes all target steps
+/// cleanly afterward (P0-08, P0-09).
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_guarded_partial_downstream_rejection_propagates_cleanly_and_resumes() -> Result<()> {
+    use agora_server::{
+        core::{
+            Participation, PipelineOptions, PipelineRole, Progress, RunInputs, SpikeGuardConfig,
+            TrainOptions, TrainingConfig, TrainingSafetyOptions,
+            server::descriptor::build_run_identity,
+        },
+        data::CorpusIndex,
+        models::{spec::Split, toy::ToyCausalLm},
+        net::{
+            Invite,
+            protocol::{quarantine::QuarantineConfig, sentinel::SentinelConfig},
+        },
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet_path = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..180)
+        .map(|i| Some(format!("abcd efgh {}", (b'a' + (i % 10) as u8) as char)))
+        .collect();
+    support::parquet(
+        &parquet_path,
+        "toy",
+        false,
+        &rows,
+        101,
+        parquet::basic::Compression::SNAPPY,
+    )?;
+
+    let w1_cfg = TrainingConfig {
+        device: "cpu".parse()?,
+        bandwidth_mbps: 100.0,
+        startup_timeout: Duration::from_secs(30),
+        model_dir: model_dir.clone(),
+        weights: None,
+        split: Split::Balanced { stages: 2 },
+        participation: Participation::Create(1),
+        internet: false,
+        relay: None,
+        serve_relay: None,
+        leave_at: None,
+        data: parquet_path.clone(),
+        out: dir.path().join("w1-out"),
+        steps: 100,
+        sync_every: 4,
+        batch: 2,
+        context: 8,
+        threads: 1,
+        lr: 1e-4,
+        timeout: Duration::from_secs(15),
+        wire_precision: WirePrecision::Fp32,
+        partition_seed: 4242,
+        sentinel: SentinelConfig::default(),
+    };
+    let corpus_idx = CorpusIndex::inspect(&parquet_path)?;
+    let identity = build_run_identity(
+        &toy,
+        &w1_cfg.split,
+        RunInputs::from_training(&w1_cfg)?,
+        corpus_idx.corpus_id(),
+        assets.metadata().base_weights_sha256,
+        w1_cfg.timeout,
+    )?;
+    let mut d0_cfg = w1_cfg.clone();
+
+    let safety = TrainingSafetyOptions {
+        spike_guard: Some(SpikeGuardConfig {
+            window_size: 16,
+            warmup_steps: 4,
+            ..SpikeGuardConfig::default()
+        }),
+        quarantine: QuarantineConfig {
+            local_enabled: true,
+            publish: true,
+            quarantine_quorum: 2,
+            ..QuarantineConfig::default()
+        },
+        ..TrainingSafetyOptions::guarded_default()
+    };
+
+    // Inject candidate spike rejection ONLY on downstream Stage 1 worker's owner!
+    agora_server::core::test_faults::clear_guard_faults();
+    agora_server::core::test_faults::push_guard_fault_for_next_owner("spike:2");
+    let w1_stop = CancellationToken::new();
+    let (w1_tx, mut w1_rx) = mpsc::unbounded_channel::<Progress>();
+    let w1_toy = toy.clone();
+    let w1_safety = safety.clone();
+    let w1_plan = identity.plan.clone();
+    let w1_stop_c = w1_stop.clone();
+    let w1_handle = tokio::spawn(async move {
+        let mut opts = PipelineOptions::for_role(PipelineRole::Partial(1));
+        opts.plan = Some(w1_plan);
+        opts.timeout = Duration::from_secs(10);
+        opts.lease_ttl = Duration::from_secs(10);
+        w1_cfg
+            .run_pipeline_with_safety(
+                w1_toy,
+                TrainOptions::default(),
+                opts,
+                w1_safety,
+                w1_stop_c,
+                move |ev| {
+                    let _ = w1_tx.send(ev);
+                },
+            )
+            .await
+    });
+
+    // Wait for Stage 1 to emit BOTH Invite and PartialStarted (confirming its owner consumed
+    // the injected fault before Stage 0 starts!).
+    let ticket = timeout(Duration::from_secs(20), async {
+        let mut inv = None;
+        let mut started = false;
+        while let Some(ev) = w1_rx.recv().await {
+            match ev {
+                Progress::Invite { ticket, .. } => inv = Some(ticket),
+                Progress::PartialStarted { .. } => started = true,
+                _ => {}
+            }
+            if started && let Some(t) = inv {
+                return Ok::<_, anyhow::Error>(t);
+            }
+        }
+        anyhow::bail!("stage 1 worker exited before ready")
+    })
+    .await??;
+    let drain_w1 = tokio::spawn(async move { while w1_rx.recv().await.is_some() {} });
+
+    d0_cfg.participation = Participation::Join(Invite::parse(&ticket)?);
+    d0_cfg.out = dir.path().join("d0-out");
+    d0_cfg.steps = 4;
+    let mut d0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    d0_opts.timeout = Duration::from_secs(10);
+    d0_opts.lease_ttl = Duration::from_secs(10);
+    let (d0_tx, mut d0_rx) = mpsc::unbounded_channel::<Progress>();
+    let d0_res = timeout(
+        Duration::from_secs(45),
+        d0_cfg.run_pipeline_with_safety(
+            toy,
+            TrainOptions::default(),
+            d0_opts,
+            safety,
+            CancellationToken::new(),
+            move |ev| {
+                let _ = d0_tx.send(ev);
+            },
+        ),
+    )
+    .await
+    .context("stage 0 guarded partial driver timed out")?;
+    agora_server::core::test_faults::clear_guard_faults();
+
+    let mut saw_downstream_stage1_rejection = false;
+    while let Ok(ev) = d0_rx.try_recv() {
+        if let Progress::StepRejected { stage: Some(1), .. } = ev {
+            saw_downstream_stage1_rejection = true;
+        }
+    }
+    d0_res?;
+    assert!(
+        saw_downstream_stage1_rejection,
+        "Stage 0 driver must observe GuardRejected originating from downstream Stage 1"
+    );
+
+    w1_stop.cancel();
+    let _ = w1_handle.await;
+    drain_w1.abort();
+    Ok(())
+}

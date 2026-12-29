@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     core::server::{
-        owner::AuthorizeCommit,
+        owner::{AuthorizeCommit, GuardCheckOutcome},
         stage_worker::{
             AttemptCancel, AttemptKey, FallbackForwardOut, OwnedStageInput, slot_activation_bytes,
         },
@@ -42,11 +42,12 @@ use crate::{
         PeerId, RunId,
         matchmaking::RoundLimits,
         pipeline::{
-            Attempt, Control, EdgeMachine, EdgeTranscript, EndpointRef, MAX_PIPELINE_CONTROL_BYTES,
-            MAX_WINDOW, OpenBody, PIPELINE_RECORD_ELEMS, RESET_BANNED, RESET_CANCELLED,
-            RESET_GATED, RESET_OVERLOADED, RESET_PROTOCOL, RejectCode, ReplayGuard, Summary,
-            TensorHasher, TensorKind, TensorMeta, WindowSchedule, contract_digest,
-            decode_control_body_with_scratch, encode_control_frame_into, hash_tagged, item_digest,
+            Attempt, Control, EdgeMachine, EdgeTranscript, EndpointRef, GuardRejectionReport,
+            MAX_PIPELINE_CONTROL_BYTES, MAX_WINDOW, OpenBody, PIPELINE_ALPN, PIPELINE_GUARDED_ALPN,
+            PIPELINE_RECORD_ELEMS, RESET_BANNED, RESET_CANCELLED, RESET_GATED, RESET_OVERLOADED,
+            RESET_PROTOCOL, RejectCode, ReplayGuard, Summary, TensorHasher, TensorKind, TensorMeta,
+            WindowSchedule, contract_digest, decode_control_body_with_scratch,
+            encode_control_frame_into, guard_commit_binding, hash_tagged, item_digest,
             labels_digest, remaining_ms, targets_root_digest,
         },
         pipeline_directory::{
@@ -103,6 +104,8 @@ pub(crate) struct PipelineConfig {
     pub max_activation_bytes: u64,
     /// Maximum whole-attempt duration.
     pub timeout: Duration,
+    /// `true` when operating on pre-commit guarded `agora/pipeline/2` (ADR 011 §8.5).
+    pub guarded: bool,
 }
 
 impl PipelineConfig {
@@ -166,7 +169,14 @@ impl PipelineConfig {
             max_window: max_window.clamp(1, MAX_WINDOW),
             max_activation_bytes,
             timeout,
+            guarded: false,
         })
+    }
+
+    /// Enables or disables guarded `agora/pipeline/2` pre-commit validation (ADR 011 §8.5).
+    pub(crate) fn with_guarded(mut self, guarded: bool) -> Self {
+        self.guarded = guarded;
+        self
     }
 
     /// Pins the active local stage subscription generation ID for atomic commit authorization (P0-4).
@@ -335,6 +345,24 @@ pub(crate) trait PipelineOwnerPort: Clone + Send + Sync + 'static {
         &self,
         handle: OwnerAttemptHandle,
         scale: f64,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Guarded `/2` reversible pre-commit validation: stages candidate AdamW update and inspects
+    /// global/component health without mutating live weights or moments (ADR 011 §8.7).
+    fn check_guard_step(
+        &self,
+        handle: OwnerAttemptHandle,
+        scale: f64,
+        global_norm: f64,
+        mean_loss: f64,
+        is_driver: bool,
+    ) -> impl Future<Output = Result<GuardCheckOutcome>> + Send;
+
+    /// Records a committed guarded Partial step into the owner's `SpikeGuard` and `RecoveryController`.
+    fn record_guard_committed(
+        &self,
+        mean_loss: f64,
+        global_norm: f64,
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// Marks that `Commit` transmission downstream has begun (entering uncertainty window),
@@ -591,6 +619,38 @@ impl PipelineOwnerPort for LiveOwnerPort {
         }
     }
 
+    async fn check_guard_step(
+        &self,
+        handle: OwnerAttemptHandle,
+        scale: f64,
+        global_norm: f64,
+        mean_loss: f64,
+        is_driver: bool,
+    ) -> Result<GuardCheckOutcome> {
+        match (self, handle) {
+            (Self::Partial { owner, .. }, OwnerAttemptHandle::Partial(key)) => {
+                owner
+                    .check_guard_step(key, scale, global_norm, mean_loss, is_driver)
+                    .await
+            }
+            (Self::Fallback { owner, .. }, OwnerAttemptHandle::Fallback { session_id, .. }) => {
+                owner
+                    .fallback_check_guard(session_id, global_norm, mean_loss)
+                    .await
+            }
+            _ => bail!("mismatched owner handle and port"),
+        }
+    }
+
+    async fn record_guard_committed(&self, mean_loss: f64, global_norm: f64) -> Result<()> {
+        match self {
+            Self::Partial { owner, .. } => {
+                owner.record_guard_committed(mean_loss, global_norm).await
+            }
+            Self::Fallback { .. } => Ok(()),
+        }
+    }
+
     async fn mark_commit_started(&self, handle: OwnerAttemptHandle) -> Result<Option<Instant>> {
         match (self, handle) {
             (Self::Partial { owner, .. }, OwnerAttemptHandle::Partial(key)) => {
@@ -633,8 +693,8 @@ impl PipelineOwnerPort for LiveOwnerPort {
     }
 }
 
-/// Typed error returned by [`drive_attempt`] so post-`Commit` uncertainty NEVER relies on
-/// error-string matching and ALWAYS delivers a structured [`AttemptReport`] (P0-6).
+/// Typed error returned by [`drive_attempt`] so post-`Commit` uncertainty and pre-commit
+/// guard rejections NEVER rely on error-string matching (P0-6, ADR 011 §8.8).
 #[derive(Debug)]
 pub(crate) enum DriveAttemptError {
     /// `Commit` was transmitted downstream before failure left remote state uncertain.
@@ -643,16 +703,23 @@ pub(crate) enum DriveAttemptError {
         #[allow(dead_code)]
         error: anyhow::Error,
     },
+    /// Guarded `/2` pre-commit numerical rejection (atomic zero-mutation across entire chain).
+    GuardRejected { report: Box<GuardRejectionReport> },
     /// Attempt failed cleanly before `Commit` was transmitted (zero weight mutation).
     Aborted(anyhow::Error),
 }
 
-/// Typed error returned by [`serve_edge`] separating post-decision/uncertain reports from
-/// clean pre-commit aborts (P0-6).
+/// Typed error returned by [`serve_edge`] separating post-decision/uncertain reports and
+/// pre-commit guard rejections from clean pre-commit aborts (P0-6, ADR 011 §8.8).
 #[derive(Debug)]
 pub(crate) enum ServeEdgeError {
     /// Local commit executed or `Commit` was forwarded downstream before failure.
     Uncertain(Box<AttemptReport>),
+    /// Guarded `/2` pre-commit numerical rejection (atomic zero-mutation).
+    GuardRejected {
+        #[allow(dead_code)]
+        report: Box<GuardRejectionReport>,
+    },
     /// Clean pre-decision abort (zero weight mutation).
     #[allow(dead_code)]
     Aborted(anyhow::Error),
@@ -780,6 +847,17 @@ impl<S: SendHalf, R: RecvHalf> PipeGuard<S, R> {
     fn disarm(&mut self) {
         self.tx = None;
         self.rx = None;
+    }
+
+    /// Cleanly FINishes the send half, disarms TX reset-on-drop, and awaits bounded peer
+    /// acknowledgment (`stopped()`) so QUIC delivers terminal controls (`GuardRejected` /
+    /// `AbortGuard`) reliably before the handler or service tears down (ADR 011 P0-08).
+    async fn finish_and_flush_tx(&mut self, deadline: Instant) {
+        if let Some(mut tx) = self.tx.take() {
+            let _ = tx.finish();
+            let ack_dl = deadline.min(Instant::now() + Duration::from_millis(500));
+            let _ = tokio::time::timeout_at(ack_dl, tx.stopped()).await;
+        }
     }
 }
 
@@ -1577,6 +1655,11 @@ async fn reserve_child_edge<N: PipelineNet>(
         };
         let call_guard = ActiveCallGuard::new(shared.clone(), target_peer);
 
+        let alpn = if cfg.guarded {
+            PIPELINE_GUARDED_ALPN
+        } else {
+            PIPELINE_ALPN
+        };
         let open_by = (Instant::now() + OPENING_CAP).min(deadline);
         let pair_res = tokio::select! {
             biased;
@@ -1585,7 +1668,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                     "cancelled during child dial"
                 )));
             }
-            r = timeout_at(open_by, net.open_pinned(&pin, &pinned_fact.record.address)) => {
+            r = timeout_at(open_by, net.open_pinned_with_alpn(&pin, &pinned_fact.record.address, alpn)) => {
                 r.map_err(|_| anyhow::anyhow!("child dial timed out"))
                     .and_then(|inner| inner)
             }
@@ -1623,7 +1706,7 @@ async fn reserve_child_edge<N: PipelineNet>(
             .next_edge_seq()
             .map_err(ReserveEdgeError::TerminalAttempt)?;
         let body = OpenBody {
-            version: 1,
+            version: if cfg.guarded { 2 } else { 1 },
             attempt,
             pipeline: cfg.pipeline.digest(),
             contract: cfg.contract,
@@ -1920,8 +2003,9 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
     }
     let targets_root =
         targets_root_digest(attempt, micros, &y_digests).map_err(DriveAttemptError::Aborted)?;
+    let wire_version = if cfg.guarded { 2 } else { 1 };
     let intent_hash = crate::net::protocol::pipeline::intent_digest(
-        1,
+        wire_version,
         attempt,
         cfg.service_epoch,
         cfg.pipeline.digest(),
@@ -2107,6 +2191,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
     let mut commit_sent = false;
     let mut sent_decision_hash: Option<Digest> = None;
 
+    let mut guard_rejected: Option<GuardRejectionReport> = None;
     let run_result: Result<(f64, f64, f64, bool, u64, u64, Digest)> = async {
         while !sched.is_complete() {
             // Fill window: ascending i (slice each microbatch ON DEMAND after reservation, P1-5/9).
@@ -2367,8 +2452,131 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
             (ContactRole::Partial(k), Some(gen_id)) => Some((cfg.run_id, k, gen_id)),
             _ => None,
         };
-        // Stage scaled gradients locally BEFORE transmitting Commit.
-        owner_call(deadline, &attempt_stop, owner.scale_step(handle, scale)).await?;
+        let commit_prepared_binding = if cfg.guarded {
+            // ADR 011 §8.5–8.6: Driver validates global + local candidate BEFORE CheckUpdate!
+            match owner_call(
+                deadline,
+                &attempt_stop,
+                owner.check_guard_step(handle, scale, global_norm, mean_loss, true),
+            )
+            .await?
+            {
+                GuardCheckOutcome::Ready => {}
+                GuardCheckOutcome::Rejected { report, .. } => {
+                    // P0-08: Deliver AbortGuard bounded by 1s using a fresh token (not cancelled
+                    // by commit revocation) so downstream cleanly releases candidate storage!
+                    let rej_stop = CancellationToken::new();
+                    let abort_ctrl = Control::AbortGuard {
+                        edge: child.edge,
+                        binding: prep_hash,
+                        reason: report.reason,
+                    };
+                    let _ = write_control(
+                        child.guard.tx.as_mut().unwrap(),
+                        &abort_ctrl,
+                        &mut child.tx_scratch,
+                        deadline.min(Instant::now() + Duration::from_secs(1)),
+                        &rej_stop,
+                    )
+                    .await;
+                    child.guard.finish_and_flush_tx(deadline).await;
+                    guard_rejected = Some(report);
+                    bail!("guard_rejected: local driver guard rejected attempt");
+                }
+            }
+            let check_ctrl = Control::CheckUpdate {
+                edge: child.edge,
+                prepared: prep_hash,
+                prefix: local_summary,
+                total,
+                scale_bits: scale.to_bits(),
+                loss_bits,
+                valid: norm_tokens,
+            };
+            let check_hash = write_control(
+                child.guard.tx.as_mut().unwrap(),
+                &check_ctrl,
+                &mut child.tx_scratch,
+                deadline,
+                &attempt_stop,
+            )
+            .await?;
+            let (guard_resp, guard_resp_hash) = read_control(
+                child.guard.rx.as_mut().unwrap(),
+                &mut child.rx_scratch,
+                &mut child.tx_scratch,
+                deadline,
+                &attempt_stop,
+            )
+            .await?;
+            match guard_resp {
+                Control::GuardReady {
+                    edge: gr_edge,
+                    check: gr_check,
+                    child: _,
+                    end: gr_end,
+                } => {
+                    ensure!(
+                        gr_edge == child.edge && gr_check == check_hash && gr_end == child.end,
+                        "GuardReady binding mismatch at driver"
+                    );
+                    guard_commit_binding(prep_hash, check_hash, guard_resp_hash)
+                }
+                Control::GuardRejected {
+                    edge: r_edge,
+                    binding: r_binding,
+                    stage: r_stage,
+                    reason: r_reason,
+                    source: r_source,
+                    component: r_comp,
+                    observed_bits,
+                    median_bits,
+                    mad_bits,
+                    threshold_bits,
+                } => {
+                    ensure!(
+                        r_edge == child.edge && r_binding == check_hash,
+                        "GuardRejected binding mismatch at driver"
+                    );
+                    // P0-09: Reject out-of-suffix stage claims and non-finite scalar payloads!
+                    ensure!(
+                        r_stage >= 1 && r_stage < cfg.pipeline.stage_count(),
+                        "GuardRejected stage {r_stage} outside authenticated downstream suffix"
+                    );
+                    let finite_opt = |b: Option<u64>| -> Option<f64> {
+                        b.map(f64::from_bits).filter(|v| v.is_finite())
+                    };
+                    guard_rejected = Some(GuardRejectionReport {
+                        stage: r_stage,
+                        reason: r_reason,
+                        source: r_source,
+                        component: r_comp,
+                        component_name: None,
+                        mean_loss: mean_loss.is_finite().then_some(mean_loss),
+                        global_grad_norm: global_norm.is_finite().then_some(global_norm),
+                        observed: finite_opt(observed_bits),
+                        median: finite_opt(median_bits),
+                        mad: finite_opt(mad_bits),
+                        threshold: finite_opt(threshold_bits),
+                        existing_weights_unsafe: false,
+                        local_origin: false,
+                        consecutive_rejections: 0,
+                        recovery_tier: 1,
+                        local_healthy: false,
+                        fail_closed: false,
+                    });
+                    bail!("guard_rejected: downstream stage {r_stage} rejected candidate");
+                }
+                other => {
+                    child.guard.set_code(RESET_PROTOCOL);
+                    bail!("expected GuardReady or GuardRejected, got {other:?}");
+                }
+            }
+        } else {
+            // Unguarded `/1`: stage scaled gradients locally BEFORE transmitting Commit.
+            owner_call(deadline, &attempt_stop, owner.scale_step(handle, scale)).await?;
+            prep_hash
+        };
         let writer_dl =
             owner_call(deadline, &attempt_stop, owner.mark_commit_started(handle)).await?;
         // P0-4: Reauthorize IMMEDIATELY before downstream Commit transmission (including exact
@@ -2387,7 +2595,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
 
         let commit_ctrl = Control::Commit {
             edge: child.edge,
-            prepared: prep_hash,
+            prepared: commit_prepared_binding,
             prefix: local_summary,
             total,
             scale_bits: scale.to_bits(),
@@ -2464,6 +2672,9 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
         });
         let (local_updated, param_version, credit_tokens) =
             owner.commit_or_finish(handle, auth).await?;
+        if cfg.guarded && local_updated {
+            let _ = owner.record_guard_committed(mean_loss, global_norm).await;
+        }
         Ok((
             mean_loss,
             global_norm,
@@ -2525,6 +2736,11 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
         Err(err) => {
             let _ = owner.abort_attempt(handle).await;
             cancel_guard.disarm();
+            if let Some(report) = guard_rejected {
+                return Err(DriveAttemptError::GuardRejected {
+                    report: Box::new(report),
+                });
+            }
             // P1-24: Record failure cooldown on every post-admission failure!
             if !err.to_string().contains("sentinel_rejected") {
                 let mut st = shared.lock().unwrap();
@@ -2636,7 +2852,8 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
     // extends the sender's advertised `remaining_ms` budget!
     let open_received_at = Instant::now();
 
-    let edge = match net.check_open(remote, &open_ctrl) {
+    let expected_wire_ver = if cfg.guarded { 2 } else { 1 };
+    let edge = match net.check_open_version(remote, &open_ctrl, expected_wire_ver) {
         Ok(e) => e,
         Err(err) => {
             let _ = write_control(
@@ -3278,6 +3495,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         Option<f64>,
         bool,
     );
+    let mut local_guard_rejected: Option<GuardRejectionReport> = None;
     let serve_res: Result<ServeOutcome> = async {
         machine.on_admitted(net.now(), edge, body.micros)?;
         let path = machine.on_ready(net.now(), local_end, negotiated_w, child_path)?;
@@ -3867,6 +4085,304 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         )
         .await?;
 
+        // Guarded `/2` reversible CheckUpdate/GuardReady exchange BEFORE Commit (ADR 011 §8.5–8.7).
+        let (expected_commit_prepared, child_expected_commit_prepared, approved_decision) =
+            if cfg.guarded {
+                let (cu_ctrl, check_hash) = read_control(
+                    guard.rx.as_mut().unwrap(),
+                    &mut rx_scratch,
+                    &mut tx_scratch,
+                    deadline,
+                    &attempt_stop,
+                )
+                .await?;
+                match cu_ctrl {
+                    Control::AbortGuard {
+                        edge: ab_edge,
+                        binding: ab_binding,
+                        reason: ab_reason,
+                    } => {
+                        ensure!(
+                            ab_edge == edge && ab_binding == prep_hash,
+                            "AbortGuard binding mismatch"
+                        );
+                        if let Some(c) = child.as_mut() {
+                            let _ = write_control(
+                                c.guard.tx.as_mut().unwrap(),
+                                &Control::AbortGuard {
+                                    edge: c.edge,
+                                    binding: child_prep_hash,
+                                    reason: ab_reason,
+                                },
+                                &mut c.tx_scratch,
+                                deadline.min(Instant::now() + Duration::from_secs(1)),
+                                &attempt_stop,
+                            )
+                            .await;
+                            c.guard.finish_and_flush_tx(deadline).await;
+                        }
+                        local_guard_rejected = Some(GuardRejectionReport {
+                            stage: 0,
+                            reason: ab_reason,
+                            source: crate::core::SpikeSourceCode::GlobalGradNorm,
+                            component: None,
+                            component_name: None,
+                            mean_loss: None,
+                            global_grad_norm: None,
+                            observed: None,
+                            median: None,
+                            mad: None,
+                            threshold: None,
+                            existing_weights_unsafe: false,
+                            local_origin: false,
+                            consecutive_rejections: 0,
+                            recovery_tier: 1,
+                            local_healthy: false,
+                            fail_closed: false,
+                        });
+                        bail!("guard_rejected: upstream aborted prior to commit");
+                    }
+                    Control::CheckUpdate {
+                        edge: cu_edge,
+                        prepared: cu_prep,
+                        prefix: cu_prefix,
+                        total: cu_total,
+                        scale_bits: cu_scale_bits,
+                        loss_bits: cu_loss_bits,
+                        valid: cu_valid,
+                    } => {
+                        ensure!(
+                            cu_edge == edge
+                                && cu_prep == prep_hash
+                                && cu_loss_bits == machine.loss_sum_f64.to_bits()
+                                && cu_valid == norm_tokens,
+                            "CheckUpdate edge/prepared/loss binding mismatch"
+                        );
+                        let cu_scale = Summary::verify_commit_decision(
+                            &cu_prefix,
+                            &suffix,
+                            &local_summary,
+                            &cu_total,
+                            cu_scale_bits,
+                            cfg.pipeline.stage_count(),
+                            cfg.total_params,
+                        )?;
+                        let cu_global_norm = cu_total.norm()?;
+                        let cu_mean_loss = machine.loss_sum_f64 / (norm_tokens as f64);
+
+                        match owner_call(
+                            deadline,
+                            &attempt_stop,
+                            owner.check_guard_step(
+                                handle,
+                                cu_scale,
+                                cu_global_norm,
+                                cu_mean_loss,
+                                false,
+                            ),
+                        )
+                        .await?
+                        {
+                            GuardCheckOutcome::Ready => {}
+                            GuardCheckOutcome::Rejected { report, .. } => {
+                                // P0-08: Transmit AbortGuard/GuardRejected using a fresh bounded token
+                                // so local commit revocation never cancels rejection delivery!
+                                let rej_stop = CancellationToken::new();
+                                if let Some(c) = child.as_mut() {
+                                    let _ = write_control(
+                                        c.guard.tx.as_mut().unwrap(),
+                                        &Control::AbortGuard {
+                                            edge: c.edge,
+                                            binding: child_prep_hash,
+                                            reason: report.reason,
+                                        },
+                                        &mut c.tx_scratch,
+                                        deadline.min(Instant::now() + Duration::from_secs(1)),
+                                        &rej_stop,
+                                    )
+                                    .await;
+                                    c.guard.finish_and_flush_tx(deadline).await;
+                                }
+                                let rej_ctrl = Control::GuardRejected {
+                                    edge,
+                                    binding: check_hash,
+                                    stage: report.stage,
+                                    reason: report.reason,
+                                    source: report.source,
+                                    component: report.component,
+                                    observed_bits: report.observed.map(f64::to_bits),
+                                    median_bits: report.median.map(f64::to_bits),
+                                    mad_bits: report.mad.map(f64::to_bits),
+                                    threshold_bits: report.threshold.map(f64::to_bits),
+                                };
+                                let _ = write_control(
+                                    guard.tx.as_mut().unwrap(),
+                                    &rej_ctrl,
+                                    &mut tx_scratch,
+                                    deadline.min(Instant::now() + Duration::from_secs(1)),
+                                    &rej_stop,
+                                )
+                                .await;
+                                guard.finish_and_flush_tx(deadline).await;
+                                local_guard_rejected = Some(report);
+                                bail!("guard_rejected: local worker rejected candidate");
+                            }
+                        }
+
+                        // Forward CheckUpdate downstream if non-terminal.
+                        let (child_ready_hash, child_commit_prep) = if let Some(c) = child.as_mut()
+                        {
+                            let child_prefix = cu_prefix.combine(&local_summary)?;
+                            let child_cu = Control::CheckUpdate {
+                                edge: c.edge,
+                                prepared: child_prep_hash,
+                                prefix: child_prefix,
+                                total: cu_total,
+                                scale_bits: cu_scale_bits,
+                                loss_bits: cu_loss_bits,
+                                valid: cu_valid,
+                            };
+                            let c_check_hash = write_control(
+                                c.guard.tx.as_mut().unwrap(),
+                                &child_cu,
+                                &mut c.tx_scratch,
+                                deadline,
+                                &attempt_stop,
+                            )
+                            .await?;
+                            let (c_resp, c_resp_hash) = read_control_with_parent(
+                                c.guard.rx.as_mut().unwrap(),
+                                guard.tx.as_mut().unwrap(),
+                                &mut c.rx_scratch,
+                                &mut c.tx_scratch,
+                                deadline,
+                                &attempt_stop,
+                            )
+                            .await?;
+                            match c_resp {
+                                Control::GuardReady {
+                                    edge: cre,
+                                    check: crc,
+                                    child: _,
+                                    end: crend,
+                                } => {
+                                    ensure!(
+                                        cre == c.edge && crc == c_check_hash && crend == c.end,
+                                        "child GuardReady binding mismatch"
+                                    );
+                                    (
+                                        c_resp_hash,
+                                        guard_commit_binding(
+                                            child_prep_hash,
+                                            c_check_hash,
+                                            c_resp_hash,
+                                        ),
+                                    )
+                                }
+                                Control::GuardRejected {
+                                    edge: r_edge,
+                                    binding: r_binding,
+                                    stage: r_stage,
+                                    reason: r_reason,
+                                    source: r_source,
+                                    component: r_comp,
+                                    observed_bits,
+                                    median_bits,
+                                    mad_bits,
+                                    threshold_bits,
+                                } => {
+                                    ensure!(
+                                        r_edge == c.edge && r_binding == c_check_hash,
+                                        "child GuardRejected binding mismatch"
+                                    );
+                                    ensure!(
+                                        r_stage >= local_end && r_stage < cfg.pipeline.stage_count(),
+                                        "child GuardRejected stage {r_stage} outside suffix [{local_end}, {})",
+                                        cfg.pipeline.stage_count()
+                                    );
+                                    let rej_stop = CancellationToken::new();
+                                    let fwd_rej = Control::GuardRejected {
+                                        edge,
+                                        binding: check_hash,
+                                        stage: r_stage,
+                                        reason: r_reason,
+                                        source: r_source,
+                                        component: r_comp,
+                                        observed_bits,
+                                        median_bits,
+                                        mad_bits,
+                                        threshold_bits,
+                                    };
+                                    let _ = write_control(
+                                        guard.tx.as_mut().unwrap(),
+                                        &fwd_rej,
+                                        &mut tx_scratch,
+                                        deadline.min(Instant::now() + Duration::from_secs(1)),
+                                        &rej_stop,
+                                    )
+                                    .await;
+                                    guard.finish_and_flush_tx(deadline).await;
+                                    local_guard_rejected = Some(GuardRejectionReport {
+                                        stage: r_stage,
+                                        reason: r_reason,
+                                        source: r_source,
+                                        component: r_comp,
+                                        component_name: None,
+                                        mean_loss: cu_mean_loss.is_finite().then_some(cu_mean_loss),
+                                        global_grad_norm: cu_global_norm
+                                            .is_finite()
+                                            .then_some(cu_global_norm),
+                                        observed: observed_bits.map(f64::from_bits),
+                                        median: median_bits.map(f64::from_bits),
+                                        mad: mad_bits.map(f64::from_bits),
+                                        threshold: threshold_bits.map(f64::from_bits),
+                                        existing_weights_unsafe: false,
+                                        local_origin: false,
+                                        consecutive_rejections: 0,
+                                        recovery_tier: 1,
+                                        local_healthy: false,
+                                        fail_closed: false,
+                                    });
+                                    bail!("guard_rejected: child stage {r_stage} rejected candidate");
+                                }
+                                other => {
+                                    c.guard.set_code(RESET_PROTOCOL);
+                                    bail!("expected child GuardReady or GuardRejected, got {other:?}");
+                                }
+                            }
+                        } else {
+                            ([0u8; 32], child_prep_hash)
+                        };
+
+                        let ready_ctrl = Control::GuardReady {
+                            edge,
+                            check: check_hash,
+                            child: child_ready_hash,
+                            end: local_end,
+                        };
+                        let our_ready_hash = write_control(
+                            guard.tx.as_mut().unwrap(),
+                            &ready_ctrl,
+                            &mut tx_scratch,
+                            deadline,
+                            &attempt_stop,
+                        )
+                        .await?;
+                        (
+                            guard_commit_binding(prep_hash, check_hash, our_ready_hash),
+                            child_commit_prep,
+                            Some((cu_prefix, cu_total, cu_scale_bits)),
+                        )
+                    }
+                    other => {
+                        guard.set_code(RESET_PROTOCOL);
+                        bail!("expected CheckUpdate or AbortGuard on /2, got {other:?}");
+                    }
+                }
+            } else {
+                (prep_hash, child_prep_hash, None)
+            };
+
         // Wait for parent Commit + clean EOF.
         let (commit_ctrl, decision_hash) = read_control(
             guard.rx.as_mut().unwrap(),
@@ -3888,7 +4404,13 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             guard.set_code(RESET_PROTOCOL);
             bail!("expected Commit, got {commit_ctrl:?}");
         };
-        if cm_edge != edge || prepared != prep_hash {
+        let decision_matches_approved = match approved_decision {
+            Some((ap_prefix, ap_total, ap_scale)) => {
+                prefix == ap_prefix && total == ap_total && scale_bits == ap_scale
+            }
+            None => true,
+        };
+        if cm_edge != edge || prepared != expected_commit_prepared || !decision_matches_approved {
             guard.set_code(RESET_PROTOCOL);
             // P0-9: Release mutex BEFORE calling net.accuse!
             let acc = {
@@ -3905,7 +4427,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             if let Some(a) = acc {
                 net.accuse(a);
             }
-            bail!("Commit edge/prepared binding mismatch");
+            bail!("Commit edge/prepared/approved-decision binding mismatch");
         }
         let scale = match Summary::verify_commit_decision(
             &prefix,
@@ -3939,14 +4461,17 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         let global_norm = total.norm()?;
         let mean_loss = machine.loss_sum_f64 / (norm_tokens as f64);
 
-        // Stage scaled gradients locally BEFORE forwarding Commit downstream.
-        owner_call(deadline, &attempt_stop, owner.scale_step(handle, scale)).await?;
+        // On `/1`, stage scaled gradients locally BEFORE forwarding Commit downstream.
+        // On `/2`, the guarded candidate is already staged in `WorkerPhase::GuardReady`.
+        if !cfg.guarded {
+            owner_call(deadline, &attempt_stop, owner.scale_step(handle, scale)).await?;
+        }
         let mut commit_pins = vec![client_pin, driver_pin];
         if let Some(c) = child.as_ref() {
             commit_pins.push(c.pin);
         }
         incoming_decision_hash = Some(decision_hash);
-        machine.on_commit(net.now(), prepared, decision_hash, child.is_some())?;
+        machine.on_commit(net.now(), prep_hash, decision_hash, child.is_some())?;
 
         let active_stage = match (cfg.role, cfg.stage_generation) {
             (ContactRole::Partial(k), Some(gen_id)) => Some((cfg.run_id, k, gen_id)),
@@ -3973,7 +4498,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             let child_prefix = prefix.combine(&local_summary)?;
             let child_commit = Control::Commit {
                 edge: c.edge,
-                prepared: child_prep_hash,
+                prepared: child_expected_commit_prepared,
                 prefix: child_prefix,
                 total,
                 scale_bits,
@@ -4059,6 +4584,9 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         });
         let (local_updated, param_version, credit_tokens) =
             owner.commit_or_finish(handle, auth).await?;
+        if cfg.guarded && local_updated {
+            let _ = owner.record_guard_committed(mean_loss, global_norm).await;
+        }
         local_committed = local_updated;
         committed_param_ver = param_version;
         committed_tokens = credit_tokens;
@@ -4167,6 +4695,11 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 let _ = owner.abort_attempt(handle).await;
             }
             cancel_guard.disarm();
+            if let Some(report) = local_guard_rejected {
+                return Err(ServeEdgeError::GuardRejected {
+                    report: Box::new(report),
+                });
+            }
             // P1-24: Update child failure cooldown on post-admission errors!
             if let Some(c) = &child
                 && !err.to_string().contains("sentinel_rejected")

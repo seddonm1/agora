@@ -12,10 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use super::matchmaking::RoundLimits;
 use super::{PeerId, RunId};
-use crate::models::spec::{Digest, StageId};
+use crate::{
+    core::{SpikeReasonCode, SpikeSourceCode},
+    models::spec::{Digest, StageId},
+};
 
 /// Dedicated ALPN isolating `agora/pipeline/1` activation/gradient RPC streams.
 pub const PIPELINE_ALPN: &[u8] = b"agora/pipeline/1";
+/// Dedicated ALPN isolating `agora/pipeline/2` pre-commit guarded pipeline RPC streams (ADR 011 §8.5).
+pub const PIPELINE_GUARDED_ALPN: &[u8] = b"agora/pipeline/2";
 /// Maximum serialized byte length of one canonical [`Control`] frame.
 pub const MAX_PIPELINE_CONTROL_BYTES: usize = 1_024;
 /// Maximum logical tensor decoded payload bytes (256 MiB).
@@ -120,11 +125,17 @@ pub struct OpenBody {
 }
 
 impl OpenBody {
-    /// Validates basic structural invariants of `OpenBody`.
+    /// Validates basic structural invariants of `OpenBody` for wire schema version `1` (`/1`).
     pub fn validate_structural(&self) -> Result<()> {
+        self.validate_structural_version(1)
+    }
+
+    /// Validates basic structural invariants of `OpenBody` for explicit wire schema `expected_version`
+    /// (`1` for `agora/pipeline/1`, `2` for guarded `agora/pipeline/2`).
+    pub fn validate_structural_version(&self, expected_version: u8) -> Result<()> {
         ensure!(
-            self.version == 1,
-            "unsupported pipeline wire version {}",
+            self.version == expected_version && matches!(expected_version, 1 | 2),
+            "unsupported pipeline wire version {} (expected {expected_version})",
             self.version
         );
         ensure!(self.attempt.seq > 0, "attempt seq must be positive");
@@ -201,9 +212,9 @@ impl OpenBody {
         u64::from(self.microbatch_rows()) * u64::from(self.context)
     }
 
-    /// Canonical postcard bytes of this body.
+    /// Canonical postcard bytes of this body (accepting wire versions 1 or 2).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
-        self.validate_structural()?;
+        self.validate_structural_version(self.version)?;
         Ok(postcard::to_allocvec(self)?)
     }
 
@@ -755,6 +766,123 @@ pub enum Control {
         /// Post-step parameter version for Partial (`0` for fallback).
         param_version: u64,
     },
+    /// Guarded `/2` reversible validation request carrying the global gradient decision BEFORE `Commit`.
+    CheckUpdate {
+        /// Edge digest.
+        edge: Digest,
+        /// Exact `control_hash` of the receiver's `Prepared` control.
+        prepared: Digest,
+        /// Accumulated prefix gradient summary covering `[0, to)`.
+        prefix: Summary,
+        /// Full-path accumulated gradient summary covering `[0, S)`.
+        total: Summary,
+        /// Agreed global unit L2 clip scale as IEEE `f64` bits.
+        scale_bits: u64,
+        /// Ordered f64 sum of all `M` microbatch loss sums as IEEE bits.
+        loss_bits: u64,
+        /// Total valid tokens `N = B * T`.
+        valid: u64,
+    },
+    /// Guarded `/2` upstream acknowledgement that every stage in `[to, S)` validated its candidate.
+    GuardReady {
+        /// Edge digest.
+        edge: Digest,
+        /// Exact `control_hash` of the received `CheckUpdate` control.
+        check: Digest,
+        /// Hash of child's `GuardReady` control (or all-zero for final stage).
+        child: Digest,
+        /// Echoed `Ready.end`.
+        end: StageId,
+    },
+    /// Guarded `/2` upstream numerical rejection sent prior to `Commit` (zero live mutation).
+    GuardRejected {
+        /// Edge digest.
+        edge: Digest,
+        /// Exact preceding transcript or `CheckUpdate` binding hash.
+        binding: Digest,
+        /// Pipeline stage that detected the violation.
+        stage: StageId,
+        /// Primary rejection reason code.
+        reason: SpikeReasonCode,
+        /// Specific triggering scalar/tensor source.
+        source: SpikeSourceCode,
+        /// Optional component index within `stage`.
+        component: Option<u16>,
+        /// Optional finite observed triggering value as IEEE `f64` bits.
+        observed_bits: Option<u64>,
+        /// Optional rolling baseline median as IEEE `f64` bits.
+        median_bits: Option<u64>,
+        /// Optional rolling baseline MAD as IEEE `f64` bits.
+        mad_bits: Option<u64>,
+        /// Optional violated threshold as IEEE `f64` bits.
+        threshold_bits: Option<u64>,
+    },
+    /// Guarded `/2` downstream cancellation sent when upstream rejects prior to `Commit`.
+    AbortGuard {
+        /// Edge digest.
+        edge: Digest,
+        /// Exact preceding `Prepared` or `CheckUpdate` binding hash.
+        binding: Digest,
+        /// Primary rejection reason code.
+        reason: SpikeReasonCode,
+    },
+}
+
+/// Typed numerical guard rejection report carried cleanly across `/2` pipeline boundaries
+/// without error-string matching (ADR 011 §8.8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardRejectionReport {
+    /// Pipeline stage where the violation originated (`0` for driver global guard).
+    pub stage: StageId,
+    /// Primary spike classification.
+    pub reason: SpikeReasonCode,
+    /// Specific scalar or tensor source.
+    pub source: SpikeSourceCode,
+    /// Optional component group index within `stage`.
+    pub component: Option<u16>,
+    /// Optional resolved logical component name (when local).
+    pub component_name: Option<String>,
+    /// Mean training loss across the batch (if finite).
+    pub mean_loss: Option<f64>,
+    /// Pre-clip global L2 gradient norm (if finite).
+    pub global_grad_norm: Option<f64>,
+    /// Observed finite triggering scalar.
+    pub observed: Option<f64>,
+    /// Rolling median baseline (when adaptive).
+    pub median: Option<f64>,
+    /// Rolling MAD baseline (when adaptive).
+    pub mad: Option<f64>,
+    /// Violated threshold.
+    pub threshold: Option<f64>,
+    /// `true` when existing committed weights on the local node are unsafe.
+    pub existing_weights_unsafe: bool,
+    /// `true` when this node originated the rejection (vs propagating a remote stage's rejection).
+    pub local_origin: bool,
+    /// Consecutive locally established rejection streak at the time of this rejection.
+    pub consecutive_rejections: u32,
+    /// Recovery tier triggered by this rejection (`1`, `2`, or `3`).
+    pub recovery_tier: u8,
+    /// `true` iff the local node was in `WorkerHealth::Healthy` (not `Stabilizing`/fenced)
+    /// when this rejection occurred (gates organization quarantine vote eligibility — P0-09).
+    pub local_healthy: bool,
+    /// `true` iff this rejection exhausted the local recovery budget and requires terminal fail-closed stop.
+    pub fail_closed: bool,
+}
+
+/// Computes the cryptographic `/2` `Commit.prepared` binding tying together `Prepared`,
+/// `CheckUpdate`, and `GuardReady` under the dedicated `agora-pipeline-v2/` domain (ADR 011 P1-15).
+pub fn guard_commit_binding(
+    prepared_hash: Digest,
+    check_hash: Digest,
+    guard_ready_hash: Digest,
+) -> Digest {
+    let mut h = blake3::Hasher::new();
+    h.update(b"agora-pipeline-v2/guard-commit");
+    h.update(&[0u8]);
+    h.update(&prepared_hash);
+    h.update(&check_hash);
+    h.update(&guard_ready_hash);
+    *h.finalize().as_bytes()
 }
 
 /// Computes `H(tag, parts...) = BLAKE3("agora-pipeline-v1/" || tag || 0x00 || parts...)`.
@@ -944,7 +1072,8 @@ pub fn sign_open(invite_key: &[u8; 32], body: OpenBody) -> Result<Control> {
     })
 }
 
-/// Verifies `open`'s invite MAC proof in constant time and authenticated `(remote, local)` peers.
+/// Verifies `open`'s invite MAC proof in constant time and authenticated `(remote, local)` peers
+/// for wire schema version `1` (`agora/pipeline/1`).
 ///
 /// Returns `edge = H("open", postcard(body))`.
 pub fn verify_open_proof(
@@ -953,10 +1082,22 @@ pub fn verify_open_proof(
     local: PeerId,
     open: &Control,
 ) -> Result<Digest> {
+    verify_open_proof_version(invite_key, remote, local, open, 1)
+}
+
+/// Verifies `open`'s invite MAC proof in constant time and authenticated `(remote, local)` peers
+/// for explicit wire schema `expected_version` (`1` for `/1`, `2` for guarded `/2`).
+pub fn verify_open_proof_version(
+    invite_key: &[u8; 32],
+    remote: PeerId,
+    local: PeerId,
+    open: &Control,
+    expected_version: u8,
+) -> Result<Digest> {
     let Control::Open { body, proof } = open else {
         bail!("expected Control::Open");
     };
-    body.validate_structural()?;
+    body.validate_structural_version(expected_version)?;
     ensure!(
         body.client.peer == remote && body.server.peer == local,
         "pipeline open peer identity mismatch"
@@ -1674,6 +1815,69 @@ mod tests {
             }
         );
         assert!(!m.abort()); // idempotent
+        Ok(())
+    }
+
+    /// Scenario: Encodes and decodes all four guarded `agora/pipeline/2` control messages
+    /// (`CheckUpdate`, `GuardReady`, `GuardRejected`, `AbortGuard`), checks `OpenBody` version
+    /// separation (`1` vs `2`), and validates `guard_commit_binding` sensitivity.
+    /// Guarantees: Every `/2` control fits well within `MAX_PIPELINE_CONTROL_BYTES` (1,024 B),
+    /// round-trips canonically, `/1` rejects version-2 opens and `/2` rejects version-1 opens,
+    /// and mutating any of `(prepared, check, guard_ready)` changes the `Commit` binding digest.
+    #[test]
+    fn pipeline_v2_guarded_controls_fit_budget_and_roundtrip() -> Result<()> {
+        let s0 = Summary::new(0, 1, 100, 1.5, 2.0)?;
+        let s1 = Summary::new(1, 2, 100, 1.5, 2.0)?;
+        let total = s0.combine(&s1)?;
+        let controls = vec![
+            Control::CheckUpdate {
+                edge: [1; 32],
+                prepared: [2; 32],
+                prefix: s0,
+                total,
+                scale_bits: total.clip_scale()?.to_bits(),
+                loss_bits: 2.75f64.to_bits(),
+                valid: 128,
+            },
+            Control::GuardReady {
+                edge: [1; 32],
+                check: [3; 32],
+                child: [4; 32],
+                end: 2,
+            },
+            Control::GuardRejected {
+                edge: [1; 32],
+                binding: [3; 32],
+                stage: 1,
+                reason: SpikeReasonCode::ParamNormBlowup,
+                source: SpikeSourceCode::CandidateParameter,
+                component: Some(2),
+                observed_bits: Some(150.0f64.to_bits()),
+                median_bits: Some(1.2f64.to_bits()),
+                mad_bits: Some(0.1f64.to_bits()),
+                threshold_bits: Some(100.0f64.to_bits()),
+            },
+            Control::AbortGuard {
+                edge: [1; 32],
+                binding: [2; 32],
+                reason: SpikeReasonCode::DownwardLossDrop,
+            },
+        ];
+        for ctrl in controls {
+            let body = encode_control_body(&ctrl)?;
+            assert!(
+                body.len() <= MAX_PIPELINE_CONTROL_BYTES,
+                "control {:?} exceeded 1024B ({})",
+                ctrl,
+                body.len()
+            );
+            assert_eq!(decode_control_body(&body)?, ctrl);
+        }
+
+        let b0 = guard_commit_binding([1; 32], [2; 32], [3; 32]);
+        assert_ne!(b0, guard_commit_binding([9; 32], [2; 32], [3; 32]));
+        assert_ne!(b0, guard_commit_binding([1; 32], [9; 32], [3; 32]));
+        assert_ne!(b0, guard_commit_binding([1; 32], [2; 32], [9; 32]));
         Ok(())
     }
 }

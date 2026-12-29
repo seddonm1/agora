@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use super::{budget::ByteBudget, streams::SpartaDispatcher};
 use crate::{
     core::server::stage_worker::AttemptCancel,
+    data::{CorpusId, DocumentCoordinate},
     models::spec::{Digest, StageId},
     net::protocol::{
         AveragingMode, GroupId, PeerId, RunId,
@@ -23,6 +24,7 @@ use crate::{
         observer::{DocOrder, ObserverFact, ObserverRecordV1},
         pipeline::{Control as PipelineControl, OpenBody as PipelineOpenBody},
         pipeline_directory::{PipelineFact, PipelineRecordV1, RoutePin},
+        quarantine::QuarantineVote,
         scheduling::Remotes,
         sentinel::Accusation,
     },
@@ -182,6 +184,28 @@ pub trait Organization: Clone + Send + Sync + 'static {
     fn attest_work_receipt(&self, attestation: ReceiptAttestation);
 }
 
+/// Capability for publishing and observing organization-wide document quarantine votes
+/// (ADR 011 §10–11).
+pub trait QuarantineOrg: Organization {
+    /// Watch handle waking whenever projected quarantine votes or ban eligibility change.
+    type QuarantineWatch: MembershipWatch;
+
+    /// Clones a watch handle that wakes whenever quarantine state or bans change.
+    fn quarantine_watch(&self) -> Self::QuarantineWatch;
+
+    /// Publishes an author-bound [`QuarantineVote`] through the bounded org-doc queue.
+    fn publish_quarantine_vote(&self, vote: QuarantineVote) -> Result<()>;
+
+    /// Returns deterministically ordered qualifying remote exclusions for `corpus`,
+    /// lazily excluding self-authored and banned-peer votes and capped by `limit`.
+    fn quarantine_snapshot(
+        &self,
+        corpus: CorpusId,
+        quorum: usize,
+        limit: usize,
+    ) -> Vec<DocumentCoordinate>;
+}
+
 /// Capability for observing and publishing `observer/<peer>` directory records.
 pub trait ObserverOrg: Organization {
     /// Watch handle waking whenever the Observer directory or ban table changes.
@@ -272,8 +296,14 @@ pub(crate) trait PipelineNet: StreamTransport + PipelineOrg {
     /// Signs `body` into an invite-authenticated [`PipelineControl::Open`].
     fn sign_open(&self, body: PipelineOpenBody) -> Result<PipelineControl>;
 
-    /// Verifies an incoming [`PipelineControl::Open`] MAC proof and peer identities.
-    fn check_open(&self, remote: PeerId, open: &PipelineControl) -> Result<Digest>;
+    /// Verifies an incoming [`PipelineControl::Open`] MAC proof and peer identities for explicit
+    /// wire version (`1` for `/1`, `2` for guarded `/2`).
+    fn check_open_version(
+        &self,
+        remote: PeerId,
+        open: &PipelineControl,
+        version: u8,
+    ) -> Result<Digest>;
 
     /// Verifies that `pin` is still authorized (not banned, not withdrawn/evicted, matching
     /// epoch and revocation generation — P0-5).
@@ -319,6 +349,17 @@ pub(crate) trait PipelineNet: StreamTransport + PipelineOrg {
         &'a self,
         pin: &'a RoutePin,
         address: &'a [u8],
+    ) -> OpenPinnedFuture<'a, Self::Send, Self::Recv> {
+        self.open_pinned_with_alpn(pin, address, crate::net::protocol::pipeline::PIPELINE_ALPN)
+    }
+
+    /// Opens a pipeline stream with explicit ALPN (`agora/pipeline/1` or guarded `agora/pipeline/2`)
+    /// to the explicitly pinned route target.
+    fn open_pinned_with_alpn<'a>(
+        &'a self,
+        pin: &'a RoutePin,
+        address: &'a [u8],
+        alpn: &'static [u8],
     ) -> OpenPinnedFuture<'a, Self::Send, Self::Recv>;
 }
 

@@ -8,8 +8,10 @@ use std::{fs, io::Read, net::SocketAddr, path::Path, path::PathBuf, time::Durati
 
 use agora_server::{
     core::{
-        BootstrapFromObserver, ObserverConfig, ObserverOptions, Participation, PipelineOptions,
-        PipelineRole, RunPlanV1, TrainOptions, TrainingConfig,
+        BootstrapFromObserver, ComponentMonitoringConfig, ObserverConfig, ObserverOptions,
+        ObserverSafetyOptions, Participation, PipelineOptions, PipelineRole,
+        QuarantineProjectionConfig, RecoveryConfig, RecoveryObserverConfig, RunPlanV1,
+        SpikeGuardConfig, TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::{
             descriptor::parse_hex_digest,
             partial::{
@@ -21,7 +23,10 @@ use agora_server::{
     models::spec::{Digest, Split},
     net::{
         Invite,
-        protocol::sentinel::{SentinelConfig, SentinelMode},
+        protocol::{
+            quarantine::QuarantineConfig,
+            sentinel::{SentinelConfig, SentinelMode},
+        },
     },
     tch::{DEFAULT_PARTITION_SEED, WirePrecision},
 };
@@ -142,6 +147,259 @@ impl BootstrapJson {
     }
 }
 
+/// Strict JSON schema for pre-commit numerical spike guard tuning (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SpikeGuardJson {
+    enabled: Option<bool>,
+    window_size: Option<usize>,
+    warmup_steps: Option<usize>,
+    grad_mad_multiplier: Option<f64>,
+    grad_ratio: Option<f64>,
+    grad_abs_max: Option<f64>,
+    grad_min_delta: Option<f64>,
+    loss_mad_multiplier: Option<f64>,
+    loss_drop_fraction: Option<f64>,
+    loss_min_drop: Option<f64>,
+    loss_floor: Option<f64>,
+    max_param_rms: Option<f64>,
+    max_param_abs: Option<f64>,
+    max_component_jump: Option<f64>,
+    component_rms_floor: Option<f64>,
+    max_update_relative: Option<f64>,
+    max_update_abs: Option<f64>,
+    component_report_every: Option<usize>,
+    drift_window: Option<usize>,
+    drift_ratio: Option<f64>,
+}
+
+impl SpikeGuardJson {
+    fn into_config(self) -> SpikeGuardConfig {
+        let d = SpikeGuardConfig::default();
+        SpikeGuardConfig {
+            window_size: self.window_size.unwrap_or(d.window_size),
+            warmup_steps: self.warmup_steps.unwrap_or(d.warmup_steps),
+            grad_mad_multiplier: self.grad_mad_multiplier.unwrap_or(d.grad_mad_multiplier),
+            grad_ratio: self.grad_ratio.unwrap_or(d.grad_ratio),
+            grad_abs_max: self.grad_abs_max.unwrap_or(d.grad_abs_max),
+            grad_min_delta: self.grad_min_delta.unwrap_or(d.grad_min_delta),
+            loss_mad_multiplier: self.loss_mad_multiplier.unwrap_or(d.loss_mad_multiplier),
+            loss_drop_fraction: self.loss_drop_fraction.unwrap_or(d.loss_drop_fraction),
+            loss_min_drop: self.loss_min_drop.unwrap_or(d.loss_min_drop),
+            loss_floor: self.loss_floor.unwrap_or(d.loss_floor),
+            max_param_rms: self.max_param_rms.unwrap_or(d.max_param_rms),
+            max_param_abs: self.max_param_abs.unwrap_or(d.max_param_abs),
+            max_component_jump: self.max_component_jump.unwrap_or(d.max_component_jump),
+            component_rms_floor: self.component_rms_floor.unwrap_or(d.component_rms_floor),
+            max_update_relative: self.max_update_relative.unwrap_or(d.max_update_relative),
+            max_update_abs: self.max_update_abs.unwrap_or(d.max_update_abs),
+            component_report_every: self
+                .component_report_every
+                .unwrap_or(d.component_report_every),
+            drift_window: self.drift_window.unwrap_or(d.drift_window),
+            drift_ratio: self.drift_ratio.unwrap_or(d.drift_ratio),
+        }
+    }
+}
+
+/// Strict JSON schema for tiered worker self-recovery (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RecoveryJson {
+    optimizer_reset_after: Option<u32>,
+    heal_after: Option<u32>,
+    max_recoveries: Option<u32>,
+    lr_warmup_steps: Option<u32>,
+    lr_start_factor: Option<f64>,
+    recovery_timeout_secs: Option<u64>,
+    max_pull_rounds_per_stage: Option<u32>,
+    local_snapshot_every: Option<u64>,
+}
+
+impl RecoveryJson {
+    fn into_config(self, cli_max_recoveries: Option<u32>) -> RecoveryConfig {
+        let d = RecoveryConfig::default();
+        RecoveryConfig {
+            optimizer_reset_after: self
+                .optimizer_reset_after
+                .unwrap_or(d.optimizer_reset_after),
+            heal_after: self.heal_after.unwrap_or(d.heal_after),
+            max_recoveries: cli_max_recoveries
+                .or(self.max_recoveries)
+                .unwrap_or(d.max_recoveries),
+            lr_warmup_steps: self.lr_warmup_steps.unwrap_or(d.lr_warmup_steps),
+            lr_start_factor: self.lr_start_factor.unwrap_or(d.lr_start_factor),
+            recovery_timeout_secs: self
+                .recovery_timeout_secs
+                .unwrap_or(d.recovery_timeout_secs),
+            max_pull_rounds_per_stage: self
+                .max_pull_rounds_per_stage
+                .unwrap_or(d.max_pull_rounds_per_stage),
+            local_snapshot_every: self.local_snapshot_every.unwrap_or(d.local_snapshot_every),
+        }
+    }
+}
+
+/// Strict JSON schema for local and organization document quarantine (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct QuarantineJson {
+    local_enabled: Option<bool>,
+    publish: Option<bool>,
+    quarantine_quorum: Option<usize>,
+    max_local_rows: Option<usize>,
+    max_remote_rows: Option<usize>,
+    max_fraction: Option<f64>,
+}
+
+impl QuarantineJson {
+    fn into_config(self, cli_quorum: Option<usize>, cli_publish: bool) -> QuarantineConfig {
+        let d = QuarantineConfig::default();
+        QuarantineConfig {
+            local_enabled: self.local_enabled.unwrap_or(d.local_enabled),
+            publish: cli_publish || self.publish.unwrap_or(d.publish),
+            quarantine_quorum: cli_quorum
+                .or(self.quarantine_quorum)
+                .unwrap_or(d.quarantine_quorum),
+            max_local_rows: self.max_local_rows.unwrap_or(d.max_local_rows),
+            max_remote_rows: self.max_remote_rows.unwrap_or(d.max_remote_rows),
+            max_fraction: self.max_fraction.unwrap_or(d.max_fraction),
+        }
+    }
+}
+
+/// Strict JSON schema for trusted runtime Tier 3 recovery Observer settings (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RecoveryObserverJson {
+    peer: Option<String>,
+    timeout_secs: Option<u64>,
+    min_stage_rounds: Option<Vec<u64>>,
+    allow_sparta_fallback: Option<bool>,
+    trust_serving_organization_observers: Option<bool>,
+}
+
+impl RecoveryObserverJson {
+    fn resolve(self, cli_peer: Option<&str>) -> Result<RecoveryObserverConfig> {
+        let d = RecoveryObserverConfig::default();
+        let peer_str = cli_peer.or(self.peer.as_deref());
+        let peer = peer_str
+            .map(parse_hex_digest)
+            .transpose()
+            .context("invalid recovery_observer.peer")?;
+        let trust_org = self
+            .trust_serving_organization_observers
+            .unwrap_or(d.trust_serving_organization_observers);
+        ensure!(
+            peer.is_some() || trust_org,
+            "recovery_observer requires either peer or trust_serving_organization_observers=true"
+        );
+        Ok(RecoveryObserverConfig {
+            peer,
+            timeout: self
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(d.timeout),
+            min_stage_rounds: self.min_stage_rounds,
+            allow_sparta_fallback: self
+                .allow_sparta_fallback
+                .unwrap_or(d.allow_sparta_fallback),
+            trust_serving_organization_observers: trust_org,
+        })
+    }
+}
+
+/// Strict JSON schema for Observer CPU component norm & drift monitoring (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ComponentMonitoringJson {
+    enabled: Option<bool>,
+    drift_window: Option<usize>,
+    drift_ratio: Option<f64>,
+    max_param_rms: Option<f64>,
+    max_param_abs: Option<f64>,
+}
+
+impl ComponentMonitoringJson {
+    fn into_config(self, cli_enable: bool) -> ComponentMonitoringConfig {
+        let d = ComponentMonitoringConfig::default();
+        ComponentMonitoringConfig {
+            enabled: cli_enable || self.enabled.unwrap_or(true),
+            drift_window: self.drift_window.unwrap_or(d.drift_window),
+            drift_ratio: self.drift_ratio.unwrap_or(d.drift_ratio),
+            max_param_rms: self.max_param_rms.unwrap_or(d.max_param_rms),
+            max_param_abs: self.max_param_abs.unwrap_or(d.max_param_abs),
+        }
+    }
+}
+
+/// Strict JSON schema for Observer local quarantine diagnostic projection (ADR 011 §13.2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ObserverQuarantineJson {
+    quarantine_quorum: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_training_safety(
+    file_guard: Option<SpikeGuardJson>,
+    file_recovery: Option<RecoveryJson>,
+    file_quarantine: Option<QuarantineJson>,
+    file_recovery_observer: Option<RecoveryObserverJson>,
+    cli_spike_guard: bool,
+    cli_max_recoveries: Option<u32>,
+    cli_recovery_observer: Option<&str>,
+    cli_quarantine_quorum: Option<usize>,
+    cli_publish_quarantine: bool,
+) -> Result<TrainingSafetyOptions> {
+    let guard_enabled = if cli_spike_guard {
+        true
+    } else if let Some(ref sg) = file_guard {
+        sg.enabled.unwrap_or(true)
+    } else {
+        false
+    };
+    let spike_guard = if guard_enabled {
+        Some(file_guard.unwrap_or_default().into_config())
+    } else {
+        // Still validate numerical fields if supplied alongside enabled=false so invalid
+        // values fail fast instead of silently hiding!
+        if let Some(sg) = file_guard {
+            sg.into_config().validate()?;
+        }
+        None
+    };
+    let recovery = if file_recovery.is_some() || cli_max_recoveries.is_some() {
+        Some(
+            file_recovery
+                .unwrap_or_default()
+                .into_config(cli_max_recoveries),
+        )
+    } else if guard_enabled {
+        Some(RecoveryConfig::default())
+    } else {
+        None
+    };
+    let quarantine = file_quarantine
+        .unwrap_or_default()
+        .into_config(cli_quarantine_quorum, cli_publish_quarantine);
+    let recovery_observer = if file_recovery_observer.is_some() || cli_recovery_observer.is_some() {
+        Some(
+            file_recovery_observer
+                .unwrap_or_default()
+                .resolve(cli_recovery_observer)?,
+        )
+    } else {
+        None
+    };
+    Ok(TrainingSafetyOptions {
+        spike_guard,
+        recovery,
+        quarantine,
+        recovery_observer,
+    })
+}
+
 /// Optional JSON configuration file for hyperparameters and advanced paths.
 ///
 /// Every field is optional and falls back to sensible defaults. Unknown fields
@@ -221,6 +479,14 @@ struct FileConfig {
     fallback_replica_bytes: Option<u64>,
     /// Mixed `--local` worker role list (`["stage=0", "stage=1", "observer"]`).
     local_roles: Option<Vec<String>>,
+    /// Pre-commit spike guard configuration (ADR 011 §13.2).
+    spike_guard: Option<SpikeGuardJson>,
+    /// Tiered worker self-recovery configuration (ADR 011 §13.2).
+    recovery: Option<RecoveryJson>,
+    /// Local and organization document-quarantine policy (ADR 011 §13.2).
+    quarantine: Option<QuarantineJson>,
+    /// Optional trusted runtime Tier 3 recovery Observer configuration (ADR 011 §13.2).
+    recovery_observer: Option<RecoveryObserverJson>,
 }
 
 /// Optional JSON configuration file for `agora-server observe`.
@@ -261,6 +527,10 @@ struct ObserverFileConfig {
     bootstrap_from_observer: Option<BootstrapJson>,
     /// Optional private directory for persistent `iroh-docs` + `FsStore` state (ADR 010).
     org_state_dir: Option<PathBuf>,
+    /// Optional CPU component parameter norm and drift monitoring (ADR 011 §13.2).
+    component_monitoring: Option<ComponentMonitoringJson>,
+    /// Optional local quarantine projection quorum (ADR 011 §13.2).
+    quarantine: Option<ObserverQuarantineJson>,
 }
 
 /// Offline `RunPlanV1` generator arguments.
@@ -376,6 +646,21 @@ struct TrainArgs {
     /// Train offline without networking.
     #[arg(long)]
     solo: bool,
+    /// Enable the validated default pre-commit numerical spike guard profile (ADR 011).
+    #[arg(long)]
+    spike_guard: bool,
+    /// Override the lifetime Tier 2 + Tier 3 recovery budget (`1..=32`; ADR 011).
+    #[arg(long, value_name = "N")]
+    max_recoveries: Option<u32>,
+    /// Explicit trusted runtime Tier 3 recovery Observer 64-hex peer ID (ADR 011).
+    #[arg(long, value_name = "PEER")]
+    recovery_observer: Option<String>,
+    /// Set remote organization document quarantine vote quorum (`0` or `2..=16`; ADR 011).
+    #[arg(long, value_name = "N")]
+    quarantine_quorum: Option<usize>,
+    /// Opt-in publication of authenticated `quarantine/` votes for eligible rejected documents (ADR 011).
+    #[arg(long)]
+    publish_quarantine: bool,
     /// Enable public Iroh address discovery and relays.
     #[arg(long, conflicts_with_all = ["solo", "local"])]
     internet: bool,
@@ -387,7 +672,9 @@ struct TrainArgs {
             "write_run_plan", "run_plan", "stage", "serve_fallback",
             "pipeline_microbatches", "pipeline_max_inflight", "pipeline_max_leases",
             "pipeline_max_activation_bytes", "pipeline_timeout_ms", "pipeline_lease_ttl_ms",
-            "fallback_replica_bytes", "local_roles"
+            "fallback_replica_bytes", "local_roles",
+            "spike_guard", "max_recoveries", "recovery_observer",
+            "quarantine_quorum", "publish_quarantine"
         ],
         hide = true
     )]
@@ -415,6 +702,12 @@ struct ObserveArgs {
     /// Optional private directory for persistent `iroh-docs` + `FsStore` state (ADR 010).
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
+    /// Local quarantine diagnostic projection quorum (`0` or `2..=16`; ADR 011).
+    #[arg(long, value_name = "N")]
+    quarantine_quorum: Option<usize>,
+    /// Enable CPU component parameter norm and slow-drift monitoring (ADR 011).
+    #[arg(long)]
+    component_norms: bool,
     /// Enable public Iroh address discovery and default relays.
     #[arg(long)]
     internet: bool,
@@ -424,6 +717,7 @@ struct ResolvedTrain {
     model: ModelId,
     config: TrainingConfig,
     options: TrainOptions,
+    safety: TrainingSafetyOptions,
     pipeline: Option<PipelineOptions>,
     local: Option<usize>,
     local_roles: Option<Vec<LocalRoleSpec>>,
@@ -433,6 +727,7 @@ struct ResolvedObserve {
     model: ModelId,
     config: ObserverConfig,
     options: ObserverOptions,
+    safety: ObserverSafetyOptions,
 }
 
 fn bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -540,6 +835,19 @@ impl PlanArgs {
                 ..SentinelConfig::default()
             },
         };
+        let safety = resolve_training_safety(
+            file.spike_guard,
+            file.recovery,
+            file.quarantine,
+            file.recovery_observer,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        let stage_count = model.stage_count(&config)?;
+        safety.validate(&config.participation, stage_count)?;
         Ok((model, config, self.out))
     }
 }
@@ -871,6 +1179,20 @@ impl TrainArgs {
             None
         };
 
+        let safety = resolve_training_safety(
+            file.spike_guard,
+            file.recovery,
+            file.quarantine,
+            file.recovery_observer,
+            self.spike_guard,
+            self.max_recoveries,
+            self.recovery_observer.as_deref(),
+            self.quarantine_quorum,
+            self.publish_quarantine,
+        )?;
+        let stage_count = model.stage_count(&config)?;
+        safety.validate(&config.participation, stage_count)?;
+
         let options = TrainOptions {
             write_run_plan: self.write_run_plan,
             bootstrap_from_observer,
@@ -879,6 +1201,7 @@ impl TrainArgs {
             model,
             config,
             options,
+            safety,
             pipeline,
             local: self.local,
             local_roles,
@@ -960,11 +1283,30 @@ impl ObserveArgs {
         let options = ObserverOptions {
             org_state_dir: self.state_dir.or(file.org_state_dir),
         };
-        model.validate_observer_with_options(&config, &options)?;
+        let component_monitoring = if self.component_norms || file.component_monitoring.is_some() {
+            Some(
+                file.component_monitoring
+                    .unwrap_or_default()
+                    .into_config(self.component_norms),
+            )
+        } else {
+            None
+        };
+        let safety = ObserverSafetyOptions {
+            component_monitoring,
+            quarantine: QuarantineProjectionConfig {
+                quarantine_quorum: self
+                    .quarantine_quorum
+                    .or(file.quarantine.and_then(|q| q.quarantine_quorum))
+                    .unwrap_or(0),
+            },
+        };
+        model.validate_observer_with_safety(&config, &options, &safety)?;
         Ok(ResolvedObserve {
             model,
             config,
             options,
+            safety,
         })
     }
 }
@@ -1021,6 +1363,7 @@ pub(super) async fn run() -> Result<()> {
                 model,
                 config,
                 options,
+                safety,
                 pipeline,
                 local,
                 local_roles,
@@ -1034,19 +1377,27 @@ pub(super) async fn run() -> Result<()> {
                         roles,
                         config,
                         pipeline.expect("mixed local always constructs pipeline options"),
+                        safety,
                         stop,
                     )
                     .await
                 } else {
-                    local::launch(model, peers, config, stop).await
+                    local::launch(model, peers, config, safety, stop).await
                 }
             } else if let Some(pipe_opts) = pipeline {
                 model
-                    .run_pipeline_with_stop(config, options, pipe_opts, stop, output::report)
+                    .run_pipeline_with_safety(
+                        config,
+                        options,
+                        pipe_opts,
+                        safety,
+                        stop,
+                        output::report,
+                    )
                     .await
             } else {
                 model
-                    .run_with_stop(config, options, stop, output::report)
+                    .run_with_safety(config, options, safety, stop, output::report)
                     .await
             }
         }
@@ -1055,10 +1406,11 @@ pub(super) async fn run() -> Result<()> {
                 model,
                 config,
                 options,
+                safety,
             } = args.resolve()?;
             let stop = install_shutdown_signals();
             model
-                .observe_with_options(config, options, stop, output::report)
+                .observe_with_safety(config, options, safety, stop, output::report)
                 .await
         }
     }
@@ -1790,6 +2142,183 @@ mod tests {
                 .validate_with_options(&Olmicro, &opts_persist)
                 .is_err(),
             "persistent library ObserverConfig must reject Create(2)"
+        );
+        Ok(())
+    }
+
+    /// Scenario: Parse legacy configurations, guarded trainer & Observer configurations, CLI
+    /// precedence overrides, nested unknown JSON fields, Solo/Observer restrictions, and `plan`
+    /// resolution with safety sections present.
+    /// Guarantees: Legacy unguarded defaults remain unchanged, CLI overrides JSON overrides
+    /// defaults, invalid thresholds/unknown nested fields/Solo publication or recovery Observer/
+    /// Observer publication/disabled-guard recovery are all rejected before allocation, and
+    /// `plan` validates safety sections without altering `RunPlanV1` identity digests.
+    #[test]
+    fn guard_cli_json_compatibility() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        // 1. Default unguarded profile keeps spike_guard=None and quarantine_quorum=0.
+        let def = train(&["--solo"])?;
+        assert!(!def.safety.is_guarded());
+        assert!(def.safety.recovery.is_none());
+        assert_eq!(def.safety.quarantine.quarantine_quorum, 0);
+        assert!(!def.safety.quarantine.publish);
+
+        // 2. Single CLI flag `--spike-guard` enables validated default guard & recovery.
+        let cli_guard = train(&["--solo", "--spike-guard", "--max-recoveries", "7"])?;
+        assert!(cli_guard.safety.is_guarded());
+        assert_eq!(cli_guard.safety.effective_recovery().max_recoveries, 7);
+
+        // 3. Full JSON safety config + CLI precedence (CLI > JSON > default).
+        let peer_a = "11".repeat(32);
+        let peer_b = "22".repeat(32);
+        let guarded_json = root.join("guarded.json");
+        fs::write(
+            &guarded_json,
+            format!(
+                r#"{{
+                    "pipeline_stages": 2,
+                    "spike_guard": {{
+                        "enabled": true,
+                        "window_size": 32,
+                        "warmup_steps": 8,
+                        "grad_ratio": 4.5
+                    }},
+                    "recovery": {{
+                        "optimizer_reset_after": 2,
+                        "heal_after": 4,
+                        "max_recoveries": 3,
+                        "local_snapshot_every": 10
+                    }},
+                    "quarantine": {{
+                        "local_enabled": true,
+                        "publish": false,
+                        "quarantine_quorum": 2
+                    }},
+                    "recovery_observer": {{
+                        "peer": "{peer_a}",
+                        "timeout_secs": 90,
+                        "min_stage_rounds": [5, 5],
+                        "allow_sparta_fallback": true
+                    }}
+                }}"#
+            ),
+        )?;
+        let from_json = train(&["--config", guarded_json.to_str().unwrap()])?;
+        assert!(from_json.safety.is_guarded());
+        assert_eq!(
+            from_json.safety.spike_guard.as_ref().unwrap().window_size,
+            32
+        );
+        assert_eq!(from_json.safety.effective_recovery().max_recoveries, 3);
+        assert_eq!(from_json.safety.quarantine.quarantine_quorum, 2);
+        assert!(!from_json.safety.quarantine.publish);
+        assert_eq!(
+            from_json.safety.recovery_observer.as_ref().unwrap().peer,
+            Some([0x11; 32])
+        );
+
+        let cli_over = train(&[
+            "--config",
+            guarded_json.to_str().unwrap(),
+            "--max-recoveries",
+            "6",
+            "--recovery-observer",
+            &peer_b,
+            "--quarantine-quorum",
+            "4",
+            "--publish-quarantine",
+        ])?;
+        assert_eq!(cli_over.safety.effective_recovery().max_recoveries, 6);
+        assert_eq!(
+            cli_over.safety.recovery_observer.as_ref().unwrap().peer,
+            Some([0x22; 32])
+        );
+        assert_eq!(cli_over.safety.quarantine.quarantine_quorum, 4);
+        assert!(cli_over.safety.quarantine.publish);
+
+        // 4. `plan` accepts and validates the same guarded trainer config without changing plan fields.
+        let plan_out = root.join("plan.json");
+        let Cli::Plan(plan_args) = Cli::try_parse_from([
+            "agora-server",
+            "plan",
+            "--config",
+            guarded_json.to_str().unwrap(),
+            "--out",
+            plan_out.to_str().unwrap(),
+        ])?
+        else {
+            anyhow::bail!("expected plan");
+        };
+        let (_m, _cfg, _p) = plan_args.resolve()?;
+
+        // 5. Reject unknown nested fields, Solo quarantine publication / recovery Observer,
+        //    recovery with explicitly disabled guard, bad peer hex, and wrong min_stage_rounds len.
+        let unknown_nested = root.join("unknown_nested.json");
+        fs::write(&unknown_nested, r#"{"spike_guard":{"bogus_field":1}}"#)?;
+        assert!(train(&["--solo", "--config", unknown_nested.to_str().unwrap()]).is_err());
+
+        let disabled_with_rec = root.join("disabled_rec.json");
+        fs::write(
+            &disabled_with_rec,
+            r#"{"spike_guard":{"enabled":false},"recovery":{"max_recoveries":2}}"#,
+        )?;
+        assert!(train(&["--solo", "--config", disabled_with_rec.to_str().unwrap()]).is_err());
+
+        assert!(train(&["--solo", "--spike-guard", "--publish-quarantine"]).is_err());
+        assert!(train(&["--solo", "--spike-guard", "--recovery-observer", &peer_a]).is_err());
+        assert!(train(&["--spike-guard", "--recovery-observer", "not-hex"]).is_err());
+        assert!(train(&["--max-recoveries", "2"]).is_err());
+
+        let bad_floors = root.join("bad_floors.json");
+        fs::write(
+            &bad_floors,
+            format!(
+                r#"{{"pipeline_stages":2,"spike_guard":{{"enabled":true}},"recovery_observer":{{"peer":"{peer_a}","min_stage_rounds":[1]}}}}"#
+            ),
+        )?;
+        assert!(train(&["--config", bad_floors.to_str().unwrap()]).is_err());
+
+        // 6. Observer safety options: component monitoring + quarantine quorum; reject publish.
+        let plan_path = root.join("obs_plan.json");
+        let identity = build_run_identity(
+            &Olmicro,
+            &Split::Balanced { stages: 1 },
+            RunInputs::from_training(&def.config)?,
+            [0x33; 32],
+            Olmicro.metadata()?.base_weights_sha256,
+            def.config.timeout,
+        )?;
+        fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
+
+        let obs_ok = observe(&[
+            "--run-plan",
+            plan_path.to_str().unwrap(),
+            "--component-norms",
+            "--quarantine-quorum",
+            "3",
+        ])?;
+        assert!(
+            obs_ok
+                .safety
+                .component_monitoring
+                .as_ref()
+                .is_some_and(|c| c.enabled)
+        );
+        assert_eq!(obs_ok.safety.quarantine.quarantine_quorum, 3);
+
+        let obs_bad_pub = root.join("obs_pub.json");
+        fs::write(&obs_bad_pub, r#"{"quarantine":{"publish":true}}"#)?;
+        assert!(
+            observe(&[
+                "--run-plan",
+                plan_path.to_str().unwrap(),
+                "--config",
+                obs_bad_pub.to_str().unwrap(),
+            ])
+            .is_err(),
+            "Observer must reject quarantine.publish"
         );
         Ok(())
     }

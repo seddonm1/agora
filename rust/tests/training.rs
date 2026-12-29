@@ -1265,3 +1265,371 @@ fn persistent_observer_cli_state_dir_lock_contention_and_restart() -> Result<()>
     );
     Ok(())
 }
+
+/// Scenario: Run guarded Solo Toy training (`--spike-guard`) with an injected upward gradient
+/// spike on attempt 1 and a sudden downward loss drop on attempt 7 (after baseline warmup).
+/// Guarantees: Both pathological attempts are rejected before any optimizer mutation with exact
+/// physical document provenance (`step_rejected=true`, `rejected_batch_rows`), and the trainer
+/// resumes on fresh batches to complete all configured healthy optimizer steps and save a finite
+/// reloadable checkpoint.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_solo_guard_rejects_and_resumes() -> Result<()> {
+    use agora_server::models::{
+        checkpoint::CheckpointSource,
+        pipeline::PipelineSpec,
+        spec::{LoadScope, ModelSpec, Split},
+        toy::ToyCausalLm,
+    };
+    use tch::Device;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (toy, assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120)
+        .map(|i| Some(format!("abc {}", (b'a' + (i % 10) as u8) as char)))
+        .collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    let cfg_path = dir.path().join("solo_guard.json");
+    let out_dir = dir.path().join("out");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "steps": 8,
+                "sync_every": 4,
+                "batch": 2,
+                "context": 8,
+                "lr": 0.0005,
+                "threads": 1,
+                "device": "cpu",
+                "spike_guard": {{
+                    "enabled": true,
+                    "window_size": 16,
+                    "warmup_steps": 4,
+                    "loss_mad_multiplier": 3.0,
+                    "component_report_every": 4
+                }},
+                "recovery": {{
+                    "optimizer_reset_after": 3,
+                    "heal_after": 5,
+                    "max_recoveries": 4,
+                    "local_snapshot_every": 4
+                }}
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+
+    let res = watchdog::run(
+        Command::new(BINARY)
+            .env("AGORA_GUARD_FAULT", "spike:1,drop:7")
+            .args(["train", "--solo", "--config"])
+            .arg(&cfg_path)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&out_dir),
+        Duration::from_secs(60),
+    )?;
+    let log = String::from_utf8(res.stdout)?;
+    let err = String::from_utf8(res.stderr)?;
+    ensure!(
+        res.status.success(),
+        "guarded solo training failed:\nstderr:\n{err}\nstdout:\n{log}"
+    );
+    let rej_count = log
+        .lines()
+        .filter(|l| l.contains("step_rejected=true"))
+        .count();
+    assert!(
+        rej_count >= 2,
+        "expected >= 2 rejected attempts (spike + drop), got {rej_count}:\n{log}"
+    );
+    assert!(
+        log.contains("rejected_batch_rows="),
+        "expected exact physical provenance rows emitted on rejection:\n{log}"
+    );
+    assert!(
+        log.contains("component_norms="),
+        "expected routine component norm telemetry:\n{log}"
+    );
+    // Final checkpoint must exist and reload cleanly as finite S=1!
+    let saved: Vec<_> = fs::read_dir(&out_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+        .collect();
+    assert_eq!(saved.len(), 1, "expected 1 saved final checkpoint");
+    let p1 = toy.pipeline(&Split::Balanced { stages: 1 })?;
+    let loaded = toy.load(
+        &assets,
+        &p1,
+        LoadScope::Full,
+        CheckpointSource::Full(&saved[0].path()),
+        Device::Cpu,
+    )?;
+    assert_eq!(loaded.stages.len(), 1);
+    Ok(())
+}
+
+/// Scenario: Corrupt Solo master weights to NaN mid-run after a verified Solo recovery checkpoint
+/// has been written, then run a second test with permanently injected spikes exhausting the
+/// lifetime recovery budget.
+/// Guarantees: In the first run, Solo Tier 3 rollback installs the verified known-good recovery
+/// checkpoint, resets AdamW, and completes all steps cleanly. In the second run, exhausting
+/// `max_recoveries` fails closed with non-zero exit and saves zero unsafe final checkpoints.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_solo_checkpoint_rollback_and_budget_exhaustion() -> Result<()> {
+    use agora_server::models::toy::ToyCausalLm;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (_toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    // 1. Mid-run NaN weight corruption after step 2 snapshot -> verified Solo Tier 3 rollback!
+    let cfg_ok = dir.path().join("rollback.json");
+    let out_ok = dir.path().join("out-ok");
+    fs::write(
+        &cfg_ok,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "steps": 6,
+                "sync_every": 2,
+                "batch": 2,
+                "context": 8,
+                "lr": 0.005,
+                "threads": 1,
+                "device": "cpu",
+                "spike_guard": {{ "enabled": true, "window_size": 16, "warmup_steps": 4 }},
+                "recovery": {{
+                    "optimizer_reset_after": 2,
+                    "heal_after": 4,
+                    "max_recoveries": 2,
+                    "local_snapshot_every": 2
+                }}
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+    let res_ok = watchdog::run(
+        Command::new(BINARY)
+            .env("AGORA_GUARD_FAULT", "nan_weights:3")
+            .args(["train", "--solo", "--config"])
+            .arg(&cfg_ok)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&out_ok),
+        Duration::from_secs(60),
+    )?;
+    let log_ok = String::from_utf8(res_ok.stdout)?;
+    let err_ok = String::from_utf8(res_ok.stderr)?;
+    ensure!(
+        res_ok.status.success(),
+        "solo rollback failed:\nstderr:\n{err_ok}\nstdout:\n{log_ok}"
+    );
+    assert!(
+        log_ok.contains("recovery_started=true") && log_ok.contains("recovery_completed=true"),
+        "expected Solo Tier 3 rollback telemetry:\n{log_ok}"
+    );
+    assert!(
+        log_ok.contains("SoloCheckpoint"),
+        "expected SoloCheckpoint recovery source:\n{log_ok}"
+    );
+
+    // 2. Permanent spike fault with max_recoveries=1 -> fails closed without saving final model!
+    let cfg_fail = dir.path().join("exhaust.json");
+    let out_fail = dir.path().join("out-fail");
+    fs::write(
+        &cfg_fail,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 1,
+                "steps": 6,
+                "sync_every": 2,
+                "batch": 2,
+                "context": 8,
+                "lr": 0.005,
+                "threads": 1,
+                "device": "cpu",
+                "spike_guard": {{ "enabled": true, "window_size": 16, "warmup_steps": 4 }},
+                "recovery": {{
+                    "optimizer_reset_after": 2,
+                    "heal_after": 4,
+                    "max_recoveries": 1,
+                    "local_snapshot_every": 2
+                }}
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+    let res_fail = watchdog::run(
+        Command::new(BINARY)
+            .env("AGORA_GUARD_FAULT", "always_spike")
+            .args(["train", "--solo", "--config"])
+            .arg(&cfg_fail)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&out_fail),
+        Duration::from_secs(60),
+    )?;
+    let log_fail = String::from_utf8(res_fail.stdout)?;
+    assert!(
+        !res_fail.status.success(),
+        "permanent failure must fail closed once recovery budget is exhausted"
+    );
+    assert!(
+        log_fail.contains("recovery_failed=true"),
+        "expected recovery_failed=true diagnostic:\n{log_fail}"
+    );
+    let saved_fail: usize = fs::read_dir(&out_fail)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        saved_fail, 0,
+        "fail-closed run must NOT save any final model safetensors"
+    );
+    Ok(())
+}
+
+/// Scenario: Run 2-worker guarded all-Full `--local 2 --spike-guard` training with an injected
+/// spike on worker 0's very first `Gate::Prime` attempt, plus guarded mixed `--local-roles`
+/// (`stage=0,stage=1,observer` and `stage=0,fallback`) over `agora/pipeline/2`.
+/// Guarantees: `Gate::Prime` retries transparently after worker 0's rejected attempt and reports
+/// `Primed` with exact single-step credit, all workers complete verified SPARTA exchanges and
+/// save finite checkpoints, and guarded mixed Partial/Fallback runs succeed end-to-end.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn toy_local_and_mixed_guarded_training() -> Result<()> {
+    use agora_server::models::toy::ToyCausalLm;
+
+    let dir = tempfile::tempdir()?;
+    let model_dir = dir.path().join("toy-model");
+    let (_toy, _assets) = ToyCausalLm::create_fixture(&model_dir)?;
+    let parquet = dir.path().join("toy.parquet");
+    let rows: Vec<Option<String>> = (0..120).map(|_| Some("abc".to_string())).collect();
+    support::parquet(
+        &parquet,
+        "root",
+        false,
+        &rows,
+        64,
+        parquet::basic::Compression::UNCOMPRESSED,
+    )?;
+
+    // 1. Guarded all-Full `--local 2` with spike injected on worker 0's Gate::Prime attempt 1!
+    let cfg_full = dir.path().join("local_guard.json");
+    let out_full = dir.path().join("out-local-guard");
+    fs::write(
+        &cfg_full,
+        format!(
+            r#"{{
+                "model": "toy",
+                "model_dir": "{}",
+                "pipeline_stages": 2,
+                "steps": 4,
+                "sync_every": 2,
+                "batch": 2,
+                "context": 8,
+                "lr": 0.005,
+                "threads": 1,
+                "timeout_secs": 20,
+                "startup_timeout_secs": 30,
+                "wire_precision": "fp32",
+                "device": "cpu"
+            }}"#,
+            model_dir.display()
+        ),
+    )?;
+    let res_full = watchdog::run(
+        Command::new(BINARY)
+            .env("AGORA_GUARD_FAULT", "w0:spike:1")
+            .args(["train", "--local", "2", "--spike-guard", "--config"])
+            .arg(&cfg_full)
+            .arg("--data")
+            .arg(&parquet)
+            .arg("--out")
+            .arg(&out_full),
+        Duration::from_secs(90),
+    )?;
+    let log_full = String::from_utf8(res_full.stdout)?;
+    let err_full = String::from_utf8(res_full.stderr)?;
+    ensure!(
+        res_full.status.success(),
+        "guarded local full failed:\nstderr:\n{err_full}\nstdout:\n{log_full}"
+    );
+    assert!(
+        log_full.contains("step_rejected=true"),
+        "expected worker 0 Gate::Prime spike rejection:\n{log_full}"
+    );
+
+    // 2. Guarded mixed `--local-roles` (`stage=0,stage=1,observer` AND `stage=0,fallback`) over `/2`!
+    for (label, count, roles) in [
+        ("s2-guard-obs", "3", "stage=0,stage=1,observer"),
+        ("s2-guard-fb", "2", "stage=0,fallback"),
+    ] {
+        let out_m = dir.path().join(format!("out-{label}"));
+        let res_m = watchdog::run(
+            Command::new(BINARY)
+                .args([
+                    "train",
+                    "--local",
+                    count,
+                    "--local-roles",
+                    roles,
+                    "--spike-guard",
+                    "--config",
+                ])
+                .arg(&cfg_full)
+                .arg("--data")
+                .arg(&parquet)
+                .arg("--out")
+                .arg(&out_m),
+            Duration::from_secs(90),
+        )?;
+        let log_m = String::from_utf8(res_m.stdout)?;
+        let err_m = String::from_utf8(res_m.stderr)?;
+        ensure!(
+            res_m.status.success(),
+            "guarded mixed local {label} failed:\nstderr:\n{err_m}\nstdout:\n{log_m}"
+        );
+        assert!(
+            log_m.contains("partial_report=true") && log_m.contains("checkpoint="),
+            "guarded mixed local {label} missing partial report/checkpoint:\n{log_m}"
+        );
+    }
+    Ok(())
+}

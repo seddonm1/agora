@@ -25,9 +25,9 @@ pub use transport::io;
 pub use transport::{
     AcceptedRound, AllReduceOutput, ArtifactPermit, BoundaryCatalog, BoundaryLimits,
     BoundaryService, ExpectedBoundary, FrozenArtifact, GroupOffer, Invite, OfferStaleError,
-    PersistentOrgHealth, SPARTA_ALPN, SelectedSnapshot, SharedCatalog, StageBlob, StageHealth,
-    StageSession, TransferStats, Transport, TransportOptions, VerifiedDownload, VerifiedFull,
-    shared_catalog,
+    PersistentOrgHealth, PublishFenceToken, PublishFencedError, SPARTA_ALPN, SelectedSnapshot,
+    SharedCatalog, StageBlob, StageHealth, StageSession, TransferStats, Transport,
+    TransportOptions, VerifiedDownload, VerifiedFull, shared_catalog,
 };
 pub(crate) use transport::{
     FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall,

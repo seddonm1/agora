@@ -25,6 +25,7 @@ pub mod pipeline;
 pub mod pipeline_directory;
 pub mod pipeline_sentinel;
 pub mod progress;
+pub mod quarantine;
 pub mod scheduling;
 pub mod sentinel;
 

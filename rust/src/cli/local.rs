@@ -3,7 +3,7 @@ use super::{LocalRoleSpec, catalog::ModelId, output};
 use agora_server::{
     core::{
         ObserverConfig, Participation, PipelineOptions, PipelineRole, Progress, RunPlanV1,
-        TrainOptions, TrainingConfig,
+        TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::runtime::{Gate, LocalWorker, Startup, compute_local_cohort_digest},
     },
     models::spec::Digest,
@@ -37,6 +37,7 @@ enum ParentMsg {
     Init {
         model: ModelId,
         cfg: Box<TrainingConfig>,
+        safety: Box<TrainingSafetyOptions>,
         key: [u8; 32],
         index: usize,
         count: usize,
@@ -45,6 +46,7 @@ enum ParentMsg {
         model: ModelId,
         role: LocalRoleSpec,
         cfg: Box<TrainingConfig>,
+        safety: Box<TrainingSafetyOptions>,
         plan: Box<RunPlanV1>,
         microbatches: u16,
         max_inflight: u16,
@@ -112,18 +114,20 @@ fn send(msg: WorkerMsg) -> Result<()> {
 pub(super) async fn worker() -> Result<()> {
     let mut input = tokio::io::stdin();
     let first_msg: ParentMsg = read(&mut input).await?;
-    let (model, cfg, key, index, count) = match first_msg {
+    let (model, cfg, safety, key, index, count) = match first_msg {
         ParentMsg::Init {
             model,
             cfg,
+            safety,
             key,
             index,
             count,
-        } => (model, cfg, key, index, count),
+        } => (model, cfg, *safety, key, index, count),
         ParentMsg::InitMixed {
             model,
             role,
             cfg,
+            safety,
             plan,
             microbatches,
             max_inflight,
@@ -141,6 +145,7 @@ pub(super) async fn worker() -> Result<()> {
                 model,
                 role,
                 *cfg,
+                *safety,
                 *plan,
                 microbatches,
                 max_inflight,
@@ -232,7 +237,7 @@ pub(super) async fn worker() -> Result<()> {
     if index == 0 && env::var("AGORA_LOCAL_FAULT").as_deref() == Ok("skew") {
         tokio::time::sleep(std::time::Duration::from_secs(31)).await;
     }
-    let training = model.run_local(*cfg, worker, |event| {
+    let training = model.run_local_with_safety(*cfg, worker, safety, |event| {
         #[cfg(feature = "test-hooks")]
         let event = if env::var("AGORA_LOCAL_FAULT").as_deref() == Ok("no-evidence") {
             match event {
@@ -320,6 +325,7 @@ pub(super) async fn launch(
     model: ModelId,
     count: usize,
     cfg: TrainingConfig,
+    safety: TrainingSafetyOptions,
     stop: CancellationToken,
 ) -> Result<()> {
     ensure!(
@@ -380,6 +386,7 @@ pub(super) async fn launch(
                 workers[i].write(&ParentMsg::Init {
                     model,
                     cfg: Box::new(cfg.clone()),
+                    safety: Box::new(safety.clone()),
                     key,
                     index: i,
                     count,
@@ -647,6 +654,7 @@ async fn run_mixed_worker(
     model: ModelId,
     role: LocalRoleSpec,
     mut cfg: TrainingConfig,
+    safety: TrainingSafetyOptions,
     plan: RunPlanV1,
     microbatches: u16,
     max_inflight: u16,
@@ -739,9 +747,10 @@ async fn run_mixed_worker(
         }
         LocalRoleSpec::Full => {
             model
-                .run_mixed_full_with_stop(
+                .run_mixed_full_with_safety(
                     cfg,
                     TrainOptions::default(),
+                    safety,
                     stop.clone(),
                     start_gate.expect("Full role always has start_gate"),
                     report,
@@ -766,7 +775,14 @@ async fn run_mixed_worker(
                 min_stage_peers,
             };
             model
-                .run_pipeline_with_stop(cfg, TrainOptions::default(), opts, stop.clone(), report)
+                .run_pipeline_with_safety(
+                    cfg,
+                    TrainOptions::default(),
+                    opts,
+                    safety,
+                    stop.clone(),
+                    report,
+                )
                 .await
         }
         LocalRoleSpec::Stage(k) => {
@@ -788,7 +804,14 @@ async fn run_mixed_worker(
                 min_stage_peers,
             };
             model
-                .run_pipeline_with_stop(cfg, TrainOptions::default(), opts, stop.clone(), report)
+                .run_pipeline_with_safety(
+                    cfg,
+                    TrainOptions::default(),
+                    opts,
+                    safety,
+                    stop.clone(),
+                    report,
+                )
                 .await
         }
     };
@@ -809,6 +832,7 @@ pub(super) async fn launch_mixed(
     roles: Vec<LocalRoleSpec>,
     cfg: TrainingConfig,
     pipeline: PipelineOptions,
+    safety: TrainingSafetyOptions,
     stop: CancellationToken,
 ) -> Result<()> {
     ensure!((2..=256).contains(&count), "local requires 2..=256 peers");
@@ -1177,6 +1201,18 @@ pub(super) async fn launch_mixed(
                     c.local_training_done = true;
                 }
             }
+            Progress::StepRejected { .. }
+            | Progress::RejectedBatchRows { .. }
+            | Progress::ComponentNorms { .. }
+            | Progress::ComponentDrift { .. }
+            | Progress::RecoveryStarted { .. }
+            | Progress::RecoveryProgress { .. }
+            | Progress::RecoveryCompleted { .. }
+            | Progress::RecoveryFailed { .. }
+            | Progress::QuarantineChanged { .. } => {
+                // Diagnostic/recovery events are forwarded to output without extending
+                // the successful-training progress deadline indefinitely (ADR 011 §12.5).
+            }
             Progress::PipelineAttemptTerminal {
                 driver,
                 attempt_seq,
@@ -1399,6 +1435,7 @@ pub(super) async fn launch_mixed(
             model,
             role: roles[seed_idx],
             cfg: Box::new(seed_cfg),
+            safety: Box::new(safety.clone()),
             plan: Box::new(plan.clone()),
             microbatches: pipeline.microbatches,
             max_inflight: pipeline.max_inflight_microbatches,
@@ -1455,6 +1492,7 @@ pub(super) async fn launch_mixed(
                 model,
                 role: roles[idx],
                 cfg: Box::new(w_cfg),
+                safety: Box::new(safety.clone()),
                 plan: Box::new(plan.clone()),
                 microbatches: pipeline.microbatches,
                 max_inflight: pipeline.max_inflight_microbatches,

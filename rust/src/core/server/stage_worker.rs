@@ -19,10 +19,16 @@ use anyhow::{Context, Result, bail, ensure};
 use tch::{Device, Kind, Tensor, nn};
 use tokio_util::sync::CancellationToken;
 
-use super::owner::StageHost;
+use super::{
+    owner::{StageHost, StageOptimizer},
+    recovery::RecoveryAction,
+};
 use crate::{
-    core::optimization::optimizer_sparta_async_nstep::{
-        inspect_stage_grad_summary, inspect_vars_grad_summary, scale_stage_grads, step_scaled_stage,
+    core::{
+        ComponentObservation, GuardDecision, GuardViolation, SpikeGuard, SpikeReason,
+        optimization::{
+            guarded_adamw::PreparedAdamW, optimizer_sparta_async_nstep::inspect_vars_grad_summary,
+        },
     },
     models::{
         loss::DEFAULT_LOSS_CHUNK_TOKENS,
@@ -107,6 +113,19 @@ impl AttemptCancel {
         self.token.cancel();
     }
 
+    /// Atomically revokes commit authorization (`Pending -> Aborted`) WITHOUT cancelling the
+    /// transport cancellation token so guarded `/2` rejection controls (`GuardRejected` /
+    /// `AbortGuard`) can still be transmitted cleanly over the live stream (ADR 011 P0-08).
+    pub(crate) fn revoke_commit_only(&self) {
+        let mut st = self.permit.lock().unwrap_or_else(|e| e.into_inner());
+        if *st == PermitState::Committing {
+            return;
+        }
+        *st = PermitState::Aborted;
+        drop(st);
+        self.flag.store(true, Ordering::Release);
+    }
+
     /// Atomically transitions `Pending -> Committing` inside the commit linearization lock
     /// transaction (P0-4). Fails closed if the attempt was already cancelled, aborted, or
     /// previously committed.
@@ -183,6 +202,12 @@ pub(crate) enum OwnerTerminalEvent {
     },
     /// Unrecoverable owner poison (e.g. AdamW or post-commit accounting failure).
     Poisoned { reason: String },
+    /// Guarded owner escalated beyond Tier 1 and requires Tier 2 reset, Tier 3 healing, or fail-closed stop.
+    RecoveryNeeded {
+        action: RecoveryAction,
+        reason: SpikeReason,
+        recovery_generation: u64,
+    },
 }
 
 /// Unique owner-minted handle identifying one active pipeline attempt on a worker.
@@ -288,6 +313,10 @@ pub(crate) enum WorkerPhase {
     Collecting,
     /// All `M` microbatches backwarded and zero active leases; local summary inspected.
     Prepared,
+    /// Guarded `/2` reversible validation in progress (`CheckUpdate` received).
+    CheckingUpdate,
+    /// Guarded `/2` prospective AdamW candidate staged and verified; ready for final `Commit`.
+    GuardReady,
     /// Agreed global clip scale applied to speculative gradients; ready for final commit permit.
     Scaled,
     /// Irreversible local `AdamW::step()` in progress.
@@ -494,6 +523,8 @@ struct ActiveAttempt {
     leases: Vec<StageForward>,
     prepared_summary: Option<Summary>,
     agreed_scale: Option<f64>,
+    prepared_candidate: Option<PreparedAdamW>,
+    guarded_global_obs: Option<(f64, f64)>,
     commit_decision_started: bool,
 }
 
@@ -600,7 +631,7 @@ impl StageWorker {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_attempt<T: StageModule>(
         &mut self,
-        host: &mut StageHost<T, nn::Optimizer>,
+        host: &mut StageHost<T, StageOptimizer>,
         pipeline: &Pipeline,
         attempt: Attempt,
         service_epoch: u64,
@@ -685,6 +716,8 @@ impl StageWorker {
             leases: Vec::with_capacity(usize::from(w_local)),
             prepared_summary: None,
             agreed_scale: None,
+            prepared_candidate: None,
+            guarded_global_obs: None,
             commit_decision_started: false,
         });
         self.phase = WorkerPhase::Collecting;
@@ -695,7 +728,7 @@ impl StageWorker {
     /// starting the absolute lease TTL clock from ingress time.
     pub(crate) fn reserve_slot<T: StageModule>(
         &mut self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         key: AttemptKey,
         i: u16,
         now: Duration,
@@ -771,7 +804,7 @@ impl StageWorker {
     /// Returns the contiguous finite FP32 host hidden cut `[b * T * H]`.
     pub(crate) fn forward_item<T: StageModule>(
         &mut self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         key: AttemptKey,
         i: u16,
         input: OwnedStageInput,
@@ -864,7 +897,7 @@ impl StageWorker {
     /// Returns `(loss_sum_f32, valid_tokens, optional_input_cut_grad)`.
     pub(crate) fn loss_item<T: StageModule>(
         &mut self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         key: AttemptKey,
         i: u16,
         input: OwnedStageInput,
@@ -937,7 +970,7 @@ impl StageWorker {
     /// after the output gradient is extracted cleanly (on error, `abort_attempt` clears all leases).
     pub(crate) fn backward_item<T: StageModule>(
         &mut self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         key: AttemptKey,
         i: u16,
         grad_values: &[f32],
@@ -1044,7 +1077,7 @@ impl StageWorker {
     /// transitioning `Collecting -> Prepared`.
     pub(crate) fn prepare_step<T: StageModule>(
         &mut self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         owner_version: u64,
         control: Option<&StageControl>,
         key: AttemptKey,
@@ -1072,7 +1105,8 @@ impl StageWorker {
         let expected_params = host.weights.module.context().descriptor.parameters.len();
         let device = host.weights.module.context().device;
         let summary =
-            inspect_stage_grad_summary(active.stage_id, &host.optimizer, expected_params, device)?;
+            host.optimizer
+                .inspect_grad_summary(active.stage_id, expected_params, device)?;
         active.prepared_summary = Some(summary);
         self.phase = WorkerPhase::Prepared;
         Ok(summary)
@@ -1082,7 +1116,7 @@ impl StageWorker {
     /// transitioning `Prepared -> Scaled`.
     pub(crate) fn scale_step<T: StageModule>(
         &mut self,
-        host: &mut StageHost<T, nn::Optimizer>,
+        host: &mut StageHost<T, StageOptimizer>,
         key: AttemptKey,
         scale: f64,
         now: Duration,
@@ -1106,10 +1140,85 @@ impl StageWorker {
             !active.cancel.is_cancelled(),
             "attempt cancelled before scale"
         );
-        scale_stage_grads(&mut host.optimizer, scale)?;
+        host.optimizer.scale_grads(scale)?;
         active.agreed_scale = Some(scale);
         self.phase = WorkerPhase::Scaled;
         Ok(())
+    }
+
+    /// Guarded `/2` reversible candidate staging: computes prospective AdamW update without
+    /// mutating live weights/moments, checks component/moment/update health via `guard`, and
+    /// transitions `Prepared -> CheckingUpdate -> GuardReady` on accept (or cleanly aborts
+    /// back to `Idle` on reject, ADR 011 §8.7).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn stage_guard_candidate<T: StageModule>(
+        &mut self,
+        host: &mut StageHost<T, StageOptimizer>,
+        key: AttemptKey,
+        scale: f64,
+        effective_lr: f64,
+        mean_loss: f64,
+        global_norm: f64,
+        guard: &SpikeGuard,
+        now: Duration,
+    ) -> Result<
+        std::result::Result<
+            Vec<ComponentObservation>,
+            (GuardViolation, Option<OwnerTerminalEvent>),
+        >,
+    > {
+        ensure!(
+            self.phase == WorkerPhase::Prepared,
+            "cannot stage guarded candidate from phase {:?}",
+            self.phase
+        );
+        ensure!(
+            !self.writer_grace_expired(now),
+            "sparta writer grace expired before guarded check"
+        );
+        let active = self.active.as_ref().context("no active attempt")?;
+        ensure!(
+            active.key == key,
+            "attempt key mismatch in stage_guard_candidate"
+        );
+        ensure!(
+            host.param_version == active.pinned_param_version,
+            "parameter version changed before guarded check"
+        );
+        ensure!(
+            now < active.deadline,
+            "attempt deadline expired before guarded check"
+        );
+        ensure!(
+            !active.cancel.is_cancelled(),
+            "attempt cancelled before guarded check"
+        );
+        self.phase = WorkerPhase::CheckingUpdate;
+        let guarded_opt = host.optimizer.as_guarded()?;
+        let cand = match guarded_opt.prepare_update(scale, effective_lr, host.param_version) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = self.abort_attempt(Some(key), &mut host.optimizer, false, "guard_prepare");
+                return Err(err);
+            }
+        };
+        match guard.inspect_components(cand.observations()) {
+            GuardDecision::Accept => {
+                let obs = cand.observations().to_vec();
+                let active = self.active.as_mut().unwrap();
+                active.agreed_scale = Some(scale);
+                active.prepared_candidate = Some(cand);
+                active.guarded_global_obs = Some((mean_loss, global_norm));
+                self.phase = WorkerPhase::GuardReady;
+                Ok(Ok(obs))
+            }
+            GuardDecision::Reject(violation) => {
+                drop(cand);
+                let ev =
+                    self.abort_guard_rejected(Some(key), &mut host.optimizer, "guard_rejected");
+                Ok(Err((violation, ev)))
+            }
+        }
     }
 
     /// Marks that `Commit` has been transmitted downstream (entering the §5 uncertainty window),
@@ -1133,22 +1242,26 @@ impl StageWorker {
     /// On any post-AdamW failure (P1-13), transitions to `Poisoned`, clears active state,
     /// cancels the attempt latch, and returns `Err` (caller must mark store poisoned and emit
     /// `OwnerTerminalEvent::Poisoned`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn commit_step<T: StageModule>(
         &mut self,
-        host: &mut StageHost<T, nn::Optimizer>,
+        host: &mut StageHost<T, StageOptimizer>,
         owner_version: &mut u64,
         control: Option<&StageControl>,
         key: AttemptKey,
         now: Duration,
         authorize: impl FnOnce(Option<Duration>, &mut (dyn FnMut() -> Result<()> + Send)) -> Result<()>,
-    ) -> Result<(u64, u64, u64, OwnerTerminalEvent)> {
+    ) -> Result<(u64, u64, u64, Option<(f64, f64)>, OwnerTerminalEvent)> {
         ensure!(
-            self.phase == WorkerPhase::Scaled,
+            matches!(self.phase, WorkerPhase::Scaled | WorkerPhase::GuardReady),
             "cannot commit from phase {:?}",
             self.phase
         );
-        let active = self.active.as_ref().context("no active attempt")?;
+        ensure!(
+            !self.writer_grace_expired(now),
+            "sparta writer grace expired before commit"
+        );
+        let active = self.active.as_mut().context("no active attempt")?;
         ensure!(active.key == key, "attempt key mismatch in commit_step");
         ensure!(
             host.param_version == active.pinned_param_version,
@@ -1157,10 +1270,6 @@ impl StageWorker {
         ensure!(
             now < active.deadline,
             "attempt deadline expired before commit"
-        );
-        ensure!(
-            !self.writer_grace_expired(now),
-            "sparta writer grace expired before commit"
         );
         ensure!(
             !active.cancel.is_cancelled(),
@@ -1180,6 +1289,20 @@ impl StageWorker {
             };
 
         let attempt = active.key.attempt;
+        let guarded_global_obs = active.guarded_global_obs.take();
+        let mut staged_cand = if self.phase == WorkerPhase::GuardReady {
+            let cand = active
+                .prepared_candidate
+                .take()
+                .context("missing staged guarded candidate at commit")?;
+            // P0-01: Preflight candidate layout/step/version BEFORE crossing commit authorization!
+            host.optimizer
+                .as_guarded()?
+                .preflight_commit(&cand, host.param_version)?;
+            Some(cand)
+        } else {
+            None
+        };
         let writer_deadline = self
             .writer_parked_at
             .map(|since| since.saturating_add(self.limits.writer_grace));
@@ -1190,7 +1313,16 @@ impl StageWorker {
         let mut entered_mutation = false;
         let mut mutate = || {
             entered_mutation = true;
-            step_scaled_stage(&mut host.optimizer).context("owner poisoned during AdamW commit")?;
+            if let Some(cand) = staged_cand.take() {
+                host.optimizer
+                    .as_guarded_mut()?
+                    .commit_prepared(cand, host.param_version)
+                    .context("owner poisoned during guarded AdamW commit")?;
+            } else {
+                host.optimizer
+                    .step_scaled(host.param_version)
+                    .context("owner poisoned during AdamW commit")?;
+            }
             if let Some(ctrl) = control {
                 ctrl.record_step(tokens)
                     .context("owner poisoned during post-AdamW credit accounting")?;
@@ -1217,6 +1349,7 @@ impl StageWorker {
             next_owner_ver,
             next_param_ver,
             tokens,
+            guarded_global_obs,
             OwnerTerminalEvent::Committed {
                 attempt,
                 owner_version: next_owner_ver,
@@ -1224,6 +1357,46 @@ impl StageWorker {
                 committed_steps,
             },
         ))
+    }
+
+    /// Cleans up a numerically rejected `/2` attempt without cancelling the live stream's
+    /// transport token, revoking commit authorization only so `GuardRejected`/`AbortGuard`
+    /// controls deliver reliably before the stream closes (ADR 011 P0-08).
+    pub(crate) fn abort_guard_rejected(
+        &mut self,
+        key: Option<AttemptKey>,
+        optimizer: &mut StageOptimizer,
+        reason: &'static str,
+    ) -> Option<OwnerTerminalEvent> {
+        if self.phase == WorkerPhase::Poisoned || self.phase == WorkerPhase::Idle {
+            return None;
+        }
+        if let (Some(expected), Some(active)) = (key, &self.active)
+            && active.key != expected
+        {
+            return None;
+        }
+        if self.phase == WorkerPhase::Committing {
+            return None;
+        }
+        let attempt = if let Some(active) = self.active.take() {
+            let att = active.key.attempt;
+            active.cancel.revoke_commit_only();
+            self.metrics.cancellations += 1;
+            drop(active);
+            Some(att)
+        } else {
+            None
+        };
+        optimizer.zero_grad();
+        self.metrics.active_leases = 0;
+        self.metrics.active_bytes = 0;
+        self.phase = WorkerPhase::Idle;
+        attempt.map(|attempt| OwnerTerminalEvent::Aborted {
+            attempt,
+            is_ttl: false,
+            reason,
+        })
     }
 
     fn poison_active(&mut self) {
@@ -1240,7 +1413,7 @@ impl StageWorker {
     pub(crate) fn abort_attempt(
         &mut self,
         key: Option<AttemptKey>,
-        optimizer: &mut nn::Optimizer,
+        optimizer: &mut StageOptimizer,
         is_ttl: bool,
         reason: &'static str,
     ) -> Option<OwnerTerminalEvent> {
@@ -1283,7 +1456,7 @@ impl StageWorker {
     pub(crate) fn sweep(
         &mut self,
         now: Duration,
-        optimizer: &mut nn::Optimizer,
+        optimizer: &mut StageOptimizer,
     ) -> Option<OwnerTerminalEvent> {
         let active = self.active.as_ref()?;
         if self.phase == WorkerPhase::Committing || self.phase == WorkerPhase::Poisoned {
@@ -1304,7 +1477,7 @@ impl StageWorker {
 
     fn validate_collecting<T: StageModule>(
         &self,
-        host: &StageHost<T, nn::Optimizer>,
+        host: &StageHost<T, StageOptimizer>,
         key: AttemptKey,
         now: Duration,
     ) -> Result<()> {
@@ -1418,11 +1591,11 @@ impl<T: StageModule> FallbackSession<T> {
     /// `VarStore`s using bounded `<= 16,384`-element slices, verifying finiteness, replica byte
     /// budget, and activation window/TTL budget (P0-2, P0-3).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn snapshot_from_hosts<M: ModelSpec<Stage = T>>(
+    pub(crate) fn snapshot_from_hosts<M: ModelSpec<Stage = T>, O>(
         model: &M,
         pipeline: &Pipeline,
         tokens: &TokenSpec,
-        hosts: &[StageHost<T, nn::Optimizer>],
+        hosts: &[StageHost<T, O>],
         first: StageId,
         end: StageId,
         batch: u16,
@@ -1590,12 +1763,12 @@ impl<T: StageModule> FallbackSession<T> {
     /// If any previously copied stage version or `owner_version` changed during intervening
     /// network waits (e.g. a local Full step or SPARTA apply), atomically re-snapshots the
     /// complete `[first, end + 1)` interval so all copied stages come from one consistent version!
-    pub(crate) fn extend_one_stage<M: ModelSpec<Stage = T>>(
+    pub(crate) fn extend_one_stage<M: ModelSpec<Stage = T>, O>(
         &mut self,
         model: &M,
         pipeline: &Pipeline,
         tokens: &TokenSpec,
-        hosts: &[StageHost<T, nn::Optimizer>],
+        hosts: &[StageHost<T, O>],
         owner_version: u64,
         now: Duration,
     ) -> Result<(StageId, u16, u64)> {
@@ -1823,6 +1996,10 @@ impl<T: StageModule> FallbackSession<T> {
     }
 
     /// Fires the bidirectional cancellation token when the owner sweeps or drops this session.
+    pub(crate) fn first_stage(&self) -> StageId {
+        self.first
+    }
+
     pub(crate) fn cancel_now(&self) {
         self.cancel.cancel();
     }

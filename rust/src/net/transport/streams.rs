@@ -55,6 +55,42 @@ macro_rules! hook {
 
 /// Version 2 uses explicit plan binding, admission and indexed frames.
 pub const SPARTA_ALPN: &[u8] = b"agora/sparta/2";
+
+/// Generation-qualified publication fence token issued by `ModelOwner` for one healthy epoch
+/// (odd epoch = open; closing or re-opening advances the epoch so stale in-flight dispatches
+/// fail closed even after recovery completes — ADR 011 P0-04).
+#[derive(Clone, Debug)]
+pub struct PublishFenceToken {
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    expected: u64,
+}
+
+impl PublishFenceToken {
+    /// Creates a token bound to a specific open (odd) publication epoch.
+    pub(crate) fn new(epoch: Arc<std::sync::atomic::AtomicU64>, expected: u64) -> Self {
+        Self { epoch, expected }
+    }
+
+    /// Returns `true` iff the owner is still open AND in the exact same healthy epoch.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        (self.expected & 1) == 1
+            && self.epoch.load(std::sync::atomic::Ordering::Acquire) == self.expected
+    }
+}
+
+/// Typed error returned when an in-flight SPARTA transmission is aborted because the owner's
+/// generation-qualified publication fence closed (ADR 011 P0-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishFencedError;
+
+impl std::fmt::Display for PublishFencedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sparta publication fenced by owner recovery epoch")
+    }
+}
+
+impl std::error::Error for PublishFencedError {}
 const ERR_CANCEL: u64 = 1;
 const ERR_BANNED_CODE: iroh::endpoint::VarInt = iroh::endpoint::VarInt::from_u32(2);
 const CONTROL: usize = 65536;
@@ -1158,6 +1194,7 @@ pub(super) struct Exchange<N: SpartaNet> {
     pub(super) stats: Stats,
     slots: Slots,
     follow: Option<Arc<FollowRoute>>,
+    publish_fence: Option<PublishFenceToken>,
 }
 
 /// Authenticated origin of a frame, including the deadline for reporting faults.
@@ -1172,6 +1209,18 @@ struct Source {
 impl<N: SpartaNet> Exchange<N> {
     pub(super) fn budget(&self) -> &ByteBudget {
         &self.net.dispatcher().budget
+    }
+
+    /// Synchronously enforces the generation-qualified publication fence before dispatching
+    /// any weight/mean payload onto the network (ADR 011 P0-04).
+    #[inline]
+    fn check_publish_fence(&self) -> Result<()> {
+        if let Some(tok) = self.publish_fence.as_ref()
+            && !tok.is_valid()
+        {
+            return Err(anyhow::Error::new(PublishFencedError));
+        }
+        Ok(())
     }
     pub(super) fn ordinal(&self, id: PeerId) -> usize {
         self.group
@@ -1356,6 +1405,7 @@ async fn write_data<N: SpartaNet>(
     k: u32,
     frame: &Frame,
 ) -> Result<()> {
+    e.check_publish_fence()?;
     let body = &frame.bytes;
     let kind = if body.is_empty() {
         2
@@ -1376,6 +1426,7 @@ async fn write_data<N: SpartaNet>(
     for mut buf in [&prefix[..size], body.as_slice()] {
         #[cfg(feature = "test-hooks")]
         if kind == 0 && buf.len() == body.len() && body.len() > 9 {
+            e.check_publish_fence()?;
             let cut = body.len().div_ceil(2);
             tx.stream().write_all(&buf[..cut]).await?;
             e.stats.lock().unwrap().written += cut as u64;
@@ -1383,6 +1434,7 @@ async fn write_data<N: SpartaNet>(
             buf = &buf[cut..];
         }
         while !buf.is_empty() {
+            e.check_publish_fence()?;
             let sent = tx.stream().write(buf).await?;
             ensure!(sent > 0, "short write");
             e.stats.lock().unwrap().written += sent as u64;
@@ -1523,6 +1575,7 @@ async fn connect_reducer<N: SpartaNet>(
 }
 
 async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
+    e.check_publish_fence()?;
     let connect_by = match e.flow {
         ExchangeFlow::Legacy => e.clock.initial(),
         ExchangeFlow::Paced => e.clock.deadline,
@@ -2000,6 +2053,7 @@ async fn reducer_paced<N: SpartaNet>(
         };
         e.record(k, slot)?;
         if let (Some(route), Some(fslot)) = (&e.follow, follow_slot) {
+            e.check_publish_fence()?;
             route.publish(k, fslot);
         }
         if let Some(proof) = response.data.evidence
@@ -2259,8 +2313,17 @@ pub(crate) async fn execute<N: SpartaNet>(
     sentinel: Arc<Mutex<SentinelGate>>,
     snapshot: Arc<Snapshot>,
     weight: u64,
+    publish_fence: Option<PublishFenceToken>,
 ) -> Result<Output> {
     ensure!(net.is_active(), "inactive stage");
+    if let Some(tok) = publish_fence.as_ref()
+        && !tok.is_valid()
+    {
+        return Err(anyhow::Error::new(PublishFencedError));
+    }
+    if let Some(route) = r.follow.as_ref() {
+        route.set_publish_fence(publish_fence.clone());
+    }
     let local_mode = net.local_mode();
     if local_mode == AveragingMode::Observer {
         ensure!(weight == 0, "observer cannot execute with nonzero weight");
@@ -2282,6 +2345,7 @@ pub(crate) async fn execute<N: SpartaNet>(
         stats: Arc::default(),
         slots: Arc::new(Mutex::new((0..count).map(|_| None).collect())),
         follow: r.follow.clone(),
+        publish_fence,
     };
     let operations = async {
         if local_mode == AveragingMode::Observer {
@@ -2451,6 +2515,7 @@ mod tests {
                         stats: Arc::default(),
                         slots: Arc::new(Mutex::new(vec![None])),
                         follow: None,
+                        publish_fence: None,
                     };
                     let src = Source {
                         peer,
@@ -2522,5 +2587,31 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Scenario: Issue a `PublishFenceToken` for an open epoch (1), close the fence (epoch 2),
+    /// and later reopen it after recovery (epoch 3) while issuing a fresh token for epoch 3.
+    /// Guarantees: The stale epoch-1 token stays permanently invalid across close and reopen
+    /// (preventing ABA dispatch leaks), while the fresh epoch-3 token is valid until revoked (P0-04).
+    #[test]
+    fn publish_fence_token_is_generation_qualified_across_reopen() {
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let tok_gen1 = PublishFenceToken::new(epoch.clone(), 1);
+        assert!(tok_gen1.is_valid());
+
+        // Close fence -> epoch 2 (even): token invalid immediately.
+        epoch.store(2, std::sync::atomic::Ordering::Release);
+        assert!(!tok_gen1.is_valid());
+
+        // Reopen fence -> epoch 3 (odd): stale epoch-1 token MUST stay invalid (no ABA!),
+        // while a newly issued epoch-3 token is valid.
+        epoch.store(3, std::sync::atomic::Ordering::Release);
+        assert!(!tok_gen1.is_valid());
+        let tok_gen3 = PublishFenceToken::new(epoch.clone(), 3);
+        assert!(tok_gen3.is_valid());
+
+        // Closing again -> epoch 4 invalidates epoch-3 token too.
+        epoch.store(4, std::sync::atomic::Ordering::Release);
+        assert!(!tok_gen3.is_valid());
     }
 }

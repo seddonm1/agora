@@ -12,6 +12,8 @@
 //! - `receipt/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<start>-<end>` -> postcard [`WorkReceipt`]
 //! - `attest/<hex(run_id)>/<stage>/<round>/<hex(group_id)>/<hex(reducer)>` -> postcard [`ReceiptAttestation`]
 //! - `observer/<hex(peer)>` -> postcard [`ObserverRecordV1`]
+//! - `pipeline/<hex(peer)>` -> postcard [`PipelineRecordV1`]
+//! - `quarantine/<hex(corpus)>/<shard>/<row>` -> 81-byte canonical postcard `QuarantineVoteV1`
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -36,6 +38,7 @@ use iroh_docs::{
     store::{DownloadPolicy, FilterKind, Query},
 };
 use iroh_tickets::endpoint::EndpointTicket;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncReadExt,
     sync::{mpsc, oneshot, watch},
@@ -45,24 +48,44 @@ use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::org_store::{MAX_DOC_ROWS, OfflineDocRow, OfflineDocStream, OrgStateGuard};
-use crate::net::protocol::{
-    PeerId,
-    ledger::{ReceiptAttestation, WorkReceipt},
-    observer::{
-        DocOrder, MAX_DIRECTORY_ENTRIES, MAX_OBSERVER_ENTRY_BYTES, ObserverFact, ObserverRecordV1,
-        decode_observer, encode_observer, observer_key, parse_observer_key,
+use crate::{
+    data::{CorpusId, DocumentCoordinate},
+    net::protocol::{
+        PeerId,
+        ledger::{ReceiptAttestation, WorkReceipt},
+        observer::{
+            DocOrder, MAX_DIRECTORY_ENTRIES, MAX_OBSERVER_ENTRY_BYTES, ObserverFact,
+            ObserverRecordV1, decode_observer, encode_observer, observer_key, parse_observer_key,
+        },
+        pipeline_directory::{
+            MAX_PIPELINE_DIRECTORY_ENTRIES, MAX_PIPELINE_ENTRY_BYTES, PipelineFact,
+            PipelineRecordV1, decode_pipeline_record, encode_pipeline_record, parse_pipeline_key,
+            pipeline_key,
+        },
+        quarantine::QuarantineVote,
+        sentinel::Accusation,
     },
-    pipeline_directory::{
-        MAX_PIPELINE_DIRECTORY_ENTRIES, MAX_PIPELINE_ENTRY_BYTES, PipelineFact, PipelineRecordV1,
-        decode_pipeline_record, encode_pipeline_record, parse_pipeline_key, pipeline_key,
-    },
-    sentinel::Accusation,
 };
 
 /// Maximum accepted blob size for any org-doc entry (guards against memory abuse).
 pub(super) const MAX_ORG_ENTRY_BYTES: u64 = MAX_OBSERVER_ENTRY_BYTES as u64;
+/// Exact canonical wire size of `QuarantineVoteV1` (`1 + 32 + 32 + 8 + 8 = 81` bytes).
+pub(super) const QUARANTINE_ENTRY_BYTES: usize = 81;
+/// Maximum canonical byte length of `quarantine/<64-hex>/<u64>/<u64>` (`11 + 64 + 1 + 20 + 1 + 20 = 117`).
+pub(super) const MAX_QUARANTINE_KEY_BYTES: usize = 117;
+const QUARANTINE_WIRE_VERSION: u8 = 1;
 const MAX_PENDING_ENTRIES: usize = 512;
 const MAX_DEDUP_ENTRIES: usize = 4096;
+
+/// Canonical fixed-size adapter DTO for `quarantine/<corpus>/<shard>/<row>` entries (ADR 011 §11.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QuarantineVoteV1 {
+    version: u8,
+    voter: PeerId,
+    corpus_id: CorpusId,
+    shard_idx_le: [u8; 8],
+    physical_row_le: [u8; 8],
+}
 
 /// Decoded, author- and key-verified organization fact ready for Sans-I/O ingestion.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +95,7 @@ pub(super) enum OrgFact {
     Attestation(ReceiptAttestation),
     Observer(Box<ObserverFact>),
     Pipeline(Box<PipelineFact>),
+    Quarantine(QuarantineVote),
 }
 
 /// Outbound write command handled by [`run_org_doc`].
@@ -132,6 +156,103 @@ pub(super) fn attest_key(a: &ReceiptAttestation) -> Vec<u8> {
         hex_encode(&a.reducer)
     )
     .into_bytes()
+}
+
+/// Canonical `iroh-docs` key for a document quarantine vote (`quarantine/<corpus>/<shard>/<row>`).
+pub(super) fn quarantine_key(corpus_id: &CorpusId, shard_idx: u64, physical_row: u64) -> Vec<u8> {
+    format!(
+        "quarantine/{}/{shard_idx}/{physical_row}",
+        hex_encode(corpus_id)
+    )
+    .into_bytes()
+}
+
+fn decode_hex_32(s: &str) -> Result<[u8; 32]> {
+    let bytes = s.as_bytes();
+    ensure!(
+        is_lower_hex(bytes, 64),
+        "expected 64 lowercase hex characters"
+    );
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = match bytes[2 * i] {
+            b'0'..=b'9' => bytes[2 * i] - b'0',
+            b'a'..=b'f' => bytes[2 * i] - b'a' + 10,
+            _ => unreachable!(),
+        };
+        let lo = match bytes[2 * i + 1] {
+            b'0'..=b'9' => bytes[2 * i + 1] - b'0',
+            b'a'..=b'f' => bytes[2 * i + 1] - b'a' + 10,
+            _ => unreachable!(),
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Strictly parses a canonical `quarantine/<64-hex>/<u64>/<u64>` key.
+pub(super) fn parse_quarantine_key(key: &[u8]) -> Result<(CorpusId, DocumentCoordinate)> {
+    ensure!(
+        key.len() <= MAX_QUARANTINE_KEY_BYTES,
+        "quarantine key exceeds {MAX_QUARANTINE_KEY_BYTES} bytes"
+    );
+    let s = std::str::from_utf8(key).context("quarantine key is not valid utf-8")?;
+    let mut parts = s.split('/');
+    let (Some("quarantine"), Some(corpus_s), Some(shard_s), Some(row_s), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        bail!("invalid quarantine key structure");
+    };
+    let corpus_id = decode_hex_32(corpus_s)?;
+    let shard_idx = parse_canonical_u64(shard_s).context("noncanonical quarantine shard index")?;
+    let physical_row = parse_canonical_u64(row_s).context("noncanonical quarantine row index")?;
+    Ok((
+        corpus_id,
+        DocumentCoordinate {
+            shard_idx,
+            physical_row,
+        },
+    ))
+}
+
+/// Encodes a [`QuarantineVote`] into `(key, 81-byte canonical postcard)` for `iroh-docs`.
+pub(super) fn encode_quarantine(vote: &QuarantineVote) -> Result<(Vec<u8>, Vec<u8>)> {
+    let dto = QuarantineVoteV1 {
+        version: QUARANTINE_WIRE_VERSION,
+        voter: vote.voter,
+        corpus_id: vote.corpus_id,
+        shard_idx_le: vote.shard_idx.to_le_bytes(),
+        physical_row_le: vote.physical_row.to_le_bytes(),
+    };
+    let value = postcard::to_allocvec(&dto)?;
+    ensure!(
+        value.len() == QUARANTINE_ENTRY_BYTES,
+        "quarantine vote encoded length {} != {QUARANTINE_ENTRY_BYTES}",
+        value.len()
+    );
+    let key = quarantine_key(&vote.corpus_id, vote.shard_idx, vote.physical_row);
+    ensure!(
+        key.len() <= MAX_QUARANTINE_KEY_BYTES,
+        "quarantine key length {} exceeds {MAX_QUARANTINE_KEY_BYTES}",
+        key.len()
+    );
+    Ok((key, value))
+}
+
+/// Shared 6-prefix download policy installed on BOTH memory and persistent org docs (ADR 011 §11.3).
+fn org_download_policy() -> DownloadPolicy {
+    DownloadPolicy::NothingExcept(vec![
+        FilterKind::Prefix(Bytes::from_static(b"ban/")),
+        FilterKind::Prefix(Bytes::from_static(b"receipt/")),
+        FilterKind::Prefix(Bytes::from_static(b"attest/")),
+        FilterKind::Prefix(Bytes::from_static(b"observer/")),
+        FilterKind::Prefix(Bytes::from_static(b"pipeline/")),
+        FilterKind::Prefix(Bytes::from_static(b"quarantine/")),
+    ])
 }
 
 /// Encodes an [`Accusation`] into `(key, value)` for `iroh-docs`.
@@ -284,6 +405,28 @@ pub(super) fn decode_org_entry_with_order(
             return None;
         }
         Some(OrgFact::Pipeline(Box::new(PipelineFact { order, record })))
+    } else if key.starts_with(b"quarantine/") {
+        let _ = parse_quarantine_key(key).ok()?;
+        if value.len() != QUARANTINE_ENTRY_BYTES {
+            return None;
+        }
+        let (dto, rest) = postcard::take_from_bytes::<QuarantineVoteV1>(value).ok()?;
+        if !rest.is_empty() || dto.version != QUARANTINE_WIRE_VERSION || &dto.voter != author {
+            return None;
+        }
+        let shard_idx = u64::from_le_bytes(dto.shard_idx_le);
+        let physical_row = u64::from_le_bytes(dto.physical_row_le);
+        let vote = QuarantineVote {
+            voter: dto.voter,
+            corpus_id: dto.corpus_id,
+            shard_idx,
+            physical_row,
+        };
+        let (expected_key, expected_value) = encode_quarantine(&vote).ok()?;
+        if key != expected_key.as_slice() || value != expected_value.as_slice() {
+            return None;
+        }
+        Some(OrgFact::Quarantine(vote))
     } else {
         None
     }
@@ -324,14 +467,7 @@ pub(super) async fn open_org_doc(
     let ns_bytes = blake3::derive_key("agora-v4 org-doc-namespace", invite_key);
     let ns_secret = NamespaceSecret::from_bytes(&ns_bytes);
     let doc = docs.import_namespace(Capability::Write(ns_secret)).await?;
-    doc.set_download_policy(DownloadPolicy::NothingExcept(vec![
-        FilterKind::Prefix(Bytes::from_static(b"ban/")),
-        FilterKind::Prefix(Bytes::from_static(b"receipt/")),
-        FilterKind::Prefix(Bytes::from_static(b"attest/")),
-        FilterKind::Prefix(Bytes::from_static(b"observer/")),
-        FilterKind::Prefix(Bytes::from_static(b"pipeline/")),
-    ]))
-    .await?;
+    doc.set_download_policy(org_download_policy()).await?;
 
     // Subscribe BEFORE starting sync so zero live/reconciliation events can be missed.
     let events = doc.subscribe().await?;
@@ -410,29 +546,21 @@ async fn ingest_entry(
     pipeline_orders: &mut BTreeMap<PeerId, DocOrder>,
     entry: &Entry,
 ) {
-    if entry.content_len() > MAX_ORG_ENTRY_BYTES {
+    let Some(cap) = is_admissible_key_and_size(entry) else {
         return;
-    }
+    };
     let order = entry_order(entry);
     if entry.key().starts_with(b"observer/") {
         // Validate key and author binding BEFORE reading blob or updating order cache (P0.10).
         let author = *entry.author().as_bytes();
-        if parse_observer_key(entry.key()).ok() != Some(author) {
-            return;
-        }
         if observer_orders
             .get(&author)
             .is_some_and(|prev| *prev >= order)
         {
             return;
         }
-        let Some(bytes) = read_bounded_blob(
-            blobs,
-            entry.content_hash(),
-            entry.content_len(),
-            MAX_ORG_ENTRY_BYTES,
-        )
-        .await
+        let Some(bytes) =
+            read_bounded_blob(blobs, entry.content_hash(), entry.content_len(), cap).await
         else {
             return;
         };
@@ -447,9 +575,6 @@ async fn ingest_entry(
     }
     if entry.key().starts_with(b"pipeline/") {
         let author = *entry.author().as_bytes();
-        if parse_pipeline_key(entry.key()).ok() != Some(author) {
-            return;
-        }
         if pipeline_orders
             .get(&author)
             .is_some_and(|prev| *prev >= order)
@@ -457,13 +582,8 @@ async fn ingest_entry(
             return;
         }
         // P2-5: Enforce the pipeline-specific 4 KiB cap BEFORE reading blob bytes!
-        let Some(bytes) = read_bounded_blob(
-            blobs,
-            entry.content_hash(),
-            entry.content_len(),
-            crate::net::protocol::pipeline_directory::MAX_PIPELINE_ENTRY_BYTES as u64,
-        )
-        .await
+        let Some(bytes) =
+            read_bounded_blob(blobs, entry.content_hash(), entry.content_len(), cap).await
         else {
             return;
         };
@@ -479,13 +599,8 @@ async fn ingest_entry(
     if ingested.contains(&dedup_key) {
         return;
     }
-    let Some(bytes) = read_bounded_blob(
-        blobs,
-        entry.content_hash(),
-        entry.content_len(),
-        MAX_ORG_ENTRY_BYTES,
-    )
-    .await
+    let Some(bytes) =
+        read_bounded_blob(blobs, entry.content_hash(), entry.content_len(), cap).await
     else {
         return;
     };
@@ -539,8 +654,13 @@ fn is_canonical_u32(s: &str) -> Option<u32> {
     (v.to_string() == s).then_some(v)
 }
 
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    let v = s.parse::<u64>().ok()?;
+    (v.to_string() == s).then_some(v)
+}
+
 fn is_canonical_u64(s: &str) -> bool {
-    s.parse::<u64>().ok().is_some_and(|v| v.to_string() == s)
+    parse_canonical_u64(s).is_some()
 }
 
 fn is_valid_receipt_key(key: &[u8]) -> bool {
@@ -633,6 +753,15 @@ fn is_admissible_key_and_size(entry: &Entry) -> Option<u64> {
         let author = *entry.author().as_bytes();
         if parse_pipeline_key(key).ok() == Some(author) && len <= MAX_PIPELINE_ENTRY_BYTES as u64 {
             Some(MAX_PIPELINE_ENTRY_BYTES as u64)
+        } else {
+            None
+        }
+    } else if key.starts_with(b"quarantine/") {
+        if key.len() <= MAX_QUARANTINE_KEY_BYTES
+            && len == QUARANTINE_ENTRY_BYTES as u64
+            && parse_quarantine_key(key).is_ok()
+        {
+            Some(QUARANTINE_ENTRY_BYTES as u64)
         } else {
             None
         }
@@ -980,6 +1109,14 @@ async fn hydrate_one_entry_offline(
             org.replayed_pipeline_orders
                 .retain(|p, _| org.pipelines.get(p).is_some());
         }
+        OrgFact::Quarantine(vote) => {
+            let dedup = (entry.author(), entry.key().to_vec(), entry.content_hash());
+            if caches.ingested.len() >= MAX_DEDUP_ENTRIES {
+                caches.ingested.clear();
+            }
+            caches.ingested.insert(dedup);
+            let _ = org.quarantine.observe(vote);
+        }
     }
     Ok(())
 }
@@ -1082,6 +1219,9 @@ impl EventPumpState {
                 content_status,
                 ..
             })) => {
+                if is_admissible_key_and_size(&entry).is_none() {
+                    return;
+                }
                 if content_status == ContentStatus::Complete {
                     if self.pending_complete.len() < MAX_PENDING_ENTRIES {
                         self.pending_complete.push_back(entry);
@@ -1190,14 +1330,7 @@ pub(super) async fn open_org_doc_persistent_no_sync(
             .context("persisted org namespace missing when opening Docs::persistent")?
     };
 
-    doc.set_download_policy(DownloadPolicy::NothingExcept(vec![
-        FilterKind::Prefix(Bytes::from_static(b"ban/")),
-        FilterKind::Prefix(Bytes::from_static(b"receipt/")),
-        FilterKind::Prefix(Bytes::from_static(b"attest/")),
-        FilterKind::Prefix(Bytes::from_static(b"observer/")),
-        FilterKind::Prefix(Bytes::from_static(b"pipeline/")),
-    ]))
-    .await?;
+    doc.set_download_policy(org_download_policy()).await?;
 
     // Subscribe BEFORE starting sync so zero live/reconciliation events can be missed.
     let events = doc.subscribe().await?;
@@ -2742,7 +2875,7 @@ where
                             content_status,
                             ..
                         } => {
-                            if entry.content_len() > MAX_ORG_ENTRY_BYTES {
+                            if is_admissible_key_and_size(&entry).is_none() {
                                 continue;
                             }
                             if content_status == ContentStatus::Complete {
@@ -2845,6 +2978,75 @@ mod tests {
             Some(OrgFact::Attestation(att))
         );
         assert_eq!(decode_org_entry(&[5; 32], &ak, &av), None);
+        Ok(())
+    }
+
+    /// Scenario: Encodes a canonical `QuarantineVote` into `iroh-docs` `(key, value)` and probes
+    /// golden 81-byte wire layout plus author mismatch, key mismatch, noncanonical key syntax,
+    /// wrong version, and trailing-byte rejections.
+    /// Guarantees: `QuarantineVoteV1` is exactly 81 bytes in canonical postcard layout, valid
+    /// author-bound entries decode cleanly, and every malformed or spoofed entry is rejected.
+    #[test]
+    fn quarantine_org_entry_golden_wire_and_validation() -> Result<()> {
+        let voter = [0x11; 32];
+        let corpus_id = [0xab; 32];
+        let vote = QuarantineVote {
+            voter,
+            corpus_id,
+            shard_idx: 7,
+            physical_row: 18_423,
+        };
+        let (k, v) = encode_quarantine(&vote)?;
+        assert_eq!(v.len(), QUARANTINE_ENTRY_BYTES);
+        let mut expected_wire = Vec::with_capacity(81);
+        expected_wire.push(1u8);
+        expected_wire.extend_from_slice(&voter);
+        expected_wire.extend_from_slice(&corpus_id);
+        expected_wire.extend_from_slice(&7u64.to_le_bytes());
+        expected_wire.extend_from_slice(&18_423u64.to_le_bytes());
+        assert_eq!(v, expected_wire);
+
+        let expected_key = format!("quarantine/{}/7/18423", "ab".repeat(32));
+        assert_eq!(k, expected_key.as_bytes());
+        assert_eq!(
+            parse_quarantine_key(&k)?,
+            (
+                corpus_id,
+                DocumentCoordinate {
+                    shard_idx: 7,
+                    physical_row: 18_423,
+                }
+            )
+        );
+        assert_eq!(
+            decode_org_entry(&voter, &k, &v),
+            Some(OrgFact::Quarantine(vote))
+        );
+
+        // Wrong cryptographic author rejected.
+        assert_eq!(decode_org_entry(&[0x22; 32], &k, &v), None);
+        // Key disagrees with decoded payload rejected.
+        let wrong_key = quarantine_key(&corpus_id, 7, 18_424);
+        assert_eq!(decode_org_entry(&voter, &wrong_key, &v), None);
+        // Leading zero in shard/row rejected.
+        let noncanonical = format!("quarantine/{}/07/18423", "ab".repeat(32)).into_bytes();
+        assert!(parse_quarantine_key(&noncanonical).is_err());
+        assert_eq!(decode_org_entry(&voter, &noncanonical, &v), None);
+        // Uppercase hex rejected.
+        let uppercase = format!("quarantine/{}/7/18423", "AB".repeat(32)).into_bytes();
+        assert!(parse_quarantine_key(&uppercase).is_err());
+        // Wrong wire version rejected.
+        let mut bad_ver = v.clone();
+        bad_ver[0] = 2;
+        assert_eq!(decode_org_entry(&voter, &k, &bad_ver), None);
+        // Trailing byte rejected.
+        let mut trailing = v.clone();
+        trailing.push(0);
+        assert_eq!(decode_org_entry(&voter, &k, &trailing), None);
+        // Maximum u64 key fits within 117 bytes.
+        let max_key = quarantine_key(&corpus_id, u64::MAX, u64::MAX);
+        assert_eq!(max_key.len(), MAX_QUARANTINE_KEY_BYTES);
+        assert!(parse_quarantine_key(&max_key).is_ok());
         Ok(())
     }
 }

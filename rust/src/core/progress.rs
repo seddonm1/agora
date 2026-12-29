@@ -1,5 +1,6 @@
 //! Structured, serializable observations. Public tickets are restricted to direct runs.
 use crate::{
+    core::optimization::spike_guard::{NonFiniteKind, SpikeReason, SpikeSource},
     models::spec::{Digest, ImageStamp, StageId, StageStamp},
     net::{
         TransferStats,
@@ -8,6 +9,164 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Serializable spike rejection reason code for [`Progress`] and `/2` pipeline controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpikeReasonCode {
+    /// Pre-clip global gradient norm or prospective update exceeded limits.
+    UpwardGradSpike,
+    /// Sudden downward training-loss collapse.
+    DownwardLossDrop,
+    /// Non-finite loss, gradient, parameter, or moment.
+    NonFinite,
+    /// Parameter RMS, max-abs, or one-step jump exceeded hard limits.
+    ParamNormBlowup,
+}
+
+impl From<SpikeReason> for SpikeReasonCode {
+    fn from(r: SpikeReason) -> Self {
+        match r {
+            SpikeReason::UpwardGradSpike => Self::UpwardGradSpike,
+            SpikeReason::DownwardLossDrop => Self::DownwardLossDrop,
+            SpikeReason::NonFinite => Self::NonFinite,
+            SpikeReason::ParamNormBlowup => Self::ParamNormBlowup,
+        }
+    }
+}
+
+/// Serializable tensor/scalar source code for [`Progress`] and `/2` pipeline controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpikeSourceCode {
+    /// Training cross-entropy loss.
+    Loss,
+    /// Per-parameter gradient.
+    Gradient,
+    /// Pre-clip global gradient norm.
+    GlobalGradNorm,
+    /// Existing committed parameter (unsafe live model).
+    ExistingParameter,
+    /// Prospective candidate parameter.
+    CandidateParameter,
+    /// Prospective AdamW moment.
+    CandidateMoment,
+    /// Prospective single-step parameter delta.
+    CandidateUpdate,
+}
+
+impl From<SpikeSource> for SpikeSourceCode {
+    fn from(s: SpikeSource) -> Self {
+        match s {
+            SpikeSource::Loss => Self::Loss,
+            SpikeSource::Gradient => Self::Gradient,
+            SpikeSource::GlobalGradNorm => Self::GlobalGradNorm,
+            SpikeSource::ExistingParameter => Self::ExistingParameter,
+            SpikeSource::CandidateParameter => Self::CandidateParameter,
+            SpikeSource::CandidateMoment => Self::CandidateMoment,
+            SpikeSource::CandidateUpdate => Self::CandidateUpdate,
+        }
+    }
+}
+
+/// Serializable non-finite classification (avoids invalid JSON NaN/Inf numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NonFiniteCode {
+    /// NaN.
+    Nan,
+    /// +Infinity.
+    PosInf,
+    /// -Infinity.
+    NegInf,
+}
+
+impl From<NonFiniteKind> for NonFiniteCode {
+    fn from(k: NonFiniteKind) -> Self {
+        match k {
+            NonFiniteKind::Nan => Self::Nan,
+            NonFiniteKind::PosInf => Self::PosInf,
+            NonFiniteKind::NegInf => Self::NegInf,
+        }
+    }
+}
+
+/// Serializable provenance occurrence record emitted on batch rejection (ADR 011 §12.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentOccurrenceReport {
+    /// Zero-based shard index in sorted corpus order.
+    pub shard_idx: u64,
+    /// Zero-based physical row within `shard_idx`.
+    pub physical_row: u64,
+    /// Zero-based epoch of this occurrence.
+    pub epoch: u64,
+    /// Start token index (inclusive) in the `(N + 1)` window.
+    pub token_start: u32,
+    /// End token index (exclusive) in the `(N + 1)` window.
+    pub token_end: u32,
+}
+
+/// Summary provenance header attached to [`Progress::StepRejected`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceReport {
+    /// Content-addressed corpus identity (`agora-corpus-v2`).
+    pub corpus_id: Digest,
+    /// Active [`DocumentFilter`](crate::data::DocumentFilter) digest for this window.
+    pub filter_digest: Digest,
+    /// Canonical digest of the complete provenance run list.
+    pub provenance_digest: Digest,
+    /// Total provenance runs in the window.
+    pub total_runs: u32,
+    /// Total distinct physical documents in the window.
+    pub distinct_documents: u32,
+    /// Inline preview/full list of contributing occurrences (up to 64 inline; full list via
+    /// chunked [`Progress::RejectedBatchRows`] when larger).
+    pub preview: Vec<DocumentOccurrenceReport>,
+}
+
+/// Per-component parameter norm summary emitted by [`Progress::ComponentNorms`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComponentNormReport {
+    /// Hosted stage index.
+    pub stage: StageId,
+    /// Logical component name (`embeddings`, `block.0.deltanet`, `lm_head`, ...).
+    pub component: String,
+    /// Total FP32 elements in this component.
+    pub elements: u64,
+    /// Component RMS `||w||_2 / sqrt(elements)`.
+    pub rms: f64,
+    /// Maximum absolute element magnitude `max(|w|)`.
+    pub max_abs: f64,
+}
+
+/// Authoritative recovery source used during Tier 2/3 self-recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoverySource {
+    /// Tier 2 local AdamW moment/step reset.
+    OptimizerReset,
+    /// Tier 3 verified checkpoint fetched over `agora/boundary/2` from a trusted Observer.
+    ObserverBoundary,
+    /// Tier 3 receive-only SPARTA pull across complete partition coverage.
+    SpartaPullOnly,
+    /// Tier 3 Solo rollback to a verified local known-good safetensors checkpoint.
+    SoloCheckpoint,
+}
+
+/// Typed reason a recovery attempt failed closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryFailureCode {
+    /// Lifetime `max_recoveries` budget exhausted.
+    BudgetExhausted,
+    /// Tier 3 absolute deadline elapsed.
+    DeadlineElapsed,
+    /// No eligible trusted Observer or healthy SPARTA peer was available.
+    NoEligibleSource,
+    /// Receive-only SPARTA did not achieve complete partition coverage within limits.
+    IncompleteCoverage,
+    /// Candidate replacement failed integrity, finite, or norm verification.
+    VerificationFailed,
+    /// Irreversible native/device owner poison.
+    OwnerPoisoned,
+    /// All usable training documents were excluded or exhausted.
+    CorpusExhausted,
+}
 
 /// Terminal disposition of an attempted exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,5 +502,162 @@ pub enum Progress {
         peer: PeerId,
         /// Completed local optimizer steps.
         steps: usize,
+    },
+    /// Guarded training attempt rejected atomically before mutating committed weights or AdamW (ADR 011 §12.1).
+    StepRejected {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Compatible training descriptor.
+        run: RunId,
+        /// Affected pipeline stage (when stage-scoped).
+        stage: Option<StageId>,
+        /// Monotonic attempt sequence number.
+        attempt_seq: u64,
+        /// Successful committed steps prior to this attempt.
+        successful_steps: u64,
+        /// Primary spike classification.
+        reason: SpikeReasonCode,
+        /// Specific triggering source.
+        source: SpikeSourceCode,
+        /// Observed finite mean cross-entropy loss (if finite).
+        mean_loss: Option<f64>,
+        /// Observed finite pre-clip global gradient norm (if finite).
+        global_grad_norm: Option<f64>,
+        /// Primary triggering finite scalar (if finite).
+        observed: Option<f64>,
+        /// Non-finite classification (when non-finite).
+        non_finite_kind: Option<NonFiniteCode>,
+        /// Rolling median baseline (when adaptive).
+        median: Option<f64>,
+        /// Rolling MAD baseline (when adaptive).
+        mad: Option<f64>,
+        /// Violated threshold (when applicable).
+        threshold: Option<f64>,
+        /// Component name (when component-scoped).
+        component: Option<String>,
+        /// Consecutive rejection streak count.
+        consecutive_rejections: u32,
+        /// Escalated recovery tier (`1`, `2`, or `3`).
+        recovery_tier: u8,
+        /// Exact provenance header (present on batch-owning driver).
+        provenance: Option<ProvenanceReport>,
+    },
+    /// Bounded ordered provenance chunk for rejected batches exceeding inline preview limits (ADR 011 §12.2).
+    RejectedBatchRows {
+        /// Monotonic attempt sequence number matching [`Progress::StepRejected`].
+        attempt_seq: u64,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// `true` on the final chunk for this attempt.
+        final_chunk: bool,
+        /// Up to 512 ordered document occurrence records.
+        rows: Vec<DocumentOccurrenceReport>,
+    },
+    /// Periodic or boundary-triggered component norm telemetry snapshot (ADR 011 §6.4–§6.5).
+    ComponentNorms {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Compatible training descriptor.
+        run: RunId,
+        /// Owner version at measurement time.
+        owner_version: u64,
+        /// Successful optimizer steps (`None` for Observers).
+        successful_steps: Option<u64>,
+        /// Component-level RMS and max-abs measurements.
+        components: Vec<ComponentNormReport>,
+    },
+    /// Sustained slow multi-step architectural component growth warning (never rejects batches).
+    ComponentDrift {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Compatible training descriptor.
+        run: RunId,
+        /// Pipeline stage identifier.
+        stage: StageId,
+        /// Logical component name.
+        component: String,
+        /// Early-half window median RMS.
+        previous_rms: f64,
+        /// Late-half window median RMS.
+        current_rms: f64,
+        /// Growth ratio `current_rms / max(previous_rms, floor)`.
+        growth_ratio: f64,
+        /// Samples in the evaluated drift window.
+        samples: usize,
+    },
+    /// Worker entered Tier 2 optimizer reset or Tier 3 weight healing.
+    RecoveryStarted {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Recovery tier (`2` or `3`).
+        tier: u8,
+        /// Monotonic recovery generation.
+        recovery_generation: u64,
+        /// Lifetime recoveries consumed including this one.
+        recoveries_used: u32,
+        /// Configured lifetime recovery cap.
+        max_recoveries: u32,
+        /// Triggering violation reason.
+        reason: SpikeReasonCode,
+    },
+    /// Intermediate progress during Tier 3 healing (Observer fetch or SPARTA partition coverage).
+    RecoveryProgress {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Monotonic recovery generation.
+        recovery_generation: u64,
+        /// Hosted stage identifier (when per-stage).
+        stage: Option<StageId>,
+        /// Active recovery source.
+        source: RecoverySource,
+        /// Completed required partition residue bits.
+        completed_partitions: u32,
+        /// Total required partition residue bits.
+        required_partitions: u32,
+        /// Unsynchronized token credit discarded by replacement.
+        discarded_credit: u64,
+    },
+    /// Worker completed Tier 2 or Tier 3 recovery and resumed in `Stabilizing`.
+    RecoveryCompleted {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Monotonic recovery generation.
+        recovery_generation: u64,
+        /// Recovery source that succeeded.
+        source: RecoverySource,
+        /// Post-recovery monotonic owner version.
+        owner_version: u64,
+        /// Post-recovery optimizer generation.
+        optimizer_generation: u64,
+        /// Initial ramped learning rate for the next healthy commit.
+        effective_lr: f64,
+    },
+    /// Worker recovery failed closed.
+    RecoveryFailed {
+        /// Public peer identifier (`None` for Solo).
+        peer: Option<PeerId>,
+        /// Monotonic recovery generation.
+        recovery_generation: u64,
+        /// Lifetime recoveries consumed.
+        recoveries_used: u32,
+        /// Typed terminal cause.
+        cause: RecoveryFailureCode,
+    },
+    /// Effective training document exclusion filter changed (local or quorum quarantine).
+    QuarantineChanged {
+        /// Content-addressed corpus identity.
+        corpus_id: Digest,
+        /// Monotonic filter revision.
+        revision: u64,
+        /// Canonical BLAKE3 filter digest.
+        filter_digest: Digest,
+        /// Active locally excluded rows.
+        local_rows: usize,
+        /// Active quorum-excluded remote rows.
+        quorum_rows: usize,
+        /// Eligible rows suppressed by anti-starvation or capacity limits.
+        suppressed_rows: usize,
+        /// Whether local or remote projection capacity is saturated.
+        saturated: bool,
     },
 }

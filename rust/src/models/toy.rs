@@ -249,6 +249,40 @@ impl ModelSpec for ToyCausalLm {
             head,
         })
     }
+
+    fn component_groups(
+        &self,
+        descriptor: &crate::models::pipeline::StageDescriptor,
+    ) -> Result<Vec<crate::models::spec::ComponentGroup>> {
+        let mut by_name: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, param) in descriptor.parameters.iter().enumerate() {
+            let group_name = if param.name == "toy.embed.weight" {
+                "embeddings".to_owned()
+            } else if param.name == "toy.head.weight" {
+                "lm_head".to_owned()
+            } else if let Some(rest) = param.name.strip_prefix("toy.blocks.")
+                && let Some((blk, _)) = rest.split_once('.')
+                && blk.parse::<usize>().is_ok()
+            {
+                format!("block.{blk}.residual")
+            } else {
+                bail!("unclassified Toy parameter '{}'", param.name);
+            };
+            by_name.entry(group_name).or_default().push(idx);
+        }
+        let groups: Vec<crate::models::spec::ComponentGroup> = by_name
+            .into_iter()
+            .map(
+                |(name, parameter_indices)| crate::models::spec::ComponentGroup {
+                    name,
+                    parameter_indices,
+                },
+            )
+            .collect();
+        crate::models::spec::validate_component_groups(descriptor, &groups)?;
+        Ok(groups)
+    }
 }
 
 impl StageModule for ToyStage {
@@ -1335,6 +1369,52 @@ mod tests {
         let mut live = vec![0.0f32; total];
         sparta.read_canonical_slice(0, &mut live)?;
         assert!(live.contains(&-99.0));
+        Ok(())
+    }
+
+    /// Scenario: Resolve `ModelSpec::component_groups` on both `ToyCausalLm` and `Olmicro`
+    /// across S=1, balanced multi-stage, and explicit-cut stage layouts.
+    /// Guarantees: Every canonical parameter is covered exactly once with deterministic names
+    /// (`embeddings`, `block.*.deltanet`/`attention`/`mlp`/`norms`/`residual`, `lm_head`), and
+    /// pipeline/layout digests are unchanged.
+    #[test]
+    fn component_groups_cover_all_parameters_for_toy_and_olmicro() -> Result<()> {
+        use crate::models::olmicro::Olmicro;
+
+        let td = tempfile::tempdir()?;
+        let (toy, _) = ToyCausalLm::create_fixture(td.path())?;
+        for split in [
+            Split::Balanced { stages: 1 },
+            Split::Balanced { stages: 2 },
+            Split::Cuts(vec![1, 2]),
+        ] {
+            let pipe = toy.pipeline(&split)?;
+            for s in 0..pipe.stage_count() {
+                let desc = pipe.stage(s)?;
+                let groups = toy.component_groups(desc)?;
+                crate::models::spec::validate_component_groups(desc, &groups)?;
+            }
+        }
+        for split in [
+            Split::Balanced { stages: 1 },
+            Split::Balanced { stages: 2 },
+            Split::Cuts(vec![3, 7]),
+        ] {
+            let pipe = Olmicro.pipeline(&split)?;
+            for s in 0..pipe.stage_count() {
+                let desc = pipe.stage(s)?;
+                let groups = Olmicro.component_groups(desc)?;
+                crate::models::spec::validate_component_groups(desc, &groups)?;
+                if s == 0 {
+                    assert!(groups.iter().any(|g| g.name == "embeddings"));
+                    assert!(groups.iter().any(|g| g.name == "block.0.deltanet"));
+                }
+                if s + 1 == pipe.stage_count() {
+                    assert!(groups.iter().any(|g| g.name == "lm_head"));
+                    assert!(groups.iter().any(|g| g.name == "block.9.attention"));
+                }
+            }
+        }
         Ok(())
     }
 }

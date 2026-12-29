@@ -23,14 +23,18 @@ use super::{
     descriptor::{RunIdentity, RunPlanV1, verify_plan},
     owner::ModelOwner,
     runtime::Participation,
+    safety::{
+        ComponentMonitoringConfig, ObserverSafetyOptions, collect_pipeline_component_groups,
+        inspect_frozen_image_components,
+    },
     snapshot::{FrozenImage, ImagePermitPool},
 };
 use crate::{
     core::{
-        Progress,
+        ComponentDriftMonitor, ComponentNormReport, ComponentObservation, Progress,
         averaging::{coordinator::MultiStageCoordinator, state_averager_sparta::StageBinding},
     },
-    models::spec::{LoadScope, ModelSpec},
+    models::spec::{ComponentGroup, LoadScope, ModelSpec, StageId},
     net::{
         FrozenArtifact, SharedCatalog, Transport, TransportOptions,
         protocol::{
@@ -93,15 +97,27 @@ pub struct ObserverConfig {
     pub serve_checkpoints: bool,
 }
 
+type MonitoringOutput = (
+    Vec<(StageId, Vec<ComponentObservation>)>,
+    Vec<ComponentNormReport>,
+);
+
 enum ExportResult {
     Served {
         artifact: Arc<FrozenArtifact>,
         saved: Option<(PathBuf, u64)>,
+        monitoring: Option<MonitoringOutput>,
     },
     SavedOnly {
         version: u64,
         path: PathBuf,
         elapsed_ms: u64,
+        monitoring: Option<MonitoringOutput>,
+    },
+    RejectedUnsafe {
+        version: u64,
+        norms: Vec<ComponentNormReport>,
+        reason: String,
     },
 }
 
@@ -187,6 +203,19 @@ impl ObserverConfig {
         Ok(identity)
     }
 
+    /// Validates every configuration invariant, [`ObserverOptions`], and [`ObserverSafetyOptions`]
+    /// against `model` before allocating tensors or sockets.
+    pub fn validate_with_safety<M: ModelSpec>(
+        &self,
+        model: &M,
+        options: &ObserverOptions,
+        safety: &ObserverSafetyOptions,
+    ) -> Result<RunIdentity> {
+        let identity = self.validate_with_options(model, options)?;
+        safety.validate()?;
+        Ok(identity)
+    }
+
     /// Runs the CPU-only Full Observer with default (ephemeral) [`ObserverOptions`].
     pub async fn run<M: ModelSpec>(
         self,
@@ -208,7 +237,43 @@ impl ObserverConfig {
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        let _identity = self.validate_with_options(&model, &options)?;
+        self.run_with_safety(
+            model,
+            options,
+            ObserverSafetyOptions::default(),
+            stop,
+            report,
+        )
+        .await
+    }
+
+    /// Runs the CPU-only Full Observer with explicit [`ObserverOptions`] and
+    /// [`ObserverSafetyOptions`] (CPU component norm & drift monitoring, ADR 011 §5.4).
+    pub async fn run_with_safety<M: ModelSpec>(
+        self,
+        model: M,
+        options: ObserverOptions,
+        safety: ObserverSafetyOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        let pre_identity = self.validate_with_safety(&model, &options, &safety)?;
+        let monitoring_cfg: Option<(ComponentMonitoringConfig, Arc<Vec<Vec<ComponentGroup>>>)> =
+            match &safety.component_monitoring {
+                Some(cm) if cm.enabled => {
+                    let groups = collect_pipeline_component_groups(&model, &pre_identity.pipeline)?;
+                    Some((cm.clone(), Arc::new(groups)))
+                }
+                _ => None,
+            };
+        let mut drift_monitor: Option<ComponentDriftMonitor> = match &monitoring_cfg {
+            Some((cm, _)) => Some(ComponentDriftMonitor::new(
+                cm.drift_window,
+                cm.drift_ratio,
+                1e-4,
+            )?),
+            None => None,
+        };
         let mut owner_thread = None;
         let mut transport: Option<Transport> = None;
         let mut sessions = Vec::new();
@@ -467,6 +532,7 @@ impl ObserverConfig {
                 let stop_c = stop.clone();
                 let out_dir = self.out.clone();
                 let prefix = save_prefix.clone();
+                let mon_c = monitoring_cfg.clone();
                 export_jobs.spawn(async move {
                     let img: FrozenImage = owner_c.freeze(img_permit).await?;
                     let ver = img.stamp.owner_version;
@@ -476,8 +542,23 @@ impl ObserverConfig {
                             tokio::time::Instant::now() + Duration::from_secs(120);
                         let build_lease =
                             net_c.reserve_boundary_build(build_deadline, &stop_c).await?;
-                        let (art, saved) = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
                             let _hold_build = build_lease;
+                            let monitoring = if let Some((cm, groups)) = mon_c.as_ref() {
+                                let (per_stage, norms, unsafe_reason) =
+                                    inspect_frozen_image_components(groups, &img, cm)?;
+                                if let Some(reason) = unsafe_reason {
+                                    drop(permit);
+                                    return Ok(ExportResult::RejectedUnsafe {
+                                        version: ver,
+                                        norms,
+                                        reason,
+                                    });
+                                }
+                                Some((per_stage, norms))
+                            } else {
+                                None
+                            };
                             let saved = if want_save && ver != last_saved_ver {
                                 let t0 = Instant::now();
                                 let p = img.save_safetensors(&out_dir, &prefix)?;
@@ -486,25 +567,40 @@ impl ObserverConfig {
                                 None
                             };
                             let art = img.export_artifact(permit)?;
-                            Ok::<_, anyhow::Error>((art, saved))
+                            Ok::<_, anyhow::Error>(ExportResult::Served {
+                                artifact: art,
+                                saved,
+                                monitoring,
+                            })
                         })
-                        .await??;
-                        Ok(ExportResult::Served {
-                            artifact: art,
-                            saved,
-                        })
+                        .await?
                     } else {
-                        let (path, elapsed_ms) = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
+                            let monitoring = if let Some((cm, groups)) = mon_c.as_ref() {
+                                let (per_stage, norms, unsafe_reason) =
+                                    inspect_frozen_image_components(groups, &img, cm)?;
+                                if let Some(reason) = unsafe_reason {
+                                    return Ok(ExportResult::RejectedUnsafe {
+                                        version: ver,
+                                        norms,
+                                        reason,
+                                    });
+                                }
+                                Some((per_stage, norms))
+                            } else {
+                                None
+                            };
                             let t0 = Instant::now();
-                            let p = img.save_safetensors(&out_dir, &prefix)?;
-                            Ok::<_, anyhow::Error>((p, t0.elapsed().as_millis() as u64))
+                            let path = img.save_safetensors(&out_dir, &prefix)?;
+                            let elapsed_ms = t0.elapsed().as_millis() as u64;
+                            Ok::<_, anyhow::Error>(ExportResult::SavedOnly {
+                                version: ver,
+                                path,
+                                elapsed_ms,
+                                monitoring,
+                            })
                         })
-                        .await??;
-                        Ok(ExportResult::SavedOnly {
-                            version: ver,
-                            path,
-                            elapsed_ms,
-                        })
+                        .await?
                     }
                 });
                 true
@@ -517,6 +613,43 @@ impl ObserverConfig {
             }
 
             let mut persistent_fatal = net.persistent_fatal_watch();
+            // P1-19: Diagnostic organization quarantine projection when quorum > 0.
+            let diag_quarantine_quorum = safety.quarantine.quarantine_quorum;
+            let mut qwatch = net.quarantine_watch();
+            let mut qwatch_open = diag_quarantine_quorum > 0;
+            let mut diag_q_rev: u64 = 0;
+            let mut diag_q_digest: Option<[u8; 32]> = None;
+            let mut maybe_emit_observer_quarantine = |net_ref: &Transport| {
+                if diag_quarantine_quorum == 0 {
+                    return;
+                }
+                let rows = net_ref.quarantine_snapshot(
+                    identity.plan.corpus_id,
+                    diag_quarantine_quorum,
+                    crate::net::protocol::quarantine::MAX_ACTIVE_REMOTE_EXCLUSIONS,
+                );
+                let next_rev = diag_q_rev.saturating_add(1);
+                let filter = crate::data::DocumentFilter::new(
+                    identity.plan.corpus_id,
+                    next_rev,
+                    rows,
+                );
+                if diag_q_digest == Some(filter.digest) || (diag_q_digest.is_none() && filter.is_empty()) {
+                    return;
+                }
+                diag_q_rev = next_rev;
+                diag_q_digest = Some(filter.digest);
+                report(Progress::QuarantineChanged {
+                    corpus_id: identity.plan.corpus_id,
+                    revision: diag_q_rev,
+                    filter_digest: filter.digest,
+                    local_rows: 0,
+                    quorum_rows: filter.len(),
+                    suppressed_rows: 0,
+                    saturated: false,
+                });
+            };
+            maybe_emit_observer_quarantine(&net);
 
             // Main supervision loop separated from the mandatory cleanup epilogue so EVERY error
             // (coordinator fault, persistent storage failure, sequence overflow, or normal stop)
@@ -568,7 +701,53 @@ impl ObserverConfig {
                             // Recoverable export/save failures keep the previous serving artifact
                             // intact and retry on the next tick instead of killing the Observer (P0.12).
                             match exp_res {
-                                Ok(Ok(ExportResult::Served { artifact, saved })) => {
+                                Ok(Ok(ExportResult::Served {
+                                    artifact,
+                                    saved,
+                                    monitoring,
+                                })) => {
+                                    if let Some((per_stage, norms)) = monitoring {
+                                        report(Progress::ComponentNorms {
+                                            peer: Some(net.peer_id()),
+                                            run: identity.plan.run_id,
+                                            owner_version: artifact.stamp.owner_version,
+                                            successful_steps: None,
+                                            components: norms,
+                                        });
+                                        if let Some(dm) = drift_monitor.as_mut()
+                                            && let Some((_, groups)) = monitoring_cfg.as_ref()
+                                        {
+                                            for (_, stage_obs) in per_stage {
+                                                for obs in stage_obs {
+                                                    if let Some(w) = dm.observe(
+                                                        obs.stage,
+                                                        obs.component,
+                                                        obs.rms_after(),
+                                                    ) {
+                                                        let comp_name = groups
+                                                            .get(usize::from(w.stage))
+                                                            .and_then(|v| {
+                                                                v.get(usize::from(w.component))
+                                                            })
+                                                            .map(|g| g.name.clone())
+                                                            .unwrap_or_else(|| {
+                                                                format!("component.{}", w.component)
+                                                            });
+                                                        report(Progress::ComponentDrift {
+                                                            peer: Some(net.peer_id()),
+                                                            run: identity.plan.run_id,
+                                                            stage: w.stage,
+                                                            component: comp_name,
+                                                            previous_rms: w.previous_rms,
+                                                            current_rms: w.current_rms,
+                                                            growth_ratio: w.growth_ratio,
+                                                            samples: w.samples,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if let Some((path, ms)) = saved {
                                         last_saved_version = artifact.stamp.owner_version;
                                         report(Progress::Saved(path, ms));
@@ -595,9 +774,73 @@ impl ObserverConfig {
                                         }
                                     }
                                 }
-                                Ok(Ok(ExportResult::SavedOnly { version, path, elapsed_ms })) => {
+                                Ok(Ok(ExportResult::SavedOnly {
+                                    version,
+                                    path,
+                                    elapsed_ms,
+                                    monitoring,
+                                })) => {
+                                    if let Some((per_stage, norms)) = monitoring {
+                                        report(Progress::ComponentNorms {
+                                            peer: Some(net.peer_id()),
+                                            run: identity.plan.run_id,
+                                            owner_version: version,
+                                            successful_steps: None,
+                                            components: norms,
+                                        });
+                                        if let Some(dm) = drift_monitor.as_mut()
+                                            && let Some((_, groups)) = monitoring_cfg.as_ref()
+                                        {
+                                            for (_, stage_obs) in per_stage {
+                                                for obs in stage_obs {
+                                                    if let Some(w) = dm.observe(
+                                                        obs.stage,
+                                                        obs.component,
+                                                        obs.rms_after(),
+                                                    ) {
+                                                        let comp_name = groups
+                                                            .get(usize::from(w.stage))
+                                                            .and_then(|v| {
+                                                                v.get(usize::from(w.component))
+                                                            })
+                                                            .map(|g| g.name.clone())
+                                                            .unwrap_or_else(|| {
+                                                                format!("component.{}", w.component)
+                                                            });
+                                                        report(Progress::ComponentDrift {
+                                                            peer: Some(net.peer_id()),
+                                                            run: identity.plan.run_id,
+                                                            stage: w.stage,
+                                                            component: comp_name,
+                                                            previous_rms: w.previous_rms,
+                                                            current_rms: w.current_rms,
+                                                            growth_ratio: w.growth_ratio,
+                                                            samples: w.samples,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     last_saved_version = version;
                                     report(Progress::Saved(path, elapsed_ms));
+                                }
+                                Ok(Ok(ExportResult::RejectedUnsafe {
+                                    version,
+                                    norms,
+                                    reason,
+                                })) => {
+                                    // Refuse to promote unsafe frozen image; keep prior healthy artifact intact!
+                                    eprintln!(
+                                        "observer refused unsafe frozen image at version {version}: {reason}"
+                                    );
+                                    report(Progress::ComponentNorms {
+                                        peer: Some(net.peer_id()),
+                                        run: identity.plan.run_id,
+                                        owner_version: version,
+                                        successful_steps: None,
+                                        components: norms,
+                                    });
                                 }
                                 Ok(Err(_)) | Err(_) => {
                                     if self.serve_checkpoints {
@@ -609,6 +852,13 @@ impl ObserverConfig {
                         maybe_ch = stage_changes.recv(), if stage_changes_open => {
                             if maybe_ch.is_none() {
                                 stage_changes_open = false;
+                            }
+                        }
+                        res = qwatch.changed(), if qwatch_open => {
+                            if res.is_ok() {
+                                maybe_emit_observer_quarantine(&net);
+                            } else {
+                                qwatch_open = false;
                             }
                         }
                         _ = snap_tick.tick() => {

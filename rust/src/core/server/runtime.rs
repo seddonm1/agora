@@ -9,14 +9,21 @@
 
 use crate::{
     core::{
-        Progress,
+        Progress, RecoveryFailureCode, RecoverySource,
         averaging::{coordinator::MultiStageCoordinator, state_averager_sparta::StageBinding},
         server::{
             bootstrap::{BootstrapFromObserver, run_startup_bootstrap},
             descriptor::{RunInputs, RunPlanV1},
-            owner::ModelOwner,
+            healing::{
+                QuarantineFilterState, RecoveryTarget, SoloKnownGoodHistory,
+                emit_step_rejected_events, run_clustered_tier3_healing, verify_solo_candidate,
+            },
+            owner::{GuardedStepReport, ModelOwner, ResetOptimizerOutcome},
+            recovery::RecoveryAction,
+            safety::{TrainingSafetyOptions, spike_reason_code},
         },
     },
+    data::{DocumentFilter, GuardedFeeder},
     models::spec::{Digest, LoadScope, ModelSpec, Split},
     net::{
         StageSession, Transport,
@@ -212,7 +219,21 @@ impl TrainingConfig {
         stop: CancellationToken,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        self.run_inner(model, None, opts, stop, false, None, report)
+        self.run_with_safety(model, opts, TrainingSafetyOptions::default(), stop, report)
+            .await
+    }
+
+    /// Runs a direct trainer with companion [`TrainingSafetyOptions`] (pre-commit spike guard,
+    /// tiered recovery, local/organization document quarantine, and Solo rollback; ADR 011).
+    pub async fn run_with_safety<M: ModelSpec>(
+        self,
+        model: M,
+        opts: TrainOptions,
+        safety: TrainingSafetyOptions,
+        stop: CancellationToken,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        self.run_inner(model, None, opts, safety, stop, false, None, report)
             .await
     }
 
@@ -228,8 +249,40 @@ impl TrainingConfig {
         start_gate: Arc<tokio::sync::Notify>,
         report: impl Fn(Progress),
     ) -> Result<()> {
-        self.run_inner(model, None, opts, stop, true, Some(start_gate), report)
-            .await
+        self.run_mixed_full_with_safety(
+            model,
+            opts,
+            TrainingSafetyOptions::default(),
+            stop,
+            start_gate,
+            report,
+        )
+        .await
+    }
+
+    /// Runs an ordinary Full Trainer inside a mixed `--local-roles` group with companion
+    /// [`TrainingSafetyOptions`] (ADR 011).
+    #[doc(hidden)]
+    pub async fn run_mixed_full_with_safety<M: ModelSpec>(
+        self,
+        model: M,
+        opts: TrainOptions,
+        safety: TrainingSafetyOptions,
+        stop: CancellationToken,
+        start_gate: Arc<tokio::sync::Notify>,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
+        self.run_inner(
+            model,
+            None,
+            opts,
+            safety,
+            stop,
+            true,
+            Some(start_gate),
+            report,
+        )
+        .await
     }
 
     /// Runs a prebound worker for `model` under the one-time local startup gate.
@@ -239,10 +292,24 @@ impl TrainingConfig {
         worker: LocalWorker,
         report: impl Fn(Progress),
     ) -> Result<()> {
+        self.run_local_with_safety(model, worker, TrainingSafetyOptions::default(), report)
+            .await
+    }
+
+    /// Runs a prebound worker for `model` with companion [`TrainingSafetyOptions`] under the
+    /// one-time local startup gate (ADR 011 §12.5).
+    pub async fn run_local_with_safety<M: ModelSpec>(
+        self,
+        model: M,
+        worker: LocalWorker,
+        safety: TrainingSafetyOptions,
+        report: impl Fn(Progress),
+    ) -> Result<()> {
         self.run_inner(
             model,
             Some(worker),
             TrainOptions::default(),
+            safety,
             CancellationToken::new(),
             false,
             None,
@@ -257,6 +324,7 @@ impl TrainingConfig {
         model: M,
         mut local: Option<LocalWorker>,
         opts: TrainOptions,
+        safety: TrainingSafetyOptions,
         stop: CancellationToken,
         skip_discovery_wait: bool,
         start_gate: Option<Arc<tokio::sync::Notify>>,
@@ -265,6 +333,8 @@ impl TrainingConfig {
         self.validate(&model)?;
         let pipeline = model.pipeline(&self.split)?;
         let stage_count = pipeline.stage_count();
+        safety.validate(&self.participation, stage_count)?;
+        let guarded = safety.is_guarded();
 
         if let Some(boot) = &opts.bootstrap_from_observer {
             ensure!(
@@ -309,8 +379,15 @@ impl TrainingConfig {
         let mut saved = None;
 
         let result = async {
-            let (owner, prepared, handle) =
-                ModelOwner::start_trainer(model, self.clone(), index).await?;
+            let (owner, prepared, handle) = ModelOwner::start_trainer_with_safety(
+                model,
+                self.clone(),
+                index,
+                None,
+                None,
+                safety.clone(),
+            )
+            .await?;
             owner_thread = Some(handle);
             let identity = prepared.common.identity.clone();
             let shared_owner = owner.shared();
@@ -522,26 +599,65 @@ impl TrainingConfig {
                     (session, binding)
                 })
                 .collect();
-            let (mut coordinator, mut stage_changes) = MultiStageCoordinator::new(
+            let (coordinator_init, mut stage_changes) = MultiStageCoordinator::new(
                 pairs,
                 shared_owner.clone(),
                 WireCodec::ExpSplitZstd(self.wire_precision),
                 identity.plan.limits,
             )?;
-            let controls = coordinator.controls();
+            let controls = coordinator_init.controls();
+            let mut coordinator = Some(coordinator_init);
             if !controls.is_empty() {
                 shared_owner.set_controls(controls.clone()).await?;
             }
 
-            let mut feeder = prepared
-                .corpus
-                .stream(seed, self.batch, self.context, workers)?
-                .feed()?;
+            enum RuntimeFeeder {
+                Unguarded(crate::data::Feeder),
+                Guarded(GuardedFeeder),
+            }
+
+            let corpus_id = prepared.corpus.index().corpus_id();
+            let mut feeder = if guarded {
+                RuntimeFeeder::Guarded(
+                    prepared
+                        .corpus
+                        .stream_filtered(
+                            seed,
+                            self.batch,
+                            self.context,
+                            workers,
+                            Arc::new(DocumentFilter::empty(corpus_id)),
+                        )?
+                        .feed_guarded()?,
+                )
+            } else {
+                RuntimeFeeder::Unguarded(
+                    prepared
+                        .corpus
+                        .stream(seed, self.batch, self.context, workers)?
+                        .feed()?,
+                )
+            };
+            let mut qstate =
+                QuarantineFilterState::new(prepared.corpus.index(), safety.quarantine.clone());
+            let mut qwatch = network.as_ref().map(Transport::quarantine_watch);
+            let recovery_cfg = safety.effective_recovery();
+            let mut solo_history = if guarded && matches!(self.participation, Participation::Solo) {
+                Some(SoloKnownGoodHistory::new(
+                    &self.out,
+                    identity.plan.run_id,
+                    prepared.base_weights_path.clone(),
+                    identity.plan.initial_weights_sha256,
+                ))
+            } else {
+                None
+            };
             let n = (self.batch * self.context) as u64;
             let threshold = n * self.sync_every as u64;
             let mut loss = 0.;
             let mut count = 0usize;
             let mut step = 0usize;
+            let mut attempt_seq = 0u64;
             let start = Instant::now();
             let mut steps = JoinSet::new();
 
@@ -570,7 +686,10 @@ impl TrainingConfig {
                 if let Some(w) = local.as_mut() {
                     let my_id = id.unwrap();
                     let expected_cohort = cohort.as_ref().unwrap();
-                    coordinator.verify_local_cohort(my_id, expected_cohort)?;
+                    coordinator
+                        .as_ref()
+                        .unwrap()
+                        .verify_local_cohort(my_id, expected_cohort)?;
                     let cohort_digest = compute_local_cohort_digest(
                         identity.plan.run_id,
                         identity.plan.pipeline_digest,
@@ -585,10 +704,183 @@ impl TrainingConfig {
                         })
                         .await?;
                     ensure!(w.gate.recv().await == Some(Gate::Prime), "expected Prime");
-                    let batch = feeder.next().await?;
-                    loss = owner.step(batch, 1, n).await?;
-                    step = 1;
-                    count = 1;
+                    if guarded {
+                        // ADR 011 §12.5: During Gate::Prime, require 1 actual healthy commit
+                        // within the startup timeout before reporting Startup::Primed.
+                        let prime_deadline = tokio::time::Instant::now() + self.startup_timeout;
+                        let RuntimeFeeder::Guarded(ref mut gf) = feeder else {
+                            unreachable!();
+                        };
+                        loop {
+                            ensure!(
+                                tokio::time::Instant::now() < prime_deadline && !stop.is_cancelled(),
+                                "guarded Gate::Prime timed out before achieving 1 healthy commit"
+                            );
+                            if let Some(ev) = qstate.refresh_filter(
+                                0,
+                                prepared.corpus.index(),
+                                network.as_ref(),
+                            ) {
+                                report(ev);
+                            }
+                            let (batch, observed_nonempty, admitted_filter) = gf
+                                .next(qstate.current_filter().clone())
+                                .await?;
+                            attempt_seq = attempt_seq.saturating_add(1);
+                            let prov = Some(batch.provenance().clone());
+                            match owner.guarded_step(batch, n).await? {
+                                GuardedStepReport::Committed {
+                                    owner_version,
+                                    mean_loss,
+                                    norms,
+                                    drift_warnings,
+                                    ..
+                                } => {
+                                    loss = mean_loss;
+                                    step = 1;
+                                    count = 1;
+                                    if let Some(components) = norms {
+                                        report(Progress::ComponentNorms {
+                                            peer: id,
+                                            run: identity.plan.run_id,
+                                            owner_version,
+                                            successful_steps: Some(step as u64),
+                                            components,
+                                        });
+                                    }
+                                    for (comp_name, dw) in drift_warnings {
+                                        report(Progress::ComponentDrift {
+                                            peer: id,
+                                            run: identity.plan.run_id,
+                                            stage: dw.stage,
+                                            component: comp_name,
+                                            previous_rms: dw.previous_rms,
+                                            current_rms: dw.current_rms,
+                                            growth_ratio: dw.growth_ratio,
+                                            samples: dw.samples,
+                                        });
+                                    }
+                                    break;
+                                }
+                                GuardedStepReport::Rejected {
+                                    violation,
+                                    mean_loss,
+                                    global_grad_norm,
+                                    component_name,
+                                    consecutive_rejections,
+                                    action,
+                                    health,
+                                    recovery_generation,
+                                    recoveries_used,
+                                    max_recoveries,
+                                } => {
+                                    let tier = match action {
+                                        RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                                        RecoveryAction::ResetOptimizer => 2,
+                                        RecoveryAction::EnterHealMode
+                                        | RecoveryAction::FailClosed => 3,
+                                    };
+                                    emit_step_rejected_events(
+                                        &report,
+                                        id,
+                                        identity.plan.run_id,
+                                        violation.stage,
+                                        attempt_seq,
+                                        step as u64,
+                                        &violation,
+                                        mean_loss,
+                                        global_grad_norm,
+                                        component_name,
+                                        consecutive_rejections,
+                                        tier,
+                                        prov.as_ref().map(|p| (p, admitted_filter.as_ref())),
+                                    );
+                                    if let Some(p) = prov.as_ref()
+                                        && let Some(qev) = qstate.on_rejected_batch(
+                                            &violation,
+                                            health,
+                                            true,
+                                            attempt_seq,
+                                            p,
+                                            observed_nonempty,
+                                            prepared.corpus.index(),
+                                            network.as_ref(),
+                                        )
+                                    {
+                                        report(qev);
+                                    }
+                                    match action {
+                                        RecoveryAction::SkipBatch | RecoveryAction::Resume => continue,
+                                        RecoveryAction::ResetOptimizer => {
+                                            report(Progress::RecoveryStarted {
+                                                peer: id,
+                                                tier: 2,
+                                                recovery_generation,
+                                                recoveries_used,
+                                                max_recoveries,
+                                                reason: spike_reason_code(violation.reason),
+                                            });
+                                            match owner.reset_optimizer().await? {
+                                                ResetOptimizerOutcome::Reset {
+                                                    optimizer_generation,
+                                                    effective_lr,
+                                                    ..
+                                                } => {
+                                                    let ov = shared_owner.barrier().await?.owner_version;
+                                                    report(Progress::RecoveryCompleted {
+                                                        peer: id,
+                                                        recovery_generation,
+                                                        source: RecoverySource::OptimizerReset,
+                                                        owner_version: ov,
+                                                        optimizer_generation,
+                                                        effective_lr,
+                                                    });
+                                                }
+                                                ResetOptimizerOutcome::EscalatedUnsafe { .. } => {
+                                                    let _ = owner.fail_recovery().await;
+                                                    report(Progress::RecoveryFailed {
+                                                        peer: id,
+                                                        recovery_generation,
+                                                        recoveries_used,
+                                                        cause: RecoveryFailureCode::NoEligibleSource,
+                                                    });
+                                                    anyhow::bail!(
+                                                        "existing weights became unsafe during guarded Gate::Prime"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        RecoveryAction::EnterHealMode | RecoveryAction::FailClosed => {
+                                            let _ = owner.fail_recovery().await;
+                                            let cause = if matches!(action, RecoveryAction::FailClosed) {
+                                                RecoveryFailureCode::BudgetExhausted
+                                            } else {
+                                                RecoveryFailureCode::NoEligibleSource
+                                            };
+                                            report(Progress::RecoveryFailed {
+                                                peer: id,
+                                                recovery_generation,
+                                                recoveries_used,
+                                                cause,
+                                            });
+                                            anyhow::bail!(
+                                                "guarded Gate::Prime failed closed ({cause:?}, reason={:?})",
+                                                violation.reason
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let RuntimeFeeder::Unguarded(ref mut uf) = feeder else {
+                            unreachable!();
+                        };
+                        let batch = uf.next().await?;
+                        loss = owner.step(batch, 1, n).await?;
+                        step = 1;
+                        count = 1;
+                    }
                     let by_stage: Vec<u64> = controls
                         .iter()
                         .map(|(_, c)| c.progress().since_sync_tokens)
@@ -605,71 +897,768 @@ impl TrainingConfig {
                 let end = self.leave_at.unwrap_or(self.steps);
                 let mut tick = tokio::time::interval(Duration::from_millis(100));
                 let mut stage_changes_open = !controls.is_empty();
-                while step < end && !stop.is_cancelled() {
-                    if local.is_some() {
-                        ensure!(!coordinator.any_degraded(), "local discovery degraded");
-                    } else {
-                        coordinator.check_terminal_health()?;
+
+                if !guarded {
+                    let RuntimeFeeder::Unguarded(ref mut uf) = feeder else {
+                        unreachable!();
+                    };
+                    while step < end && !stop.is_cancelled() {
+                        let coord = coordinator.as_mut().unwrap();
+                        if local.is_some() {
+                            ensure!(!coord.any_degraded(), "local discovery degraded");
+                        } else {
+                            coord.check_terminal_health()?;
+                        }
+                        coord.launch_due(threshold, false)?;
+                        tokio::select! {
+                            _ = stop.cancelled() => break,
+                            res = coord.next_completion(), if coord.has_pending() => {
+                                if let Some(ev) = res? {
+                                    report(ev);
+                                }
+                            }
+                            result = steps.join_next(), if !steps.is_empty() => {
+                                loss += result.unwrap()??;
+                                count += 1;
+                                step += 1;
+                                if step < end && step.is_multiple_of(self.sync_every) {
+                                    let (version, val) = owner.evaluate().await?;
+                                    let rate = step as f64 * n as f64 / start.elapsed().as_secs_f64();
+                                    report(coord.report(
+                                        &name,
+                                        step,
+                                        version,
+                                        loss / count as f64,
+                                        val,
+                                        rate,
+                                        false,
+                                    ));
+                                    count = 0;
+                                    loss = 0.;
+                                }
+                            }
+                            batch = uf.next(), if steps.is_empty() => {
+                                let batch = batch?;
+                                let owner = owner.clone();
+                                let next = step + 1;
+                                steps.spawn(async move {
+                                    owner.step(batch, next, n).await
+                                });
+                            }
+                            maybe_ch = stage_changes.recv(), if stage_changes_open => {
+                                if maybe_ch.is_none() {
+                                    stage_changes_open = false;
+                                }
+                            }
+                            _ = tick.tick() => {}
+                        }
                     }
-                    coordinator.launch_due(threshold, false)?;
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        res = coordinator.next_completion(), if coordinator.has_pending() => {
-                            if let Some(ev) = res? {
-                                report(ev);
+                    while let Some(result) = steps.join_next().await {
+                        loss += result??;
+                        count += 1;
+                        step += 1;
+                    }
+                } else {
+                    let RuntimeFeeder::Guarded(ref mut gf) = feeder else {
+                        unreachable!();
+                    };
+                    let mut last_observed_nonempty = 0u64;
+                    type GuardedTaskOut = Result<(
+                        GuardedStepReport,
+                        Option<crate::data::BatchProvenance>,
+                        Arc<DocumentFilter>,
+                        u64,
+                        u64,
+                    )>;
+                    let mut pending_guarded: JoinSet<GuardedTaskOut> = JoinSet::new();
+                    let mut recovery_rx = shared_owner.recovery_watch();
+                    let mut handled_recovery_gen = 0u64;
+
+                    while step < end && !stop.is_cancelled() {
+                        {
+                            let coord = coordinator.as_mut().unwrap();
+                            if local.is_some() {
+                                ensure!(!coord.any_degraded(), "local discovery degraded");
+                            } else {
+                                coord.check_terminal_health()?;
+                            }
+                            coord.launch_due(threshold, false)?;
+                        }
+
+                        // P1-02: Refresh filter BEFORE requesting the next guarded window!
+                        if pending_guarded.is_empty()
+                            && let Some(ev) = qstate.refresh_filter(
+                                last_observed_nonempty,
+                                prepared.corpus.index(),
+                                network.as_ref(),
+                            )
+                        {
+                            report(ev);
+                        }
+
+                        let mut maybe_outcome = None;
+                        let mut owner_async_recovery = None;
+                        tokio::select! {
+                            _ = stop.cancelled() => break,
+                            Ok(()) = recovery_rx.changed() => {
+                                if let Some(notice) = *recovery_rx.borrow_and_update()
+                                    && notice.recovery_generation > handled_recovery_gen
+                                {
+                                    owner_async_recovery = Some(notice);
+                                }
+                            }
+                            res = coordinator.as_mut().unwrap().next_completion(), if coordinator.as_ref().is_some_and(MultiStageCoordinator::has_pending) => {
+                                match res {
+                                    Ok(Some(ev)) => report(ev),
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        // P0-03: Check BOTH async recovery_rx AND any in-flight
+                                        // guarded_step that may have just latched recovery/fencing
+                                        // concurrently with this SPARTA completion!
+                                        if let Some(notice) = *recovery_rx.borrow_and_update()
+                                            && notice.recovery_generation > handled_recovery_gen
+                                        {
+                                            owner_async_recovery = Some(notice);
+                                        } else if !pending_guarded.is_empty() {
+                                            let mut intercepted = false;
+                                            while let Some(step_res) = pending_guarded.join_next().await {
+                                                match step_res {
+                                                    Ok(Ok(
+                                                        rej @ (
+                                                            GuardedStepReport::Rejected {
+                                                                action:
+                                                                    RecoveryAction::EnterHealMode
+                                                                    | RecoveryAction::FailClosed,
+                                                                ..
+                                                            },
+                                                            _,
+                                                            _,
+                                                            _,
+                                                            _,
+                                                        ),
+                                                    )) => {
+                                                        maybe_outcome = Some(rej);
+                                                        intercepted = true;
+                                                    }
+                                                    Ok(Ok((
+                                                        GuardedStepReport::Committed {
+                                                            mean_loss, ..
+                                                        },
+                                                        _,
+                                                        _,
+                                                        _,
+                                                        _,
+                                                    ))) => {
+                                                        loss += mean_loss;
+                                                        count += 1;
+                                                        step += 1;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            if !intercepted {
+                                                if let Some(notice) =
+                                                    *recovery_rx.borrow_and_update()
+                                                    && notice.recovery_generation
+                                                        > handled_recovery_gen
+                                                {
+                                                    owner_async_recovery = Some(notice);
+                                                } else {
+                                                    return Err(err);
+                                                }
+                                            }
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            }
+                            result = pending_guarded.join_next(), if !pending_guarded.is_empty() => {
+                                match result.unwrap()? {
+                                    Ok(out) => maybe_outcome = Some(out),
+                                    Err(err) => {
+                                        // P0-03: If an async SPARTA Apply/Accept fenced the owner
+                                        // right before this guarded_step executed, route into recovery!
+                                        if let Some(notice) = *recovery_rx.borrow_and_update()
+                                            && notice.recovery_generation > handled_recovery_gen
+                                        {
+                                            owner_async_recovery = Some(notice);
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            }
+                            _ = async {
+                                if let Some(rx) = qwatch.as_mut() {
+                                    let _ = rx.changed().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                if let Some(ev) = qstate.refresh_filter(
+                                    last_observed_nonempty,
+                                    prepared.corpus.index(),
+                                    network.as_ref(),
+                                ) {
+                                    report(ev);
+                                }
+                            }
+                            batch_res = gf.next(qstate.current_filter().clone()), if pending_guarded.is_empty() => {
+                                let (batch, obs_nonempty, admitted_filter) = batch_res?;
+                                last_observed_nonempty = last_observed_nonempty.max(obs_nonempty);
+                                attempt_seq = attempt_seq.saturating_add(1);
+                                let this_attempt = attempt_seq;
+                                let prov = Some(batch.provenance().clone());
+                                let owner_c = owner.clone();
+                                pending_guarded.spawn(async move {
+                                    let rep = owner_c.guarded_step(batch, n).await?;
+                                    Ok((rep, prov, admitted_filter, this_attempt, obs_nonempty))
+                                });
+                            }
+                            maybe_ch = stage_changes.recv(), if stage_changes_open => {
+                                if maybe_ch.is_none() {
+                                    stage_changes_open = false;
+                                }
+                            }
+                            _ = tick.tick() => {}
+                        }
+
+                        // P0-03 & High P1-1: If an async owner command (SPARTA Apply/Accept)
+                        // discovered unsafe weights while no guarded step returned yet, drain
+                        // any in-flight guarded step FIRST, preserving any genuine rejection
+                        // and its provenance before synthesizing an ExistingParameter trigger!
+                        if maybe_outcome.is_none()
+                            && let Some(notice) = owner_async_recovery
+                        {
+                            while let Some(res) = pending_guarded.join_next().await {
+                                match res {
+                                    Ok(Ok((GuardedStepReport::Committed { mean_loss, .. }, _, _, _, _))) => {
+                                        loss += mean_loss;
+                                        count += 1;
+                                        step += 1;
+                                    }
+                                    Ok(Ok(rej @ (GuardedStepReport::Rejected { .. }, _, _, _, _))) => {
+                                        maybe_outcome = Some(rej);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if maybe_outcome.is_none() {
+                                maybe_outcome = Some((
+                                    GuardedStepReport::Rejected {
+                                        violation: crate::core::GuardViolation {
+                                            reason: notice.reason,
+                                            source: crate::core::SpikeSource::ExistingParameter,
+                                            stage: None,
+                                            component: None,
+                                            observed: None,
+                                            non_finite: None,
+                                            median: None,
+                                            mad: None,
+                                            threshold: None,
+                                            accepted_samples: step,
+                                            existing_weights_unsafe: true,
+                                        },
+                                        mean_loss: None,
+                                        global_grad_norm: None,
+                                        component_name: None,
+                                        consecutive_rejections: 0,
+                                        action: notice.action,
+                                        health: super::recovery::WorkerHealth::Quiescing,
+                                        recovery_generation: notice.recovery_generation,
+                                        recoveries_used: notice.recoveries_used,
+                                        max_recoveries: notice.max_recoveries,
+                                    },
+                                    None,
+                                    qstate.current_filter().clone(),
+                                    attempt_seq,
+                                    last_observed_nonempty,
+                                ));
                             }
                         }
-                        result = steps.join_next(), if !steps.is_empty() => {
-                            loss += result.unwrap()??;
+
+                        if let Some((rep, prov, admitted_filter, this_attempt, obs_nonempty)) = maybe_outcome {
+                            match rep {
+                                GuardedStepReport::Committed {
+                                    owner_version,
+                                    mean_loss,
+                                    norms,
+                                    drift_warnings,
+                                    ..
+                                } => {
+                                    loss += mean_loss;
+                                    count += 1;
+                                    step += 1;
+                                    if let Some(components) = norms {
+                                        report(Progress::ComponentNorms {
+                                            peer: id,
+                                            run: identity.plan.run_id,
+                                            owner_version,
+                                            successful_steps: Some(step as u64),
+                                            components,
+                                        });
+                                    }
+                                    for (comp_name, dw) in drift_warnings {
+                                        report(Progress::ComponentDrift {
+                                            peer: id,
+                                            run: identity.plan.run_id,
+                                            stage: dw.stage,
+                                            component: comp_name,
+                                            previous_rms: dw.previous_rms,
+                                            current_rms: dw.current_rms,
+                                            growth_ratio: dw.growth_ratio,
+                                            samples: dw.samples,
+                                        });
+                                    }
+                                    // Solo periodic known-good checkpointing (ADR 011 §9.10).
+                                    if let Some(hist) = solo_history.as_mut()
+                                        && (step as u64)
+                                            .is_multiple_of(recovery_cfg.local_snapshot_every)
+                                    {
+                                        hist.snapshot_and_verify(
+                                            &shared_owner,
+                                            &identity,
+                                            owner_version,
+                                            step as u64,
+                                        )
+                                        .await?;
+                                    }
+                                    if step < end && step.is_multiple_of(self.sync_every) {
+                                        let (version, val) = owner.evaluate().await?;
+                                        let rate =
+                                            step as f64 * n as f64 / start.elapsed().as_secs_f64();
+                                        report(coordinator.as_ref().unwrap().report(
+                                            &name,
+                                            step,
+                                            version,
+                                            loss / count as f64,
+                                            val,
+                                            rate,
+                                            false,
+                                        ));
+                                        count = 0;
+                                        loss = 0.;
+                                    }
+                                }
+                                GuardedStepReport::Rejected {
+                                    violation,
+                                    mean_loss,
+                                    global_grad_norm,
+                                    component_name,
+                                    consecutive_rejections,
+                                    action,
+                                    health,
+                                    recovery_generation,
+                                    recoveries_used,
+                                    max_recoveries,
+                                } => {
+                                    let tier = match action {
+                                        RecoveryAction::SkipBatch | RecoveryAction::Resume => 1,
+                                        RecoveryAction::ResetOptimizer => 2,
+                                        RecoveryAction::EnterHealMode
+                                        | RecoveryAction::FailClosed => 3,
+                                    };
+                                    emit_step_rejected_events(
+                                        &report,
+                                        id,
+                                        identity.plan.run_id,
+                                        violation.stage,
+                                        this_attempt,
+                                        step as u64,
+                                        &violation,
+                                        mean_loss,
+                                        global_grad_norm,
+                                        component_name,
+                                        consecutive_rejections,
+                                        tier,
+                                        prov.as_ref().map(|p| (p, admitted_filter.as_ref())),
+                                    );
+                                    if let Some(p) = prov.as_ref()
+                                        && let Some(qev) = qstate.on_rejected_batch(
+                                            &violation,
+                                            health,
+                                            true,
+                                            this_attempt,
+                                            p,
+                                            obs_nonempty,
+                                            prepared.corpus.index(),
+                                            network.as_ref(),
+                                        )
+                                    {
+                                        report(qev);
+                                    }
+
+                                    let mut need_tier3: Option<(u64, u32, u32)> = None;
+                                    match action {
+                                        RecoveryAction::SkipBatch | RecoveryAction::Resume => {}
+                                        RecoveryAction::ResetOptimizer => {
+                                            report(Progress::RecoveryStarted {
+                                                peer: id,
+                                                tier: 2,
+                                                recovery_generation,
+                                                recoveries_used,
+                                                max_recoveries,
+                                                reason: spike_reason_code(violation.reason),
+                                            });
+                                            match owner.reset_optimizer().await? {
+                                                ResetOptimizerOutcome::Reset {
+                                                    optimizer_generation,
+                                                    effective_lr,
+                                                    ..
+                                                } => {
+                                                    let ov =
+                                                        shared_owner.barrier().await?.owner_version;
+                                                    report(Progress::RecoveryCompleted {
+                                                        peer: id,
+                                                        recovery_generation,
+                                                        source: RecoverySource::OptimizerReset,
+                                                        owner_version: ov,
+                                                        optimizer_generation,
+                                                        effective_lr,
+                                                    });
+                                                }
+                                                ResetOptimizerOutcome::EscalatedUnsafe {
+                                                    action: esc_action,
+                                                    recovery_generation: esc_gen,
+                                                    recoveries_used: esc_used,
+                                                    max_recoveries: esc_max,
+                                                    ..
+                                                } => {
+                                                    if matches!(
+                                                        esc_action,
+                                                        RecoveryAction::FailClosed
+                                                    ) {
+                                                        let _ = owner.fail_recovery().await;
+                                                        report(Progress::RecoveryFailed {
+                                                            peer: id,
+                                                            recovery_generation: esc_gen,
+                                                            recoveries_used: esc_used,
+                                                            cause: RecoveryFailureCode::BudgetExhausted,
+                                                        });
+                                                        anyhow::bail!(
+                                                            "recovery budget exhausted ({esc_used}/{esc_max}) after unsafe existing weights at attempt {this_attempt}"
+                                                        );
+                                                    }
+                                                    need_tier3 = Some((esc_gen, esc_used, esc_max));
+                                                }
+                                            }
+                                        }
+                                        RecoveryAction::EnterHealMode => {
+                                            need_tier3 = Some((
+                                                recovery_generation,
+                                                recoveries_used,
+                                                max_recoveries,
+                                            ));
+                                        }
+                                        RecoveryAction::FailClosed => {
+                                            let _ = owner.fail_recovery().await;
+                                            report(Progress::RecoveryFailed {
+                                                peer: id,
+                                                recovery_generation,
+                                                recoveries_used,
+                                                cause: RecoveryFailureCode::BudgetExhausted,
+                                            });
+                                            anyhow::bail!(
+                                                "spike guard failed closed: recovery budget exhausted ({recoveries_used}/{max_recoveries}) at attempt {this_attempt} (reason={:?})",
+                                                violation.reason
+                                            );
+                                        }
+                                    }
+
+                                    if let Some((rec_gen, rec_used, rec_max)) = need_tier3 {
+                                        handled_recovery_gen = handled_recovery_gen.max(rec_gen);
+                                        report(Progress::RecoveryStarted {
+                                            peer: id,
+                                            tier: 3,
+                                            recovery_generation: rec_gen,
+                                            recoveries_used: rec_used,
+                                            max_recoveries: rec_max,
+                                            reason: spike_reason_code(violation.reason),
+                                        });
+                                        // Quiesce active SPARTA tasks before healing!
+                                        if let Some(c) = coordinator.as_mut() {
+                                            c.abort_and_reap().await;
+                                        }
+                                        let (active_gen, _owner_ver, _stage_stamps) =
+                                            owner.begin_recovery(violation.reason).await?;
+                                        if let Some(hist) = solo_history.as_ref() {
+                                            // Solo Tier 3: rollback to most recent verified KnownGoodImage (ADR 011 §9.10).
+                                            let mut restored = None;
+                                            let mut last_err = None;
+                                            for cand in hist.candidates_newest_first() {
+                                                let id_c = identity.clone();
+                                                let cand_c = cand.clone();
+                                                let ver_res = tokio::task::spawn_blocking(move || {
+                                                    verify_solo_candidate(&cand_c, &id_c)
+                                                })
+                                                .await?;
+                                                if let Err(e) = ver_res {
+                                                    last_err = Some(e);
+                                                    continue;
+                                                }
+                                                match owner
+                                                    .install_recovery_checkpoint(
+                                                        cand.path.clone(),
+                                                        cand.artifact_sha256,
+                                                        active_gen,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok((new_stamp, opt_gen, eff_lr)) => {
+                                                        restored =
+                                                            Some((cand, new_stamp, opt_gen, eff_lr));
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        last_err = Some(e);
+                                                    }
+                                                }
+                                            }
+                                            if let Some((_cand, new_stamp, opt_gen, eff_lr)) =
+                                                restored
+                                            {
+                                                report(Progress::RecoveryProgress {
+                                                    peer: id,
+                                                    recovery_generation: active_gen,
+                                                    stage: None,
+                                                    source: RecoverySource::SoloCheckpoint,
+                                                    completed_partitions: 1,
+                                                    required_partitions: 1,
+                                                    discarded_credit: 0,
+                                                });
+                                                report(Progress::RecoveryCompleted {
+                                                    peer: id,
+                                                    recovery_generation: active_gen,
+                                                    source: RecoverySource::SoloCheckpoint,
+                                                    owner_version: new_stamp.owner_version,
+                                                    optimizer_generation: opt_gen,
+                                                    effective_lr: eff_lr,
+                                                });
+                                            } else {
+                                                let _ = owner.fail_recovery().await;
+                                                report(Progress::RecoveryFailed {
+                                                    peer: id,
+                                                    recovery_generation: active_gen,
+                                                    recoveries_used: rec_used,
+                                                    cause: RecoveryFailureCode::VerificationFailed,
+                                                });
+                                                anyhow::bail!(
+                                                    "solo Tier 3 rollback failed closed: no verified known-good checkpoint available ({last_err:?})"
+                                                );
+                                            }
+                                        } else if let Some(net) = network.as_ref() {
+                                            // Clustered Tier 3 healing: retire normal sessions + pipeline publisher,
+                                            // run verified Observer / receive-only SPARTA pull healing, and resume (ADR 011 §§9.8–9.11).
+                                            let discarded_credit: u64 = coordinator
+                                                .as_ref()
+                                                .map(|c| {
+                                                    c.controls()
+                                                        .iter()
+                                                        .map(|(_, ctrl)| {
+                                                            ctrl.progress().since_sync_tokens
+                                                        })
+                                                        .max()
+                                                        .unwrap_or(0)
+                                                })
+                                                .unwrap_or(0);
+                                            if let Some(p) = pipe_pub.take() {
+                                                p.close().await;
+                                            }
+                                            if let Some(old_coord) = coordinator.take() {
+                                                let old_sessions = old_coord.close().await;
+                                                for s in old_sessions {
+                                                    if let Ok(stage) = Arc::try_unwrap(s) {
+                                                        let _ = stage.close().await;
+                                                    }
+                                                }
+                                            }
+                                            let baseline_rounds: std::collections::BTreeMap<
+                                                crate::models::spec::StageId,
+                                                u64,
+                                            > = _stage_stamps
+                                                .iter()
+                                                .map(|s| (s.stage_id, s.stage_round))
+                                                .collect();
+                                            // P0-06: Only inherit unqualified startup peer trust
+                                            // (NEVER when startup was pinned to a single snapshot_id!).
+                                            let inherited_obs = opts
+                                                .bootstrap_from_observer
+                                                .as_ref()
+                                                .filter(|b| b.snapshot_id.is_none())
+                                                .map(|b| b.peer);
+                                            match run_clustered_tier3_healing(
+                                                net,
+                                                &identity,
+                                                RecoveryTarget::Full(&owner),
+                                                _owner_ver,
+                                                active_gen,
+                                                &baseline_rounds,
+                                                &recovery_cfg,
+                                                safety.recovery_observer.as_ref(),
+                                                inherited_obs,
+                                                self.bandwidth_mbps,
+                                                self.wire_precision,
+                                                discarded_credit,
+                                                &stop,
+                                                &report,
+                                            )
+                                            .await
+                                            {
+                                                Ok(healed) => {
+                                                    // Resume §9.11: rejoin normal trainer stage sessions with zero fresh credit!
+                                                    let resume_dl = tokio::time::Instant::now()
+                                                        + self.startup_timeout;
+                                                    let mut new_sessions = Vec::with_capacity(
+                                                        usize::from(stage_count),
+                                                    );
+                                                    for sid in 0..stage_count {
+                                                        let mut init = LocalProgress::trainer(
+                                                            self.bandwidth_mbps,
+                                                        );
+                                                        let sr = healed
+                                                            .stamp
+                                                            .stages
+                                                            .get(usize::from(sid))
+                                                            .map_or(0, |s| s.stage_round);
+                                                        init.stage_round = sr;
+                                                        init.closed_round = sr;
+                                                        let sess = net
+                                                            .join_stage(
+                                                                identity.plan.run_id,
+                                                                sid,
+                                                                init,
+                                                            )
+                                                            .await?;
+                                                        let rem = resume_dl
+                                                            .saturating_duration_since(
+                                                                tokio::time::Instant::now(),
+                                                            );
+                                                        sess.wait_ready(rem).await?;
+                                                        new_sessions.push((
+                                                            Arc::new(sess),
+                                                            StageBinding {
+                                                                run: identity.plan.run_id,
+                                                                stage: sid,
+                                                                layout: identity.layouts
+                                                                    [usize::from(sid)],
+                                                            },
+                                                        ));
+                                                    }
+                                                    let (new_coord, new_changes) =
+                                                        MultiStageCoordinator::new(
+                                                            new_sessions,
+                                                            shared_owner.clone(),
+                                                            WireCodec::ExpSplitZstd(
+                                                                self.wire_precision,
+                                                            ),
+                                                            identity.plan.limits,
+                                                        )?;
+                                                    coordinator = Some(new_coord);
+                                                    stage_changes = new_changes;
+                                                    stage_changes_open = true;
+                                                    shared_owner
+                                                        .set_controls(
+                                                            coordinator.as_ref().unwrap().controls(),
+                                                        )
+                                                        .await?;
+                                                    if stage_count >= 2 {
+                                                        let next_ep =
+                                                            net.next_pipeline_service_epoch()?;
+                                                        pipe_pub = Some(
+                                                            super::partial::PipelinePublisher::start(
+                                                                net.clone(),
+                                                                &identity,
+                                                                crate::net::protocol::pipeline_directory::ContactRole::Full,
+                                                                false,
+                                                                next_ep,
+                                                                0,
+                                                                0,
+                                                            )
+                                                            .await?,
+                                                        );
+                                                    }
+                                                    // P1-10: Reopen owner publication fence ONLY
+                                                    // after sessions, coordinator, controls, and
+                                                    // pipeline publisher are completely live!
+                                                    let final_lr =
+                                                        owner.finish_recovery(active_gen).await?;
+                                                    handled_recovery_gen =
+                                                        handled_recovery_gen.max(active_gen);
+                                                    report(Progress::RecoveryCompleted {
+                                                        peer: id,
+                                                        recovery_generation: active_gen,
+                                                        source: healed.source,
+                                                        owner_version: healed.stamp.owner_version,
+                                                        optimizer_generation: healed
+                                                            .optimizer_generation,
+                                                        effective_lr: final_lr,
+                                                    });
+                                                }
+                                                Err(heal_err) => {
+                                                    let _ = owner.fail_recovery().await;
+                                                    report(Progress::RecoveryFailed {
+                                                        peer: id,
+                                                        recovery_generation: active_gen,
+                                                        recoveries_used: rec_used,
+                                                        cause: heal_err.code,
+                                                    });
+                                                    return Err(heal_err.error.context(format!(
+                                                        "clustered Tier 3 healing failed closed at attempt {this_attempt} (reason={:?})",
+                                                        violation.reason
+                                                    )));
+                                                }
+                                            }
+                                        } else {
+                                            let _ = owner.fail_recovery().await;
+                                            report(Progress::RecoveryFailed {
+                                                peer: id,
+                                                recovery_generation: active_gen,
+                                                recoveries_used: rec_used,
+                                                cause: RecoveryFailureCode::NoEligibleSource,
+                                            });
+                                            anyhow::bail!(
+                                                "Tier 3 healing found no eligible source at attempt {this_attempt} (reason={:?})",
+                                                violation.reason
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // P0-11: Reconcile any already-submitted in-flight GuardedStep BEFORE
+                    // evaluating/saving so a committed step on shutdown is never miscounted!
+                    while let Some(res) = pending_guarded.join_next().await {
+                        if let Ok(Ok((GuardedStepReport::Committed { mean_loss, .. }, _, _, _, _))) =
+                            res
+                        {
+                            loss += mean_loss;
                             count += 1;
                             step += 1;
-                            if step < end && step.is_multiple_of(self.sync_every) {
-                                let (version, val) = owner.evaluate().await?;
-                                let rate = step as f64 * n as f64 / start.elapsed().as_secs_f64();
-                                report(coordinator.report(
-                                    &name,
-                                    step,
-                                    version,
-                                    loss / count as f64,
-                                    val,
-                                    rate,
-                                    false,
-                                ));
-                                count = 0;
-                                loss = 0.;
-                            }
                         }
-                        batch = feeder.next(), if steps.is_empty() => {
-                            let batch = batch?;
-                            let owner = owner.clone();
-                            let next = step + 1;
-                            steps.spawn(async move {
-                                owner.step(batch, next, n).await
-                            });
-                        }
-                        maybe_ch = stage_changes.recv(), if stage_changes_open => {
-                            if maybe_ch.is_none() {
-                                stage_changes_open = false;
-                            }
-                        }
-                        _ = tick.tick() => {}
                     }
-                }
-                while let Some(result) = steps.join_next().await {
-                    loss += result??;
-                    count += 1;
-                    step += 1;
                 }
                 if self.leave_at.is_some() || stop.is_cancelled() {
                     report(Progress::Leaving(step));
                 }
-                coordinator.drain(&report).await?;
-                if self.leave_at.is_none() && !stop.is_cancelled() {
-                    coordinator.launch_due(threshold, true)?;
-                    coordinator.drain(&report).await?;
+                if let Some(coord) = coordinator.as_mut() {
+                    coord.drain(&report).await?;
+                    if self.leave_at.is_none() && !stop.is_cancelled() {
+                        coord.launch_due(threshold, true)?;
+                        coord.drain(&report).await?;
+                    }
+                    if local.is_some() {
+                        ensure!(!coord.any_degraded(), "local discovery degraded");
+                    }
                 }
-                if local.is_some() {
-                    ensure!(!coordinator.any_degraded(), "local discovery degraded");
+                if guarded
+                    && let Some(v) = owner.verify_existing_weights().await?
+                {
+                    let _ = owner.fail_recovery().await;
+                    anyhow::bail!(
+                        "refusing to save unsafe final weights after training: {v:?}"
+                    );
                 }
                 let _ = shared_owner.barrier().await?;
                 let (version, val) = owner.evaluate().await?;
@@ -690,16 +1679,21 @@ impl TrainingConfig {
                 } else {
                     f64::NAN
                 };
-                report(coordinator.report(
-                    &name,
-                    step,
-                    version,
-                    mean_loss,
-                    val,
-                    step as f64 * n as f64 / start.elapsed().as_secs_f64(),
-                    true,
-                ));
+                if let Some(coord) = coordinator.as_ref() {
+                    report(coord.report(
+                        &name,
+                        step,
+                        version,
+                        mean_loss,
+                        val,
+                        step as f64 * n as f64 / start.elapsed().as_secs_f64(),
+                        true,
+                    ));
+                }
                 report(Progress::Saved(path, saving.elapsed().as_millis() as u64));
+                if let Some(hist) = solo_history.as_mut() {
+                    hist.cleanup_owned();
+                }
                 Ok::<_, anyhow::Error>(())
             }
             .await;
@@ -708,7 +1702,9 @@ impl TrainingConfig {
             if let Some(p) = pipe_pub.take() {
                 p.close().await;
             }
-            owned_sessions = coordinator.close().await;
+            if let Some(coord) = coordinator.take() {
+                owned_sessions = coord.close().await;
+            }
             tokio::task::spawn_blocking(move || drop(feeder)).await?;
             train
         }

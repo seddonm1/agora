@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     budget::{ByteBudget, Lane},
     io::{RecvHalf, SendHalf, SpartaNet},
-    streams::{Ack, Exchange, Opening, RoundClock, Stream, open_stream},
+    streams::{Ack, Exchange, Opening, PublishFenceToken, RoundClock, Stream, open_stream},
 };
 use crate::{
     net::protocol::{
@@ -71,6 +71,7 @@ pub(crate) struct FollowRoute {
     pub(crate) stop: CancellationToken,
     pub(crate) deadline: Instant,
     pub(crate) sender_ms: Duration,
+    publish_fence: Mutex<Option<PublishFenceToken>>,
 }
 
 impl FollowRoute {
@@ -94,12 +95,27 @@ impl FollowRoute {
             stop: parent_stop.child_token(),
             deadline: clock.deadline,
             sender_ms: Duration::from_millis(clock.sender_ms()),
+            publish_fence: Mutex::new(None),
         }
+    }
+
+    /// Binds a generation-qualified owner publication fence to this follower route (P0-04).
+    pub(crate) fn set_publish_fence(&self, token: Option<PublishFenceToken>) {
+        *self.publish_fence.lock().unwrap() = token;
+    }
+
+    /// Returns `true` iff no fence is bound or the bound publication epoch token is still valid.
+    pub(crate) fn is_publish_open(&self) -> bool {
+        self.publish_fence
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(PublishFenceToken::is_valid)
     }
 
     /// Claims one unique Observer reader for this route, returning `false` on duplicate.
     pub(crate) fn admit_observer(&self, peer: PeerId) -> bool {
-        if self.stop.is_cancelled() || Instant::now() >= self.deadline {
+        if self.stop.is_cancelled() || !self.is_publish_open() || Instant::now() >= self.deadline {
             return false;
         }
         self.seen.lock().unwrap().insert(peer)
@@ -203,7 +219,10 @@ pub(super) async fn serve_follower<S: SendHalf, R: RecvHalf>(
             anyhow::bail!("follow route cancelled or expired");
         };
         ensure!(
-            !route.stop.is_cancelled() && !is_banned(&remote) && Instant::now() < route.deadline,
+            !route.stop.is_cancelled()
+                && route.is_publish_open()
+                && !is_banned(&remote)
+                && Instant::now() < route.deadline,
             "follower route invalidated"
         );
         match slot {
@@ -233,6 +252,10 @@ pub(super) async fn serve_follower<S: SendHalf, R: RecvHalf>(
                 codec_hdr[1..5].copy_from_slice(&(n as u32).to_le_bytes());
                 codec_hdr[5..9].copy_from_slice(&0u32.to_le_bytes());
 
+                ensure!(
+                    route.is_publish_open(),
+                    "follower publication fenced before chunk header"
+                );
                 let by = (Instant::now() + write_step).min(route.deadline);
                 timeout_at(by, async {
                     stream.tx.stream().write_all(&prefix).await?;
@@ -248,6 +271,7 @@ pub(super) async fn serve_follower<S: SendHalf, R: RecvHalf>(
                 while at < n {
                     ensure!(
                         !route.stop.is_cancelled()
+                            && route.is_publish_open()
                             && !is_banned(&remote)
                             && Instant::now() < route.deadline,
                         "follower invalidated mid-chunk"
@@ -255,6 +279,13 @@ pub(super) async fn serve_follower<S: SendHalf, R: RecvHalf>(
                     let take = block_elems.min(n - at);
                     let byte_len = take * 4;
                     let _lease = budget.reserve(Lane::FollowTx, FOLLOW_BLOCK_BYTES).await?;
+                    ensure!(
+                        !route.stop.is_cancelled()
+                            && route.is_publish_open()
+                            && !is_banned(&remote)
+                            && Instant::now() < route.deadline,
+                        "follower invalidated after budget reserve"
+                    );
                     let mut buf = vec![0u8; byte_len];
                     for (i, &v) in values[at..at + take].iter().enumerate() {
                         buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());

@@ -3259,3 +3259,333 @@ async fn dst_partial_fallback_gap_and_zero_full_mutation() -> Result<()> {
         })
         .await
 }
+
+// ---------------------------------------------------------------------------
+// ADR 011: Spike Guard, Recovery, Partition Coverage & Quarantine DST Suite
+// ---------------------------------------------------------------------------
+
+/// Scenario: Run a seeded sequence of healthy observations, upward gradient spikes, sudden
+/// downward loss drops, Tier 2 optimizer resets, LR warmup ramps, local/remote document
+/// quarantines, and Tier 3 recovery transitions twice under the same `SIM_SEED` (default `42`).
+/// Guarantees: Decision traces, filter digests, recovery generations, effective learning rates,
+/// and final state machine snapshots match bit-for-bit across deterministic replays.
+#[tokio::test(start_paused = true)]
+async fn dst_guard_seed_replay() -> Result<()> {
+    use agora_server::{
+        core::{
+            ComponentObservation, GlobalObservation, GuardDecision, RecoveryAction, RecoveryConfig,
+            RecoveryController, SpikeGuard, SpikeGuardConfig,
+        },
+        data::{DocumentFilter, DocumentId},
+        net::protocol::quarantine::{QuarantineConfig, QuarantineTable, QuarantineVote},
+    };
+
+    let seed: u64 = std::env::var("SIM_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(42);
+
+    let run_trace = |seed: u64| -> Result<Vec<String>> {
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+
+        let guard_cfg = SpikeGuardConfig {
+            window_size: 16,
+            warmup_steps: 4,
+            ..SpikeGuardConfig::default()
+        };
+        let rec_cfg = RecoveryConfig {
+            optimizer_reset_after: 2,
+            heal_after: 4,
+            max_recoveries: 3,
+            lr_warmup_steps: 4,
+            lr_start_factor: 0.25,
+            ..RecoveryConfig::default()
+        };
+        let mut guard = SpikeGuard::new(guard_cfg)?;
+        let mut rec = RecoveryController::new(rec_cfg)?;
+        let mut qtable = QuarantineTable::default();
+        let corpus_id = [0x5Au8; 32];
+        let mut trace = Vec::new();
+
+        for step in 1u64..=30 {
+            let r = next_u64() % 10;
+            let obs = match r {
+                0 if step > 5 => GlobalObservation {
+                    mean_loss: 2.5,
+                    global_grad_norm: 500.0,
+                    loss_finite: true,
+                    gradients_finite: true,
+                },
+                1 if step > 5 => GlobalObservation {
+                    mean_loss: 0.05,
+                    global_grad_norm: 1.0,
+                    loss_finite: true,
+                    gradients_finite: true,
+                },
+                _ => GlobalObservation {
+                    mean_loss: 2.5 - (step as f64) * 0.01,
+                    global_grad_norm: 1.0 + ((next_u64() % 10) as f64) * 0.01,
+                    loss_finite: true,
+                    gradients_finite: true,
+                },
+            };
+            let lr = rec.effective_lr(1e-3);
+            match guard.inspect_global(&obs) {
+                GuardDecision::Accept => {
+                    let comp = ComponentObservation {
+                        stage: 0,
+                        component: 0,
+                        elements: 64,
+                        before_l2: 1.0,
+                        after_l2: 1.01,
+                        max_abs_before: 0.2,
+                        max_abs_after: 0.21,
+                        update_l2: 0.02,
+                        update_max_abs: 0.01,
+                        moments_finite: true,
+                    };
+                    assert_eq!(guard.inspect_components(&[comp]), GuardDecision::Accept);
+                    guard.record_accepted(obs);
+                    rec.on_committed();
+                    trace.push(format!("s{step}:acc:lr={:.6}:h={:?}", lr, rec.health));
+                }
+                GuardDecision::Reject(v) => {
+                    let action = rec.on_rejected(v.existing_weights_unsafe);
+                    let row = next_u64() % 16;
+                    let doc = DocumentId {
+                        corpus_id,
+                        shard_idx: 0,
+                        physical_row: row,
+                    };
+                    qtable.observe(QuarantineVote {
+                        voter: peer_id(1),
+                        corpus_id: doc.corpus_id,
+                        shard_idx: doc.shard_idx,
+                        physical_row: doc.physical_row,
+                    });
+                    qtable.observe(QuarantineVote {
+                        voter: peer_id(2),
+                        corpus_id: doc.corpus_id,
+                        shard_idx: doc.shard_idx,
+                        physical_row: doc.physical_row,
+                    });
+                    let eff = qtable.effective_rows(corpus_id, peer_id(3), 2, |_| false, 16);
+                    let filt = DocumentFilter::new(corpus_id, step, eff);
+                    if action == RecoveryAction::ResetOptimizer {
+                        rec.on_optimizer_reset();
+                    } else if action == RecoveryAction::EnterHealMode {
+                        rec.on_heal_started()?;
+                        let _ = rec.on_replacement_verified()?;
+                    }
+                    let qcap = QuarantineTable::compute_remote_limit(
+                        &QuarantineConfig::default(),
+                        1000,
+                        1000,
+                        0,
+                    );
+                    trace.push(format!(
+                        "s{step}:rej:{:?}:{:?}:g{}:fd={:02x}{:02x}:qcap={qcap}",
+                        v.reason, action, rec.recovery_generation, filt.digest[0], filt.digest[1]
+                    ));
+                    if action == RecoveryAction::FailClosed {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(trace)
+    };
+
+    let t1 = run_trace(seed)?;
+    let t2 = run_trace(seed)?;
+    assert_eq!(
+        t1, t2,
+        "SIM_SEED={seed} guard trace must replay bit-for-bit"
+    );
+    assert!(!t1.is_empty());
+    Ok(())
+}
+
+/// Scenario: Partition voting peers in `SimNetwork`, publish quarantine votes in conflicting
+/// orders across the partition, heal the network, and join a late trainer; subsequently ban
+/// one of the voters after quorum was already established.
+/// Guarantees: Partitioned late joiners receive zero leaked votes while partitioned, converge
+/// to the exact same quorum-filtered document set after heal, exclude self-authored votes,
+/// and lazily drop quorum immediately once a voter is banned regardless of arrival order.
+#[tokio::test(start_paused = true)]
+async fn dst_quarantine_partition_rejoin_and_later_ban() -> Result<()> {
+    use agora_server::{
+        data::DocumentCoordinate,
+        net::{
+            io::Organization,
+            protocol::{
+                quarantine::QuarantineVote,
+                sentinel::{Accusation, FaultKind, SentinelMode},
+            },
+        },
+    };
+
+    let net = SimNetwork::new(
+        101,
+        RUN_ID,
+        0,
+        FaultConfig {
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(3),
+            gossip_drop_rate: 0.0,
+            stream_window: 1024,
+        },
+    );
+    let sentinel = SentinelConfig {
+        mode: SentinelMode::Enforce,
+        ban_quorum: 2,
+        ..SentinelConfig::default()
+    };
+    let p1 = net.add_node(peer_id(1), LocalProgress::trainer(100.0), sentinel)?;
+    let p2 = net.add_node(peer_id(2), LocalProgress::trainer(100.0), sentinel)?;
+    let p3 = net.add_node(peer_id(3), LocalProgress::trainer(100.0), sentinel)?;
+    let late = net.add_node(peer_id(4), LocalProgress::trainer(100.0), sentinel)?;
+
+    // Partition `late` from everyone, and partition `p1` from `p2`.
+    for other in [p1.peer_id(), p2.peer_id(), p3.peer_id()] {
+        net.partition(late.peer_id(), other);
+    }
+    net.partition(p1.peer_id(), p2.peer_id());
+
+    let corpus_a = [0xAA; 32];
+    let corpus_b = [0xBB; 32];
+    let coord = DocumentCoordinate {
+        shard_idx: 1,
+        physical_row: 42,
+    };
+
+    // p1 and p2 vote independently across partition for the same row in corpus_a,
+    // plus p1 votes for same row in corpus_b (cross-corpus isolation).
+    p1.publish_quarantine_vote(QuarantineVote {
+        voter: p1.peer_id(),
+        corpus_id: corpus_a,
+        shard_idx: coord.shard_idx,
+        physical_row: coord.physical_row,
+    })?;
+    p1.publish_quarantine_vote(QuarantineVote {
+        voter: p1.peer_id(),
+        corpus_id: corpus_b,
+        shard_idx: coord.shard_idx,
+        physical_row: coord.physical_row,
+    })?;
+    p2.publish_quarantine_vote(QuarantineVote {
+        voter: p2.peer_id(),
+        corpus_id: corpus_a,
+        shard_idx: coord.shard_idx,
+        physical_row: coord.physical_row,
+    })?;
+    net.sync_org_topic();
+
+    // Late joiner is partitioned -> sees ZERO votes!
+    assert_eq!(late.quarantine_vote_count(corpus_a, coord), 0);
+    assert!(late.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+
+    // Heal all partitions and replay org topic.
+    for other in [p1.peer_id(), p2.peer_id(), p3.peer_id()] {
+        net.heal(late.peer_id(), other);
+    }
+    net.heal(p1.peer_id(), p2.peer_id());
+    net.sync_org_topic();
+
+    // p3 and late both see 2 eligible non-self votes for corpus_a row 42 -> quorum=2 reached!
+    // p1 and p2 each exclude their own self-vote -> only 1 eligible remote vote -> not excluded!
+    assert_eq!(p3.quarantine_snapshot(corpus_a, 2, 16), vec![coord]);
+    assert_eq!(late.quarantine_snapshot(corpus_a, 2, 16), vec![coord]);
+    assert!(p3.quarantine_snapshot(corpus_b, 2, 16).is_empty());
+    assert!(p1.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+    assert!(p2.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+
+    // Now p2 and p3 ban p1 (ban_quorum = 2) AFTER quarantine votes arrived!
+    for accuser in [&p2, &p3] {
+        accuser.net().accuse(Accusation {
+            accuser: accuser.peer_id(),
+            target: p1.peer_id(),
+            run_id: RUN_ID,
+            stage_id: 0,
+            round: 1,
+            group_id: [7; 16],
+            chunk: 0,
+            kind: FaultKind::ContributionAnomaly,
+            score: 12.0,
+            threshold: 3.0,
+        });
+    }
+    net.sync_org_topic();
+
+    // Lazy ban filtering immediately invalidates p1's vote -> quorum=2 drops back to empty!
+    assert!(late.is_banned(&p1.peer_id()));
+    assert_eq!(late.quarantine_vote_count(corpus_a, coord), 1);
+    assert!(late.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+    assert!(p3.quarantine_snapshot(corpus_a, 2, 16).is_empty());
+
+    for n in [p1, p2, p3, late] {
+        n.shutdown().await;
+        n.assert_invariants()?;
+    }
+    Ok(())
+}
+
+/// Scenario: Validate `PartitionCoverage` against an explicit per-coordinate boolean coverage
+/// oracle across tensors smaller than 20 elements, non-divisible tails, exact multiples of 20,
+/// and repeated global round residues, including a missing single selector residue.
+/// Guarantees: Compact bitmask coverage matches the per-coordinate oracle identically, refuses
+/// completion whenever even one required residue is missing, and succeeds the moment all
+/// required residues are observed.
+#[test]
+fn dst_heal_small_tensor_and_tail_coverage() -> Result<()> {
+    use agora_server::core::server::recovery::PartitionCoverage;
+
+    let tensor_sizes = [1usize, 3, 7, 19, 20, 21, 39, 40, 103];
+    let mut cov = PartitionCoverage::from_parameter_sizes(tensor_sizes);
+    let mut oracle: Vec<Vec<bool>> = tensor_sizes.iter().map(|&n| vec![false; n]).collect();
+
+    // Deliver all residues EXCEPT residue 13 (including duplicates!).
+    for residue in (0u64..20).chain(0u64..5) {
+        if residue == 13 {
+            continue;
+        }
+        cov.record_round(residue);
+        for (ti, &n) in tensor_sizes.iter().enumerate() {
+            let g = n.min(20);
+            let sel = (residue as usize) % g;
+            for (idx, bit) in oracle[ti].iter_mut().enumerate() {
+                if idx % g == sel {
+                    *bit = true;
+                }
+            }
+        }
+        let oracle_complete = oracle.iter().all(|v| v.iter().all(|&b| b));
+        assert_eq!(cov.is_complete(), oracle_complete);
+    }
+    assert!(
+        !cov.is_complete(),
+        "missing residue 13 must keep PartitionCoverage incomplete"
+    );
+
+    // Deliver residue 13 -> both compact mask and coordinate oracle complete simultaneously!
+    cov.record_round(13);
+    for (ti, &n) in tensor_sizes.iter().enumerate() {
+        let g = n.min(20);
+        let sel = 13 % g;
+        for (idx, bit) in oracle[ti].iter_mut().enumerate() {
+            if idx % g == sel {
+                *bit = true;
+            }
+        }
+    }
+    assert!(oracle.iter().all(|v| v.iter().all(|&b| b)));
+    assert!(cov.is_complete());
+    assert_eq!(cov.completed_partitions(), cov.required_partitions());
+    Ok(())
+}

@@ -19,6 +19,7 @@ evolves cleanly into Phase 2 (Full Observer + multi-topic directory) and Phase 3
 | [008-partial-trainers.md](008-partial-trainers.md) | Partial Trainers, stateless `agora/pipeline/1` RPCs, bounded activation leases, Full fallback, and pipeline SENTINEL | Implemented (Phase 3) |
 | [009-olmicro-intermediate-checkpoints.md](009-olmicro-intermediate-checkpoints.md) | Verified OLMicro intermediate weights, initial checkpoint identity and fresh AdamW state | Implemented |
 | [010-persistent-iroh-docs.md](010-persistent-iroh-docs.md) | Persistent `iroh-docs` and `FsStore` for long-running Observers | Implemented |
+| [011-spike-guard-provenance-recovery.md](011-spike-guard-provenance-recovery.md) | Gradient/loss spike guard, deterministic data provenance, document quarantine, and tiered worker self-recovery | Implemented |
 
 ## Phased Roadmap
 

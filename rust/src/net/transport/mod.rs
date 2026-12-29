@@ -14,6 +14,7 @@ pub mod test_hooks;
 
 use crate::{
     core::server::stage_worker::AttemptCancel,
+    data::{CorpusId, DocumentCoordinate},
     models::spec::{Digest, LoadScope, StageId},
     net::protocol::{
         AveragingMode, GroupId, PeerId, RunId,
@@ -26,11 +27,13 @@ use crate::{
         observer::{DocOrder, ObserverDirectory, ObserverFact, ObserverRecordV1},
         pipeline::{
             Control as PipelineControl, OpenBody as PipelineOpenBody, PIPELINE_ALPN,
-            RESET_BANNED as PIPELINE_RESET_BANNED, RESET_OVERLOADED as PIPELINE_RESET_OVERLOADED,
-            sign_open, split_signature, verify_open_proof,
+            PIPELINE_GUARDED_ALPN, RESET_BANNED as PIPELINE_RESET_BANNED,
+            RESET_OVERLOADED as PIPELINE_RESET_OVERLOADED, sign_open, split_signature,
+            verify_open_proof_version,
         },
         pipeline_directory::{PipelineDirectory, PipelineFact, PipelineRecordV1, RoutePin},
         progress::{LocalProgress, ProgressTable},
+        quarantine::{QuarantineTable, QuarantineVote},
         scheduling::{Remotes, RoundLease, SeekingGuard, StageControl},
         sentinel::{Accusation, BanTable, BanUpdate, SentinelConfig, SentinelGate, SentinelMode},
     },
@@ -92,7 +95,7 @@ pub(crate) async fn transport_backoff_sleep(
 pub use gossip::Invite;
 use io::{
     CpuExecutor, IrohRecv, IrohSend, Membership, ObserverOrg, Organization, PeerNet, PipelineNet,
-    PipelineOrg, SpartaNet, StreamTransport,
+    PipelineOrg, QuarantineOrg, SpartaNet, StreamTransport,
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
@@ -124,8 +127,8 @@ use std::{
     },
     time::Duration,
 };
+pub use streams::{PublishFenceToken, PublishFencedError, SPARTA_ALPN, TransferStats};
 use streams::{Reservation, SpartaDispatcher, SpartaProtocol};
-pub use streams::{SPARTA_ALPN, TransferStats};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -341,6 +344,8 @@ pub(super) struct TransportInner {
     bans_tx: watch::Sender<BTreeSet<PeerId>>,
     dir_tx: watch::Sender<u64>,
     route_tx: watch::Sender<u64>,
+    quarantine_tx: watch::Sender<u64>,
+    dropped_quarantine_writes: AtomicU64,
     pipeline_pin_cancels: PipelinePinCancelMap,
     next_pin_cancel_id: AtomicU64,
     outbound_dial_permits: Arc<tokio::sync::Semaphore>,
@@ -357,6 +362,7 @@ pub(super) struct OrgState {
     pub(super) ledger: WorkLedger,
     pub(super) observers: ObserverDirectory,
     pub(super) pipelines: PipelineDirectory,
+    pub(super) quarantine: QuarantineTable,
     pub(super) pinned_observer: Option<PeerId>,
     /// Replayed `observer/<peer>` winning orders retained as history; ineligible for bootstrap
     /// until a strictly newer validated live publication arrives (ADR 010).
@@ -373,6 +379,7 @@ impl OrgState {
             ledger: WorkLedger::new(),
             observers: ObserverDirectory::default(),
             pipelines: PipelineDirectory::default(),
+            quarantine: QuarantineTable::new(),
             pinned_observer: None,
             replayed_observer_orders: HashMap::new(),
             replayed_pipeline_orders: HashMap::new(),
@@ -640,6 +647,12 @@ impl TransportInner {
                     self.route_tx.send_modify(|v| *v = v.wrapping_add(1));
                 }
             }
+            OrgFact::Quarantine(vote) => {
+                let changed = self.org.lock().unwrap().quarantine.observe(vote).changed;
+                if changed {
+                    self.quarantine_tx.send_modify(|v| *v = v.wrapping_add(1));
+                }
+            }
         }
     }
 
@@ -697,6 +710,7 @@ impl TransportInner {
         });
         self.dir_tx.send_modify(|v| *v = v.wrapping_add(1));
         self.route_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.quarantine_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Ok(eid) = EndpointId::from_bytes(&target) {
             self.seeds.lock().unwrap().remove(&eid);
             self.routes.lock().unwrap().retain(|(_, id), _| *id != eid);
@@ -1130,6 +1144,11 @@ impl Transport {
             connections: pipeline_conns.clone(),
             next_conn_id: next_pipeline_conn_id.clone(),
             opening_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            guarded: false,
+        };
+        let pipeline_guarded_proto = DeferredPipelineProtocol {
+            guarded: true,
+            ..pipeline_proto.clone()
         };
 
         let router = Router::builder(endpoint)
@@ -1145,6 +1164,7 @@ impl Transport {
             )
             .accept(BOUNDARY_ALPN, boundary_proto)
             .accept(PIPELINE_ALPN, pipeline_proto)
+            .accept(PIPELINE_GUARDED_ALPN, pipeline_guarded_proto)
             .spawn();
         let open_res = org_doc::open_org_doc(
             &docs,
@@ -1172,6 +1192,7 @@ impl Transport {
         let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
         let (dir_tx, _) = watch::channel(0u64);
         let (route_tx, _) = watch::channel(0u64);
+        let (quarantine_tx, _) = watch::channel(0u64);
         let inner = Arc::new(TransportInner {
             shutdown: OnceLock::new(),
             subscriptions: TaskTracker::new(),
@@ -1208,6 +1229,8 @@ impl Transport {
             bans_tx,
             dir_tx,
             route_tx,
+            quarantine_tx,
+            dropped_quarantine_writes: AtomicU64::new(0),
             pipeline_pin_cancels: Mutex::default(),
             next_pin_cancel_id: AtomicU64::new(1),
             outbound_dial_permits: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1899,6 +1922,11 @@ impl Transport {
                 connections: pipeline_conns.clone(),
                 next_conn_id: next_pipeline_conn_id.clone(),
                 opening_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+                guarded: false,
+            };
+            let pipeline_guarded_proto = DeferredPipelineProtocol {
+                guarded: true,
+                ..pipeline_proto.clone()
             };
 
             let router = Router::builder(endpoint)
@@ -1917,6 +1945,7 @@ impl Transport {
                 )
                 .accept(BOUNDARY_ALPN, boundary_proto)
                 .accept(PIPELINE_ALPN, pipeline_proto)
+                .accept(PIPELINE_GUARDED_ALPN, pipeline_guarded_proto)
                 .spawn();
             // Router now owns endpoint & docs shutdown.
             rollback.inner_mut().endpoint = None;
@@ -2063,6 +2092,7 @@ impl Transport {
             let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
             let (dir_tx, _) = watch::channel(0u64);
             let (route_tx, _) = watch::channel(0u64);
+            let (quarantine_tx, _) = watch::channel(0u64);
             let (fatal_tx, _) = watch::channel(None);
             let drain = CancellationToken::new();
             let guard_slot = Arc::new(Mutex::new(Some(guard)));
@@ -2116,6 +2146,8 @@ impl Transport {
                 bans_tx,
                 dir_tx,
                 route_tx,
+                quarantine_tx,
+                dropped_quarantine_writes: AtomicU64::new(0),
                 pipeline_pin_cancels: Mutex::default(),
                 next_pin_cancel_id: AtomicU64::new(1),
                 outbound_dial_permits: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -2715,6 +2747,109 @@ impl Transport {
         org.ledger.peer_stats(peer, |p| org.bans.is_banned(p))
     }
 
+    /// Returns a watch handle firing whenever projected quarantine votes or ban eligibility change.
+    pub fn quarantine_watch(&self) -> watch::Receiver<u64> {
+        self.inner.quarantine_tx.subscribe()
+    }
+
+    /// Publishes an author-bound [`QuarantineVote`] through the bounded org-doc queue,
+    /// returning `Ok(true)` when queued and `Ok(false)` if dropped due to queue pressure (ADR 011 P1-14).
+    pub fn publish_quarantine_vote(&self, vote: QuarantineVote) -> Result<bool> {
+        ensure!(!self.inner.root.is_cancelled(), "transport shut down");
+        ensure!(
+            vote.voter == self.peer_id(),
+            "quarantine vote voter mismatch"
+        );
+        let (k, v) = org_doc::encode_quarantine(&vote)?;
+        self.inner.apply_org_fact(OrgFact::Quarantine(vote));
+        if self
+            .inner
+            .org_writes_tx
+            .try_send(OrgWrite::FireAndForget(k, v))
+            .is_err()
+        {
+            self.inner
+                .dropped_quarantine_writes
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(p) = &self.inner.persistent {
+                p.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Executes an infallible pull-only recovery host swap atomically under the organization
+    /// ban lock after rechecking cancellation, deadline, and every contributing peer's ban
+    /// status (ADR 011 P0-07).
+    pub(crate) fn commit_pull_recovery_under_org_lock(
+        &self,
+        sources: &BTreeSet<PeerId>,
+        deadline: tokio::time::Instant,
+        stop: &CancellationToken,
+        swap: &mut dyn FnMut(),
+    ) -> Result<()> {
+        let org = self.inner.org.lock().unwrap();
+        ensure!(
+            !stop.is_cancelled() && !self.inner.root.is_cancelled(),
+            "pull-only recovery cancelled before promotion"
+        );
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "pull-only recovery deadline expired before promotion"
+        );
+        for peer in sources {
+            ensure!(
+                !org.bans.is_banned(peer),
+                "pull-only recovery contributor was banned before promotion"
+            );
+        }
+        swap();
+        Ok(())
+    }
+
+    /// Returns deterministically ordered remote quarantine exclusions for `corpus`, lazily
+    /// filtering out self-authored and banned-peer votes and capped by `limit`.
+    pub fn quarantine_snapshot(
+        &self,
+        corpus: CorpusId,
+        quorum: usize,
+        limit: usize,
+    ) -> Vec<DocumentCoordinate> {
+        let local = self.peer_id();
+        let org = self.inner.org.lock().unwrap();
+        org.quarantine
+            .effective_rows(corpus, local, quorum, |p| org.bans.is_banned(p), limit)
+    }
+
+    /// Returns the number of retained distinct non-banned votes for `(corpus, coord)`.
+    pub fn quarantine_vote_count(&self, corpus: CorpusId, coord: DocumentCoordinate) -> usize {
+        let local = self.peer_id();
+        let org = self.inner.org.lock().unwrap();
+        org.quarantine
+            .eligible_vote_count(corpus, coord, local, |p| org.bans.is_banned(p))
+    }
+
+    /// Returns the number of retained distinct votes across all peers (including self) for
+    /// `(corpus, coord)` for diagnostics and persistent replay verification.
+    pub fn quarantine_retained_vote_count(
+        &self,
+        corpus: CorpusId,
+        coord: DocumentCoordinate,
+    ) -> usize {
+        self.inner
+            .org
+            .lock()
+            .unwrap()
+            .quarantine
+            .retained_vote_count(corpus, coord)
+    }
+
+    /// Returns the count of local quarantine writes dropped because the org-doc queue was full.
+    pub fn dropped_quarantine_writes(&self) -> u64 {
+        self.inner.dropped_quarantine_writes.load(Ordering::Relaxed)
+    }
+
     /// Public peer identity.
     pub fn peer_id(&self) -> PeerId {
         *self.inner.router.endpoint().id().as_bytes()
@@ -3009,7 +3144,12 @@ impl Transport {
     /// outcome, even if an earlier waiter was cancelled or exceeded its timeout.
     pub async fn shutdown(&self) -> Result<()> {
         let mut done = self.start_shutdown();
-        let outcome = timeout(Duration::from_secs(5), done.wait_for(Option::is_some))
+        let budget = if self.inner.persistent.is_some() {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(5)
+        };
+        let outcome = timeout(budget, done.wait_for(Option::is_some))
             .await
             .context("network cleanup timed out")?
             .context("network cleanup task terminated")?
@@ -3200,6 +3340,7 @@ struct DeferredPipelineProtocol {
     connections: PipelineConnMap,
     next_conn_id: Arc<AtomicU64>,
     opening_permits: Arc<tokio::sync::Semaphore>,
+    guarded: bool,
 }
 
 impl std::fmt::Debug for DeferredPipelineProtocol {
@@ -3228,6 +3369,13 @@ impl ProtocolHandler for DeferredPipelineProtocol {
             };
             if svc.stop.is_cancelled() || svc.tasks.is_closed() {
                 conn.close(VarInt::from_u32(PIPELINE_RESET_OVERLOADED), b"closing");
+                return Ok(());
+            }
+            if svc.config.guarded != self.guarded {
+                conn.close(
+                    VarInt::from_u32(PIPELINE_RESET_OVERLOADED),
+                    b"alpn-mismatch",
+                );
                 return Ok(());
             }
             let tok = svc.tasks.token();
@@ -3305,7 +3453,8 @@ impl ProtocolHandler for DeferredPipelineProtocol {
                         let _ = rtx.send(*report);
                     }
                 }
-                Err(pipeline::ServeEdgeError::Aborted(_)) => {}
+                Err(pipeline::ServeEdgeError::GuardRejected { .. })
+                | Err(pipeline::ServeEdgeError::Aborted(_)) => {}
             }
         });
         Ok(())
@@ -3536,8 +3685,19 @@ impl PipelineNet for IrohPipelineNet {
         sign_open(&self.inner.invite.key, body)
     }
 
-    fn check_open(&self, remote: PeerId, open: &PipelineControl) -> Result<Digest> {
-        verify_open_proof(&self.inner.invite.key, remote, self.peer_id(), open)
+    fn check_open_version(
+        &self,
+        remote: PeerId,
+        open: &PipelineControl,
+        version: u8,
+    ) -> Result<Digest> {
+        verify_open_proof_version(
+            &self.inner.invite.key,
+            remote,
+            self.peer_id(),
+            open,
+            version,
+        )
     }
 
     fn check_pin(&self, pin: &RoutePin) -> bool {
@@ -3654,10 +3814,11 @@ impl PipelineNet for IrohPipelineNet {
         on_authorized()
     }
 
-    fn open_pinned<'a>(
+    fn open_pinned_with_alpn<'a>(
         &'a self,
         pin: &'a RoutePin,
         address: &'a [u8],
+        alpn: &'static [u8],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(PipelineSend, IrohRecv)>> + Send + 'a>,
     > {
@@ -3690,12 +3851,7 @@ impl PipelineNet for IrohPipelineNet {
                 !self.inner.root.is_cancelled() && self.check_pin(pin),
                 "route pin invalidated while awaiting dial permit"
             );
-            let conn = self
-                .inner
-                .router
-                .endpoint()
-                .connect(addr, PIPELINE_ALPN)
-                .await?;
+            let conn = self.inner.router.endpoint().connect(addr, alpn).await?;
             let conn_guard = {
                 let mut conns = self.inner.pipeline_conns.lock().unwrap();
                 let total: usize = conns.values().map(Vec::len).sum();
@@ -4362,6 +4518,31 @@ impl Organization for IrohNet {
     }
 }
 
+impl QuarantineOrg for IrohNet {
+    type QuarantineWatch = watch::Receiver<u64>;
+
+    fn quarantine_watch(&self) -> Self::QuarantineWatch {
+        self.transport.quarantine_watch()
+    }
+
+    fn publish_quarantine_vote(&self, vote: QuarantineVote) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let _ = self.transport.publish_quarantine_vote(vote)?;
+        Ok(())
+    }
+
+    fn quarantine_snapshot(
+        &self,
+        corpus: CorpusId,
+        quorum: usize,
+        limit: usize,
+    ) -> Vec<DocumentCoordinate> {
+        self.transport.quarantine_snapshot(corpus, quorum, limit)
+    }
+}
+
 impl PeerNet for IrohNet {
     fn next_group_id(&self) -> GroupId {
         iroh::SecretKey::generate().to_bytes()[..16]
@@ -4461,7 +4642,18 @@ pub struct AcceptedRound {
 
 impl AcceptedRound {
     /// Drives all streams concurrently. Cancellation rolls back uncommitted credit.
-    pub async fn execute(mut self, snapshot: Arc<Snapshot>) -> Result<AllReduceOutput> {
+    /// Runs the partitioned AllReduce for this accepted offer without an external publication fence.
+    pub async fn execute(self, snapshot: Arc<Snapshot>) -> Result<AllReduceOutput> {
+        self.execute_with_fence(snapshot, None).await
+    }
+
+    /// Runs the partitioned AllReduce while enforcing a generation-qualified [`PublishFenceToken`]
+    /// prior to connection and every chunk transmission (ADR 011 P0-04).
+    pub async fn execute_with_fence(
+        mut self,
+        snapshot: Arc<Snapshot>,
+        publish_fence: Option<PublishFenceToken>,
+    ) -> Result<AllReduceOutput> {
         ensure!(
             self.binding.ptr_eq(&Arc::downgrade(&snapshot))
                 && snapshot.key() == self.offer.group().snapshot_key(),
@@ -4477,6 +4669,7 @@ impl AcceptedRound {
                 self.offer.sentinel.clone(),
                 snapshot.clone(),
                 self.weight,
+                publish_fence,
             ) => r?
         };
         Ok(AllReduceOutput {

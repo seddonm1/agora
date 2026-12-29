@@ -311,6 +311,70 @@ impl VerifiedAssets {
     }
 }
 
+/// Named logical parameter subset within a [`StageDescriptor`](super::pipeline::StageDescriptor)
+/// used for model-agnostic component norm checks and slow-drift telemetry (ADR 011 §6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentGroup {
+    /// Unique ASCII component name (`1..=96` bytes, e.g. `embeddings`, `block.0.deltanet`, `lm_head`).
+    pub name: String,
+    /// Indices into canonical sorted `StageDescriptor::parameters`.
+    pub parameter_indices: Vec<usize>,
+}
+
+/// Validates that `groups` forms a complete, disjoint partition of `descriptor.parameters`
+/// meeting ADR 011 §6.1 bounds (at least 1 group, at most 1,024 groups, unique ASCII names <= 96B).
+pub fn validate_component_groups(
+    descriptor: &super::pipeline::StageDescriptor,
+    groups: &[ComponentGroup],
+) -> Result<()> {
+    let n = descriptor.parameters.len();
+    ensure!(
+        !groups.is_empty() && groups.len() <= 1_024,
+        "component_groups count {} must be in 1..=1024",
+        groups.len()
+    );
+    let mut names = std::collections::HashSet::with_capacity(groups.len());
+    let mut covered = vec![false; n];
+    for g in groups {
+        ensure!(
+            !g.name.is_empty() && g.name.len() <= 96 && g.name.is_ascii(),
+            "invalid component group name {:?}",
+            g.name
+        );
+        ensure!(
+            names.insert(g.name.as_str()),
+            "duplicate component group name {:?}",
+            g.name
+        );
+        ensure!(
+            !g.parameter_indices.is_empty(),
+            "component group {:?} must cover at least one parameter",
+            g.name
+        );
+        for &idx in &g.parameter_indices {
+            ensure!(
+                idx < n,
+                "component group {:?} parameter index {idx} out of bounds 0..{n}",
+                g.name
+            );
+            ensure!(
+                !covered[idx],
+                "parameter index {idx} ({}) assigned to multiple component groups",
+                descriptor.parameters[idx].name
+            );
+            covered[idx] = true;
+        }
+    }
+    for (idx, &ok) in covered.iter().enumerate() {
+        ensure!(
+            ok,
+            "canonical parameter {idx} ({}) not covered by any component group",
+            descriptor.parameters[idx].name
+        );
+    }
+    Ok(())
+}
+
 /// Compile-time pluggable specification for a trainable causal language model family.
 ///
 /// Implementing [`ModelSpec`] + [`PipelineSpec`] + [`StageModule`] allows any
@@ -332,6 +396,18 @@ pub trait ModelSpec: PipelineSpec + Send + Sync + Sized + 'static {
 
     /// Registers one stage's canonical parameters on `root` and returns the runnable stage.
     fn build_stage(&self, root: &nn::Path<'_>, context: Arc<StageContext>) -> Result<Self::Stage>;
+
+    /// Returns a complete, disjoint logical grouping of `descriptor.parameters` for
+    /// component-level parameter norm checks and slow-drift telemetry (ADR 011 §6.1).
+    fn component_groups(
+        &self,
+        descriptor: &super::pipeline::StageDescriptor,
+    ) -> Result<Vec<ComponentGroup>> {
+        Ok(vec![ComponentGroup {
+            name: "stage".to_owned(),
+            parameter_indices: (0..descriptor.parameters.len()).collect(),
+        }])
+    }
 
     /// Loads `scope` (`Full` or `Stage(k)`) with bounded memory from `source`.
     fn load(

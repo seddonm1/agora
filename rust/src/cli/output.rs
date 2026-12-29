@@ -282,5 +282,146 @@ pub(super) fn report(event: Progress) {
             }
         }
         Progress::LocalTrainingDone { .. } => {}
+        Progress::StepRejected {
+            attempt_seq,
+            successful_steps,
+            reason,
+            source,
+            mean_loss,
+            global_grad_norm,
+            observed,
+            consecutive_rejections,
+            recovery_tier,
+            component,
+            provenance,
+            ..
+        } => {
+            let loss_s = mean_loss.map_or_else(|| "nonfinite".into(), |v| format!("{v:.6}"));
+            let grad_s = global_grad_norm.map_or_else(|| "nonfinite".into(), |v| format!("{v:.6}"));
+            let obs_s = observed.map_or_else(|| "nonfinite".into(), |v| format!("{v:.6}"));
+            let comp_s = component.as_deref().unwrap_or("none");
+            let docs_s = provenance.as_ref().map_or_else(
+                || "none".into(),
+                |p| {
+                    let preview: Vec<String> = p
+                        .preview
+                        .iter()
+                        .take(8)
+                        .map(|d| format!("({}:{}@e{})", d.shard_idx, d.physical_row, d.epoch))
+                        .collect();
+                    format!("distinct={} [{}]", p.distinct_documents, preview.join(","))
+                },
+            );
+            println!(
+                "step_rejected=true attempt={attempt_seq} committed_steps={successful_steps} reason={reason:?} source={source:?} loss={loss_s} grad_norm={grad_s} observed={obs_s} component={comp_s} consecutive={consecutive_rejections} tier={recovery_tier} docs={docs_s}"
+            );
+        }
+        Progress::RejectedBatchRows {
+            attempt_seq,
+            chunk_index,
+            final_chunk,
+            rows,
+        } => {
+            let items: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}@e{}[{}..{})",
+                        r.shard_idx, r.physical_row, r.epoch, r.token_start, r.token_end
+                    )
+                })
+                .collect();
+            println!(
+                "rejected_batch_rows=true attempt={attempt_seq} chunk={chunk_index} final={final_chunk} count={} rows={}",
+                rows.len(),
+                items.join(",")
+            );
+        }
+        Progress::ComponentNorms {
+            owner_version,
+            successful_steps,
+            components,
+            ..
+        } => {
+            let step_s = successful_steps.map_or_else(|| "observer".into(), |s| s.to_string());
+            let max_rms = components.iter().map(|c| c.rms).fold(0.0f64, f64::max);
+            println!(
+                "component_norms=true owner_version={owner_version} step={step_s} count={} max_rms={max_rms:.6}",
+                components.len()
+            );
+        }
+        Progress::ComponentDrift {
+            stage,
+            component,
+            previous_rms,
+            current_rms,
+            growth_ratio,
+            samples,
+            ..
+        } => {
+            println!(
+                "component_drift=true stage={stage} component={component} previous_rms={previous_rms:.6} current_rms={current_rms:.6} growth_ratio={growth_ratio:.4} samples={samples}"
+            );
+        }
+        Progress::RecoveryStarted {
+            tier,
+            recovery_generation,
+            recoveries_used,
+            max_recoveries,
+            reason,
+            ..
+        } => {
+            println!(
+                "recovery_started=true tier={tier} generation={recovery_generation} used={recoveries_used}/{max_recoveries} reason={reason:?}"
+            );
+        }
+        Progress::RecoveryProgress {
+            recovery_generation,
+            stage,
+            source,
+            completed_partitions,
+            required_partitions,
+            discarded_credit,
+            ..
+        } => {
+            let stage_s = stage.map_or_else(|| "all".into(), |s| s.to_string());
+            println!(
+                "recovery_progress=true generation={recovery_generation} stage={stage_s} source={source:?} coverage={completed_partitions}/{required_partitions} discarded_credit={discarded_credit}"
+            );
+        }
+        Progress::RecoveryCompleted {
+            recovery_generation,
+            source,
+            owner_version,
+            optimizer_generation,
+            effective_lr,
+            ..
+        } => {
+            println!(
+                "recovery_completed=true generation={recovery_generation} source={source:?} owner_version={owner_version} opt_gen={optimizer_generation} effective_lr={effective_lr:.8}"
+            );
+        }
+        Progress::RecoveryFailed {
+            recovery_generation,
+            recoveries_used,
+            cause,
+            ..
+        } => {
+            println!(
+                "recovery_failed=true generation={recovery_generation} used={recoveries_used} cause={cause:?}"
+            );
+        }
+        Progress::QuarantineChanged {
+            revision,
+            local_rows,
+            quorum_rows,
+            suppressed_rows,
+            saturated,
+            ..
+        } => {
+            println!(
+                "quarantine_changed=true revision={revision} local_rows={local_rows} quorum_rows={quorum_rows} suppressed={suppressed_rows} saturated={saturated}"
+            );
+        }
     }
 }

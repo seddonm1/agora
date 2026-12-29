@@ -127,7 +127,70 @@ pub(crate) async fn run_stage_attempt(
         })
         .await??;
     }
-    let output = accepted.execute(snapshot).await?;
+    // P0-04: Capture a generation-qualified owner publication fence token BEFORE dispatching
+    // onto the network and enforce it continuously inside `streams::execute` / `write_data`!
+    let publish_token = if mode == AveragingMode::Normal {
+        let Some(tok) = owner.publish_token() else {
+            drop(accepted);
+            return Ok((
+                binding.stage,
+                Progress::RoundCompleted {
+                    stage: binding.stage,
+                    mode,
+                    round,
+                    peer,
+                    group: None,
+                    roster: vec![],
+                    roster_modes: vec![],
+                    weight: 0,
+                    updated_elems: 0,
+                    remote_elems: 0,
+                    total_elems,
+                    min_weight_sum: 0,
+                    min_contributors: 0,
+                    stats: TransferStats::default(),
+                    outcome: RoundOutcome::Skipped,
+                    reason: "recovery_fenced".into(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                },
+            ));
+        };
+        Some(tok)
+    } else {
+        None
+    };
+    let output = match accepted.execute_with_fence(snapshot, publish_token).await {
+        Ok(out) => out,
+        Err(err)
+            if err
+                .downcast_ref::<crate::net::PublishFencedError>()
+                .is_some() =>
+        {
+            return Ok((
+                binding.stage,
+                Progress::RoundCompleted {
+                    stage: binding.stage,
+                    mode,
+                    round,
+                    peer,
+                    group: None,
+                    roster: vec![],
+                    roster_modes: vec![],
+                    weight: 0,
+                    updated_elems: 0,
+                    remote_elems: 0,
+                    total_elems,
+                    min_weight_sum: 0,
+                    min_contributors: 0,
+                    stats: TransferStats::default(),
+                    outcome: RoundOutcome::Skipped,
+                    reason: "recovery_fenced".into(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                },
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let g = output.group();
     ensure!(
         g.run_id == binding.run
