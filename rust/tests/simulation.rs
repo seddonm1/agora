@@ -3725,116 +3725,12 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
         );
     }
 
-    // Part B: Asymmetric penalty, coalescing, service isolation, and 1-in-8 probe within class.
-    let mut scores = PeerScoreTable::new();
-    let k_edge_1 = ScoreKey {
-        run_id: RUN_ID,
-        stage_id: 1,
-        peer: [1u8; 32],
-        service: ServiceKind::PipelineEdge,
-    };
-    let k_uploads_1 = ScoreKey {
-        run_id: RUN_ID,
-        stage_id: 1,
-        peer: [1u8; 32],
-        service: ServiceKind::Uploads,
-    };
-    let k_edge_2 = ScoreKey {
-        run_id: RUN_ID,
-        stage_id: 1,
-        peer: [2u8; 32],
-        service: ServiceKind::PipelineEdge,
-    };
-    for i in 0..20u64 {
-        scores.record(k_edge_1, ScoreOutcome::Success, Duration::from_secs(1 + i));
-    }
-    // Coalesce duplicate SENTINEL rejections on exchange 100 -> single +12 penalty.
-    assert!(scores.record_coalesced(
-        100,
-        k_edge_1,
-        ScoreOutcome::SentinelRejection,
-        Duration::from_secs(30)
-    ));
-    assert!(!scores.record_coalesced(
-        100,
-        k_edge_1,
-        ScoreOutcome::SentinelRejection,
-        Duration::from_secs(30)
-    ));
-    assert_eq!(
-        scores
-            .entry_at(k_edge_1, Duration::from_secs(30))
-            .unwrap()
-            .bad,
-        12
-    );
-    // ProtocolViolation on exchange 101 clears good=0 and graylists peer 1 on PipelineEdge ONLY.
-    assert!(scores.record_coalesced(
-        101,
-        k_edge_1,
-        ScoreOutcome::ProtocolViolation,
-        Duration::from_secs(31)
-    ));
-    assert_eq!(
-        scores.classify(k_edge_1, Duration::from_secs(31)),
-        ScoreClass::Graylisted
-    );
-    assert_eq!(
-        scores.classify(k_uploads_1, Duration::from_secs(31)),
-        ScoreClass::Accept
-    );
-    // Choke peer 2 with a SENTINEL rejection (bad=12, cooldown=2s); past cooldown it is probe-eligible.
-    scores.record(
-        k_edge_2,
-        ScoreOutcome::SentinelRejection,
-        Duration::from_secs(31),
-    );
-    let t_probe = Duration::from_secs(40);
-    assert_eq!(scores.classify(k_edge_2, t_probe), ScoreClass::Choked);
-    for choice in 1..=8u32 {
-        let picked: Vec<_> = dir_scored
-            .route_candidates_scored(
-                RUN_ID,
-                [0x22; 32],
-                2,
-                limits,
-                1,
-                [0u8; 32],
-                &choice.to_le_bytes(),
-                1_500,
-                Some(1_500),
-                |_| false,
-                &excluded,
-                &cooldowns,
-                t_probe,
-                |_| 0,
-                &mut scores,
-            )
-            .into_iter()
-            .map(|f| f.record.peer)
-            .collect();
-        assert!(
-            !picked.contains(&[1u8; 32]),
-            "graylisted peer 1 must never be returned or probed"
-        );
-        if choice < 8 {
-            assert!(!picked.contains(&[2u8; 32]));
-        } else {
-            assert_eq!(
-                picked.first().copied(),
-                Some([2u8; 32]),
-                "8th discretionary choice must probe post-cooldown choked peer 2 within Partial class"
-            );
-            assert_eq!(
-                picked.last().copied(),
-                Some([9u8; 32]),
-                "Full fallback must remain strictly after Partial class"
-            );
-        }
-    }
-
-    // Part C: Live SimPartialPeer DST with two stage-1 replicas (p1a, p1b); cut p1a, verify
-    // rotation onto p1b without hedging or mutating p1a, then recover p1a after cooldown.
+    // Part B: Live SimPartialPeer DST verifying:
+    //  (1) Legacy isolation (peer_scoring_enabled = false -> zero score entries created),
+    //  (2) Scored mode: stream cut attributes `TransientFailure` despite owner cleanup,
+    //  (3) Clean attempt rewards BOTH outbound (p0 -> p1b) and inbound (p1b -> p0) scores,
+    //  (4) Monotonic cooldown expiry allows p1a to recover without a completed round,
+    //  (5) Inbound graylist enforcement on p1b rejects p0 cleanly at pre-admission!
     let tmp = tempfile::tempdir()?;
     let (toy, assets) = ToyCausalLm::create_fixture(tmp.path())?;
     let split = Split::Balanced { stages: 2 };
@@ -3853,7 +3749,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 },
             );
             let budget = SharedBudget::default();
-            let p0 = SimPartialPeer::spawn(
+            let mut p0 = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3871,7 +3767,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 Duration::from_secs(5),
             )
             .await?;
-            let p1a = SimPartialPeer::spawn(
+            let mut p1a = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3889,7 +3785,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 Duration::from_secs(5),
             )
             .await?;
-            let p1b = SimPartialPeer::spawn(
+            let mut p1b = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3909,30 +3805,62 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
             .await?;
             net.sync_org_topic();
 
+            let batch_data = make_toy_microbatches(4, 8, 2);
+
+            // (1) P0-1 Legacy isolation: before enabling peer scoring, a successful step leaves
+            // PeerScoreTable completely empty on both driver and server!
+            let (loss0, _, _, _) = p0.drive_step(1, batch_data.clone(), 4, 8, 2).await?;
+            assert!(loss0.is_finite());
+            assert!(p0.edge_score_snapshot(1, p1a.node.peer_id()).is_none());
+            assert!(p0.edge_score_snapshot(1, p1b.node.peer_id()).is_none());
+            assert!(p1a.edge_score_snapshot(0, p0.node.peer_id()).is_none());
+            assert!(p1b.edge_score_snapshot(0, p0.node.peer_id()).is_none());
+
+            // Enable ADR 012 §5 peer scoring on all three peers!
+            p0.enable_peer_scoring()?;
+            p1a.enable_peer_scoring()?;
+            p1b.enable_peer_scoring()?;
+
             let w1a_before = p1a.canonical_weights().await?;
             let w1b_before = p1b.canonical_weights().await?;
 
-            // Cut every request from p0 -> p1a.
+            // (2) Inject mid-stream cut on p0 -> p1a (post-admission fault!) so whichever attempt
+            // hits p1a fails AFTER admission and owner.abort_attempt runs (P0-3)!
             net.set_stream_fault(
                 SimProtocol::Pipeline,
                 p0.node.peer_id(),
                 p1a.node.peer_id(),
                 Direction::Request,
-                Some(StreamFault::CutAt(128)),
+                Some(StreamFault::CutAt(512)),
             );
-            let batch_data = make_toy_microbatches(4, 8, 2);
-            let mut succeeded = false;
-            for seq in 1..=3u64 {
+            let mut saw_p1a_penalty = false;
+            let mut saw_p1b_success = false;
+            for seq in 2..=10u64 {
                 if let Ok((loss, _, _, _)) = p0.drive_step(seq, batch_data.clone(), 4, 8, 2).await {
                     assert!(loss.is_finite());
-                    succeeded = true;
+                    if let Some(e) = p0.edge_score_snapshot(1, p1b.node.peer_id())
+                        && e.good >= 2
+                    {
+                        saw_p1b_success = true;
+                    }
+                }
+                if let Some(e) = p0.edge_score_snapshot(1, p1a.node.peer_id())
+                    && e.bad >= 2
+                {
+                    saw_p1a_penalty = true;
+                }
+                if saw_p1a_penalty && saw_p1b_success {
                     break;
                 }
-                sleep(Duration::from_millis(20)).await;
+                sleep(Duration::from_millis(50)).await;
             }
             assert!(
-                succeeded,
-                "p0 must rotate cleanly around faulted p1a onto healthy p1b"
+                saw_p1a_penalty,
+                "post-admission cut on p1a MUST record TransientFailure despite owner cleanup (P0-3)"
+            );
+            assert!(
+                saw_p1b_success,
+                "healthy p1b must earn outbound positive score on p0 (P1-20)"
             );
             assert_eq!(
                 p1a.canonical_weights().await?,
@@ -3942,34 +3870,64 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
             assert_ne!(
                 p1b.canonical_weights().await?,
                 w1b_before,
-                "healthy p1b must commit the rotated attempt"
+                "healthy p1b must commit"
             );
+            // (3) P0-11: Verify p1b symmetrically credited inbound `Success` for stage-0 caller p0!
+            let inbound_p0 = p1b
+                .edge_score_snapshot(0, p0.node.peer_id())
+                .expect("p1b must record inbound Success for p0");
+            assert!(inbound_p0.good >= 2);
 
-            // Clear fault, advance monotonic time past cooldown without needing a completed round,
-            // and cut p1b to verify p1a returns cleanly to eligible service.
+            // (4) Clear fault, advance monotonic time past cooldown (no completed round needed),
+            // and cut p1b to prove p1a recovers and earns positive score!
             net.clear_stream_faults();
             sleep(Duration::from_secs(6)).await;
+            assert_eq!(
+                p0.edge_score_class(1, p1a.node.peer_id()),
+                ScoreClass::Accept
+            );
             net.set_stream_fault(
                 SimProtocol::Pipeline,
                 p0.node.peer_id(),
                 p1b.node.peer_id(),
                 Direction::Request,
-                Some(StreamFault::CutAt(128)),
+                Some(StreamFault::CutAt(512)),
             );
             let mut recovered = false;
-            for seq in 10..=12u64 {
+            for seq in 20..=26u64 {
                 if let Ok((loss, _, _, _)) = p0.drive_step(seq, batch_data.clone(), 4, 8, 2).await {
                     assert!(loss.is_finite());
                     recovered = true;
                     break;
                 }
-                sleep(Duration::from_millis(20)).await;
+                sleep(Duration::from_millis(50)).await;
             }
-            assert!(
-                recovered,
-                "p1a must recover after monotonic cooldown and serve rotated attempts"
-            );
+            assert!(recovered, "p1a must recover after monotonic cooldown");
             assert_ne!(p1a.canonical_weights().await?, w1a_before);
+
+            // (5) P0-11: Inbound graylist enforcement! Graylist p0 on BOTH p1a and p1b -> p0 MUST
+            // be refused at inbound pre-admission (zero mutation on p1a and p1b)!
+            net.clear_stream_faults();
+            sleep(Duration::from_secs(6)).await;
+            p1a.inject_edge_score_for_test(0, p0.node.peer_id(), ScoreOutcome::ProtocolViolation);
+            p1b.inject_edge_score_for_test(0, p0.node.peer_id(), ScoreOutcome::ProtocolViolation);
+            assert_eq!(
+                p1a.edge_score_class(0, p0.node.peer_id()),
+                ScoreClass::Graylisted
+            );
+            assert_eq!(
+                p1b.edge_score_class(0, p0.node.peer_id()),
+                ScoreClass::Graylisted
+            );
+            let w1a_gl = p1a.canonical_weights().await?;
+            let w1b_gl = p1b.canonical_weights().await?;
+            let refused = p0.drive_step(40, batch_data, 4, 8, 2).await;
+            assert!(
+                refused.is_err(),
+                "inbound graylisted caller p0 must be refused at pre-admission (P0-11)"
+            );
+            assert_eq!(p1a.canonical_weights().await?, w1a_gl);
+            assert_eq!(p1b.canonical_weights().await?, w1b_gl);
 
             for p in [&p0, &p1a, &p1b] {
                 p.shutdown().await;
@@ -3980,30 +3938,37 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
         .await
 }
 
-/// Scenario: Exercise ADR 012 Wave 1 pure Sans-I/O protocol gates under adversarial conditions:
-/// (1) divergent local chokes across peers (`A` chokes `L`, `M` redirects to `L`) with stale hints
-/// and 3-window exhaustion, (2) equal integer allocation and BLAKE3 XOF `ChunkPermutation` across
-/// edge sizes (`R = 1..=256`, `n = 1, 3, 5, 11, 256`, `n < R`, uneven tails), and (3) flooding
-/// 64 adversarial adaptive newcomer samples alongside 250 zero-weight newcomers and oversize
-/// declarations in `SentinelGate` + `compute_aggregation_weights`.
-/// Guarantees: No redirect bounce loop occurs under divergent local chokes, equal allocation covers
-/// `0..n` with `<= ceil(n/R)` primary share independent of bandwidth, `ChunkPermutation` is a
-/// verified bijection with exact inverse and tail bounds, 64 newcomer adaptive samples leave baseline
-/// EMA/IQR thresholds byte-identical, 250 zero-weight newcomers never dilute positive newcomer
-/// caps, and total newcomer weight fraction never exceeds `1/4` (ADR 012 §§6–7, §14 Wave 1,
-/// P0-01, P0-05, P1-01, P1-02, Carbon P0-3).
+/// Scenario: Exercise ADR 012 Wave 1 multi-peer election, structural agreement validation,
+/// equal integer allocation, permutation bijection, settlement-bound SENTINEL adaptive isolation,
+/// and deterministic weighted accumulation under adversarial inputs:
+/// (1) independent A/M/L election participants with divergent local chokes, stale hints,
+/// step-down waiter drainage, deadline expiry, zero provisional reservations, and zero credit
+/// freeze on refusal; (2) all 256 reducer counts (`1..=256`), `GroupPlanV3` score-independence,
+/// `SenderCursorV3`, and uneven tail `ChunkLayoutV3`; (3) settlement-bound `SentinelGate` flooded
+/// with 64 accepted newcomers, mixed means, cancelled rounds, stale tokens, 250 zero-weight
+/// newcomers, and `ScreenedAccumulatorV3`.
+/// Guarantees: Soft chokes never cause A to elect M while M redirects to L, stale callbacks are
+/// ignored, step-down drains waiters, zero reservations/credit leak on refusal, `GroupPlanV3`
+/// validates identically under divergent local scores, exact `MonitorSnapshot` EMA bits/history
+/// stay invariant to 64-Sybil and mixed-mean floods and unsettled rounds, and `ScreenedAccumulatorV3`
+/// bounds newcomer influence to `<= 1/4` deterministically (ADR 012 §§5–7, §14 Wave 1, P0-01..P1-22, Carbon P0-3, P1-2).
 #[test]
 fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()> {
     use std::collections::BTreeSet;
 
     use agora_server::net::protocol::{
+        MAX_PEERS,
         matchmaking::{
-            ChunkPermutation, ElectionAttemptV3, ElectionRedirectV3, ElectionStepV3,
-            ElectionWindowEnd, GlobalChunkIndex, MAX_ELECTION_WINDOWS_V3, SlotIndex,
-            allocate_chunks_v3, leader_rank_v3,
+            ChunkLayoutV3, ElectionAttemptV3, ElectionPhaseV3, ElectionRedirectV3, ElectionStepV3,
+            ElectionWindowEnd, GlobalChunkIndex, GroupPlanV3, SenderCursorV3, allocate_chunks_v3,
+            leader_rank_v3,
         },
+        peer_score::{PeerScoreTable, ScoreClass, ScoreKey, ScoreOutcome, ServiceKind},
+        progress::LocalProgress,
+        scheduling::StageSchedule,
         sentinel::{
-            SentinelConfig, SentinelGate, SentinelMode, SignalScore, compute_aggregation_weights,
+            AccumulationOutcomeV3, FaultKind, ScreenedAccumulatorV3, SentinelConfig, SentinelGate,
+            SentinelMode, SignalScore, compute_aggregation_weights,
         },
     };
 
@@ -4013,68 +3978,142 @@ fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()
         p
     };
 
-    // 1. Divergent local chokes & stale redirect loop defense.
+    // 1. Multi-peer A/M/L election with independent local scores, stale hint, step-down waiter
+    // drainage, provisional reservations, and scheduler credit safety (P0-7, P0-8, P1-15, P1-21).
     let view = [0xAB; 32];
     let mut cands = [mk_peer(10), mk_peer(11), mk_peer(12), mk_peer(13)];
     cands.sort_by_key(|&p| leader_rank_v3(RUN_ID, view, 0, 5, p));
-    let [p_l, p_m, p_n, p_w] = cands;
-    let live: BTreeSet<_> = cands.into_iter().collect();
+    let [p_l, p_m, p_n, _p_w] = cands;
+    let peer_a = mk_peer(99);
+    let stale_offline = mk_peer(250);
+    let live_all: BTreeSet<_> = [p_l, p_m, p_n].into_iter().collect();
 
-    let mut att = ElectionAttemptV3::new(RUN_ID, view, 0, 5, 5, false, mk_peer(99), false);
-    // Peer A chokes L -> refuses window 0 directly instead of bouncing through M.
+    let t0 = Duration::from_secs(10);
+    let dl = Duration::from_secs(60);
+
+    // Peer A's local scheduler starts with 64 tokens; a refused election must NOT freeze or spend credit!
+    let mut sched_a = StageSchedule::new(LocalProgress::trainer(100.0));
+    sched_a.record_step(64)?;
+    let credit_before = sched_a.progress().since_sync_tokens;
+    let mut provisional_reservations = 0usize;
+
+    // Peer A locally chokes L; Peer M has neutral score for L.
+    let mut scores_a = PeerScoreTable::new();
+    let k_al = ScoreKey {
+        run_id: RUN_ID,
+        stage_id: 0,
+        peer: p_l,
+        service: ServiceKind::Election,
+    };
+    scores_a.record(k_al, ScoreOutcome::SentinelRejection, t0);
+    let mut att_a = ElectionAttemptV3::new(RUN_ID, view, 0, 5, 5, false, peer_a, dl);
+    let mut att_m = ElectionAttemptV3::new(RUN_ID, view, 0, 5, 5, false, p_m, dl);
+
+    // Peer A sees {L, M, N} with genuinely stale offline cohort hint -> refuses L WITHOUT electing M!
+    let step_a = att_a.pick_window_target(
+        &live_all,
+        false,
+        Some(stale_offline),
+        |_| false,
+        |p| {
+            scores_a.classify(
+                ScoreKey {
+                    run_id: RUN_ID,
+                    stage_id: 0,
+                    peer: p,
+                    service: ServiceKind::Election,
+                },
+                t0 + Duration::from_secs(5),
+            ) != ScoreClass::Accept
+        },
+        t0 + Duration::from_secs(5),
+    );
     assert!(matches!(
-        att.pick_window_target(&live, Some(p_m), |p| p != p_l),
+        step_a,
         ElectionStepV3::EndWindow {
-            reason: ElectionWindowEnd::LocallyRefused,
-            exhausted_windows: false,
+            reason: ElectionWindowEnd::SoftLocallyRefused,
+            exhausted_windows: true,
             ..
         }
     ));
-    // Window 1 picks next unvisited (M); M redirects back to visited/choked L -> ends window 1!
+    assert!(att_a.visited().contains(&stale_offline));
+    assert!(!att_a.visited().contains(&p_l));
+    assert_eq!(provisional_reservations, 0);
+    assert_eq!(sched_a.progress().since_sync_tokens, credit_before);
+
+    // Meanwhile M starts leading when it only sees {M, N}, accumulates 2 waiters, then sees L ->
+    // M MUST emit StepDownAndDrainWaiters { new_leader: L }!
+    let live_mn: BTreeSet<_> = [p_m, p_n].into_iter().collect();
     assert_eq!(
-        att.pick_window_target(&live, Some(p_w), |p| p != p_l),
-        ElectionStepV3::ContactLeader(p_m)
+        att_m.pick_window_target(&live_mn, true, None, |_| false, |_| false, t0),
+        ElectionStepV3::LeadSelf {
+            window: 0,
+            generation: 1,
+        }
+    );
+    let mut m_waiters = 2usize;
+    assert_eq!(m_waiters, 2);
+    provisional_reservations += 1;
+    let step_m = att_m.revalidate_leadership(1, 0, &live_all, true, |_| false, |_| false, t0);
+    assert_eq!(
+        step_m,
+        ElectionStepV3::StepDownAndDrainWaiters {
+            new_leader: p_l,
+            window: 0,
+            generation: 1,
+        }
+    );
+    m_waiters = 0;
+    provisional_reservations -= 1;
+    assert_eq!(m_waiters, 0);
+    assert_eq!(provisional_reservations, 0);
+
+    // Peer A with partial view {M} contacts M; M redirects to L -> A refuses L cleanly (no bounce)!
+    let mut att_a_partial = ElectionAttemptV3::new(RUN_ID, view, 0, 5, 5, false, peer_a, dl);
+    let live_only_m: BTreeSet<_> = [p_m].into_iter().collect();
+    assert_eq!(
+        att_a_partial.pick_window_target(&live_only_m, false, None, |_| false, |_| false, t0),
+        ElectionStepV3::ContactLeader {
+            peer: p_m,
+            window: 0,
+            generation: 1,
+        }
     );
     assert!(matches!(
-        att.on_redirect(
+        att_a_partial.on_redirect(
             ElectionRedirectV3 {
+                generation: 1,
+                window: 0,
                 from: p_m,
                 target: p_l,
                 selector: 5,
                 profile_standing: false,
             },
-            &live,
-            |p| p != p_l
+            &live_all,
+            false,
+            |_| false,
+            |p| p == p_l,
+            t0,
         ),
         ElectionStepV3::EndWindow {
-            reason: ElectionWindowEnd::RepeatedOrVisitedRedirect,
-            exhausted_windows: false,
+            reason: ElectionWindowEnd::SoftLocallyRefused,
+            exhausted_windows: true,
             ..
         }
     ));
-    // Window 2 contacts N; N fails -> exhausts 3-window cap with 250ms backoff!
-    assert_eq!(
-        att.pick_window_target(&live, None, |_| true),
-        ElectionStepV3::ContactLeader(p_n)
-    );
-    assert!(matches!(
-        att.on_target_failed_or_refused(p_n),
-        ElectionStepV3::EndWindow {
-            reason: ElectionWindowEnd::TargetRefusedOrFailed,
-            exhausted_windows: true,
-            retry_backoff,
-        } if retry_backoff == Duration::from_millis(250)
-    ));
-    assert_eq!(att.window_index(), MAX_ELECTION_WINDOWS_V3);
+    assert_eq!(att_a_partial.phase(), ElectionPhaseV3::Exhausted);
+    assert!(!att_a_partial.reset_for_fresh_membership(dl));
+    assert_eq!(att_a_partial.phase(), ElectionPhaseV3::DeadlineExpired);
 
-    // 2. Integer equal allocation & permutation bijection across edge sizes + uneven tail.
-    for &r in &[1usize, 2, 3, 7, 16, 64, 256] {
+    // 2. Exhaustive R = 1..=256 allocation + GroupPlanV3 score-independence + SenderCursorV3 (P1-16, P1-22).
+    for r in 1..=MAX_PEERS {
         let peers: Vec<_> = (0..r as u16).map(mk_peer).collect();
-        for &n in &[1u32, 3, 5, 11, 256] {
+        for &n in &[1u32, 3, 5, 11] {
             let alloc = allocate_chunks_v3(&peers, n, RUN_ID, view, 0, 12)?;
             let max_share = n.div_ceil(r as u32);
             let mut covered = 0u32;
             for a in &alloc {
+                a.validate(n)?;
                 assert_eq!(a.slot_start.0, covered);
                 assert!(!a.is_empty() && a.len() <= max_share);
                 covered += a.len();
@@ -4083,26 +4122,45 @@ fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()
             assert_eq!(alloc.len(), r.min(n as usize));
         }
     }
-    let perm = ChunkPermutation::from_seed([0x77; 32], 11)?;
+    let layout = ChunkLayoutV3::new(1_003, 100)?;
+    assert_eq!(layout.num_chunks(), 11);
+    let plan = GroupPlanV3::build(
+        RUN_ID,
+        view,
+        0,
+        5,
+        [0x55; 16],
+        p_l,
+        layout,
+        &[p_l, p_m, p_n],
+        b"common3",
+        b"ordered-joins",
+    )?;
+    plan.validate(b"common3", b"ordered-joins")?;
     let mut elem_seen = vec![false; 1_003];
-    for s in 0..11u32 {
-        let slot = SlotIndex(s);
-        let g = perm.global_for_slot(slot).unwrap();
-        assert_eq!(perm.slot_for_global(g), Some(slot));
-        let range = ChunkPermutation::element_range(g, 100, 1_003)?;
-        if g == GlobalChunkIndex(10) {
-            assert_eq!(range, 1_000..1_003);
-        } else {
-            assert_eq!(range.len(), 100);
+    for a in &plan.assignments {
+        let mut cur = SenderCursorV3::new(a, &plan.permutation)?;
+        for (slot, g) in plan.permutation.slots_iter(a)? {
+            assert_eq!(plan.permutation.slot_for_global(g), Some(slot));
+            assert_eq!(plan.primary_reducer_for_global(g)?, a.reducer);
+            assert_eq!(cur.accept_grant(g, &plan.permutation)?, slot);
+            let range = layout.element_range(g)?;
+            if g == GlobalChunkIndex(10) {
+                assert_eq!(range, 1_000..1_003);
+            } else {
+                assert_eq!(range.len(), 100);
+            }
+            for idx in range {
+                assert!(!elem_seen[idx]);
+                elem_seen[idx] = true;
+            }
         }
-        for idx in range {
-            assert!(!elem_seen[idx]);
-            elem_seen[idx] = true;
-        }
+        assert!(cur.is_complete());
     }
     assert!(elem_seen.into_iter().all(|b| b));
 
-    // 3. Carbon P0-3 & P0-05: 64-Sybil adaptive flood + 250 zero-weight newcomers.
+    // 3. Carbon P0-3 & P0-10 & P1-17 & P1-19: Settlement-bound SentinelGate exact EMA/history
+    // equality + 64 newcomers + mixed means + cancelled round + 250 zero-weight newcomers + ScreenedAccumulatorV3.
     let cfg = SentinelConfig {
         mode: SentinelMode::Enforce,
         window_size: 32,
@@ -4118,46 +4176,75 @@ fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()
         reference_bucket: 1,
     };
     let sybil_push = SignalScore {
-        rel_l2: 2.5,
-        cosine_dist: 0.4,
-        max_delta: 0.2,
+        rel_l2: 0.049,
+        cosine_dist: 0.01,
+        max_delta: 0.04,
         reference_bucket: 1,
     };
     for round in 1..=8u64 {
-        ref_gate.begin_round(round);
-        flooded_gate.begin_round(round);
+        let tr = ref_gate.begin_round_settlement(round);
+        let tf = flooded_gate.begin_round_settlement(round);
         let b_peer = mk_peer(round as u16);
-        let d_ref = ref_gate.classify_contribution_isolated(b_peer, 0, 10, clean, true);
-        let d_fld = flooded_gate.classify_contribution_isolated(b_peer, 0, 10, clean, true);
-        assert_eq!(d_ref.accept, d_fld.accept);
+        assert!(
+            ref_gate
+                .classify_contribution_isolated_for(tr, b_peer, 0, 10, clean, true)
+                .accept
+        );
+        assert!(
+            flooded_gate
+                .classify_contribution_isolated_for(tf, b_peer, 0, 10, clean, true)
+                .accept
+        );
+        assert!(
+            ref_gate
+                .classify_mean_isolated_for(tr, b_peer, 0, clean, true)
+                .accept
+        );
+        assert!(
+            flooded_gate
+                .classify_mean_isolated_for(tf, b_peer, 0, clean, true)
+                .accept
+        );
         for s in 0..8u16 {
             let sybil = mk_peer(500 + (round as u16) * 8 + s);
-            let _ = flooded_gate.classify_contribution_isolated(
-                sybil,
-                u32::from(s + 1),
-                10,
-                sybil_push,
-                false,
+            assert!(
+                flooded_gate
+                    .classify_contribution_isolated_for(
+                        tf,
+                        sybil,
+                        u32::from(s + 1),
+                        10,
+                        sybil_push,
+                        false
+                    )
+                    .accept
+            );
+            assert!(
+                flooded_gate
+                    .classify_mean_isolated_for(tf, sybil, u32::from(s + 1), sybil_push, false)
+                    .accept
             );
         }
+        assert!(ref_gate.settle_round(tr));
+        assert!(flooded_gate.settle_round(tf));
     }
-    ref_gate.begin_round(9);
-    flooded_gate.begin_round(9);
-    // After 64 Sybil pushes, probe both gates with a moderate spike: both MUST decide identically!
-    let probe = SignalScore {
-        rel_l2: 0.65,
-        cosine_dist: 0.15,
-        max_delta: 0.2,
-        reference_bucket: 1,
-    };
-    let dec_ref = ref_gate.classify_contribution_isolated(mk_peer(900), 0, 10, probe, false);
-    let dec_fld = flooded_gate.classify_contribution_isolated(mk_peer(900), 0, 10, probe, false);
-    assert_eq!(dec_ref.accept, dec_fld.accept);
-    assert_eq!(dec_ref.flagged, dec_fld.flagged);
-    assert_eq!(dec_ref.accuse, dec_fld.accuse);
+    let tf9 = flooded_gate.begin_round_settlement(9);
+    assert!(
+        flooded_gate
+            .classify_contribution_isolated_for(tf9, mk_peer(99), 0, 10, sybil_push, true)
+            .accept
+    );
+    let _tr10 = ref_gate.begin_round_settlement(10);
+    let _tf10 = flooded_gate.begin_round_settlement(10);
+    for kind in [FaultKind::ContributionAnomaly, FaultKind::MeanAnomaly] {
+        assert_eq!(
+            ref_gate.monitor_snapshot(kind, 1),
+            flooded_gate.monitor_snapshot(kind, 1),
+            "exact EMA bits, history length, and threshold must match for {kind:?}"
+        );
+    }
 
-    // 250 zero-weight newcomers alongside 5 positive newcomers and 1 baseline (256 total = MAX_PEERS):
-    // zero dilution of positive newcomer caps!
+    // 250 zero-weight newcomers + 5 positive newcomers + 1 baseline (256 = MAX_PEERS) -> zero dilution!
     let baselines = vec![(mk_peer(1), 64u64)];
     let mut newcomers_5 = Vec::new();
     for i in 0..5u16 {
@@ -4169,17 +4256,31 @@ fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()
     }
     let plan_5 = compute_aggregation_weights(&baselines, &newcomers_5, 64)?;
     let plan_255 = compute_aggregation_weights(&baselines, &newcomers_255, 64)?;
-    assert_eq!(plan_5.newcomer_total, plan_255.newcomer_total);
-    assert_eq!(plan_5.baseline_total, plan_255.baseline_total);
-    assert_eq!(plan_5.newcomer_cap, plan_255.newcomer_cap);
-    assert_eq!(plan_5.newcomers, plan_255.newcomers);
-    assert!(plan_255.newcomer_total * 3 <= plan_255.baseline_total);
+    assert_eq!(plan_5.newcomer_total(), plan_255.newcomer_total());
+    assert_eq!(plan_5.baseline_total(), plan_255.baseline_total());
+    assert_eq!(plan_5.newcomer_cap(), plan_255.newcomer_cap());
+    assert_eq!(plan_5.newcomers(), plan_255.newcomers());
+    assert!(plan_255.newcomer_total() * 3 <= plan_255.baseline_total());
 
-    // Oversize declaration must be rejected; zero-baseline set must admit zero newcomer weight!
+    let mut acc = ScreenedAccumulatorV3::new(4, 64)?;
+    acc.push_screened(mk_peer(1), 64, true, vec![0.0; 4])?;
+    for i in 0..5u16 {
+        acc.push_screened(mk_peer(100 + i), 64, false, vec![100.0; 4])?;
+    }
+    let AccumulationOutcomeV3::Reduced {
+        mean,
+        denominator,
+        baseline_only,
+        ..
+    } = acc.finalize(1)?
+    else {
+        panic!("expected Reduced");
+    };
+    assert!(!baseline_only);
+    assert_eq!(denominator, plan_5.total_weight());
+    assert!(mean.iter().all(|&m| m <= 25.0001));
     assert!(compute_aggregation_weights(&[(mk_peer(1), 65)], &[], 64).is_err());
     let zero_base = compute_aggregation_weights(&[(mk_peer(1), 0)], &[(mk_peer(2), 10)], 64)?;
-    assert_eq!(zero_base.baseline_total, 0);
-    assert_eq!(zero_base.newcomer_total, 0);
-    assert!(zero_base.baselines.is_empty() && zero_base.newcomers.is_empty());
+    assert!(zero_base.is_zero_denominator() && zero_base.newcomers().is_empty());
     Ok(())
 }

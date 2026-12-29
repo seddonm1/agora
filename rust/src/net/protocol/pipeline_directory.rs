@@ -442,6 +442,17 @@ impl PartialEq for PipelineDirectory {
 
 impl Eq for PipelineDirectory {}
 
+/// Result of ADR 012 §5 scored pipeline route selection separating the ranked candidate list
+/// from an optional same-class discretionary probe candidate (not yet stamped as tried until
+/// post-pin validation and actual dial begin — P1-12, P1-13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoredRoutePlan {
+    /// Ordered candidate routes (at most 2 `Partial`, plus at most 1 `Full` when `allow_full`).
+    pub candidates: Vec<PipelineFact>,
+    /// Peer substituted as a 1-in-8 discretionary probe (if any).
+    pub probe_peer: Option<PeerId>,
+}
+
 impl PipelineDirectory {
     /// Merges one verified directory fact without monotonic observation time (test helper).
     pub fn observe(&mut self, fact: PipelineFact) -> bool {
@@ -789,14 +800,20 @@ impl PipelineDirectory {
         candidates
     }
 
-    /// Returns route candidates filtered by ADR 012 §5 local [`PeerScoreTable`](super::peer_score::PeerScoreTable)
-    /// eligibility (excluding graylisted and choked peers, and optionally substituting one
-    /// non-graylisted post-cooldown choked peer within its own class every 8th discretionary
-    /// choice) while **strictly preserving** existing healthy ordering (`Partial` before `Full`,
-    /// fewer `active_calls`, descending `route_rank_hash`, ascending `peer` — never letting
-    /// positive local score stampede one peer ahead of `route_rank_hash`).
+    /// Computes ADR 012 §5 scored route candidates with class-preserving 1-in-8 discretionary
+    /// probing, failed-route rotation, and original class budgets (at most 2 `Partial`, at most
+    /// 1 `Full` when `allow_full`) WITHOUT stamping `last_probed` until the caller actually
+    /// validates the pin and dials (P1-12, P1-13, P1-14).
+    ///
+    /// - Healthy ordering (`Partial` before `Full`, fewer `active_calls`, descending
+    ///   `route_rank_hash`, ascending `peer`) is strictly preserved regardless of positive score.
+    /// - A probe ONLY substitutes an existing discretionary choice within its OWN class (never
+    ///   creating a `Partial` choice when no healthy `Partial` exists, and never adding a `Full`
+    ///   choice when `allow_full == false` or no healthy `Full` exists).
+    /// - Failed-route rotation is applied BEFORE truncation and probe substitution so a probe
+    ///   cannot be silently rotated off the truncated list.
     #[allow(clippy::too_many_arguments)]
-    pub fn route_candidates_scored(
+    pub fn route_candidates_scored_plan(
         &self,
         run_id: RunId,
         pipeline_digest: Digest,
@@ -812,8 +829,10 @@ impl PipelineDirectory {
         cooldowns: &RouteCooldownTable,
         now_mono: Duration,
         active_calls: impl Fn(&PeerId) -> usize,
+        allow_full: bool,
+        last_failed_route: Option<PeerId>,
         scores: &mut super::peer_score::PeerScoreTable,
-    ) -> Vec<PipelineFact> {
+    ) -> ScoredRoutePlan {
         use super::peer_score::{ScoreClass, ScoreKey, ServiceKind};
 
         let base = self.route_candidates(
@@ -833,7 +852,8 @@ impl PipelineDirectory {
             active_calls,
         );
 
-        let mut accepted = Vec::with_capacity(base.len());
+        let mut accepted_partial: Vec<PipelineFact> = Vec::new();
+        let mut accepted_full: Vec<PipelineFact> = Vec::new();
         let mut choked_partial: Vec<PipelineFact> = Vec::new();
         let mut choked_full: Vec<PipelineFact> = Vec::new();
 
@@ -844,49 +864,141 @@ impl PipelineDirectory {
                 peer: fact.record.peer,
                 service: ServiceKind::PipelineEdge,
             };
-            match scores.classify(key, now_mono) {
-                ScoreClass::Accept => accepted.push(fact),
-                ScoreClass::Choked => match fact.record.role {
-                    ContactRole::Partial(_) => choked_partial.push(fact),
-                    ContactRole::Full => choked_full.push(fact),
-                    ContactRole::Observer => {}
-                },
-                ScoreClass::Graylisted => {}
+            match (fact.record.role, scores.classify(key, now_mono)) {
+                (ContactRole::Partial(_), ScoreClass::Accept) => accepted_partial.push(fact),
+                (ContactRole::Full, ScoreClass::Accept) if allow_full => accepted_full.push(fact),
+                (ContactRole::Partial(_), ScoreClass::Choked) => choked_partial.push(fact),
+                (ContactRole::Full, ScoreClass::Choked) if allow_full => choked_full.push(fact),
+                _ => {}
             }
         }
 
-        // ADR 012 §5: Offer at most one post-cooldown choked probe within its own class
-        // every 8th discretionary call; prefer probing within the Partial class if any choked
-        // Partial exists, otherwise within the Full class.
-        let (probe_pool, is_partial_probe) = if !choked_partial.is_empty() {
-            (&choked_partial, true)
-        } else {
-            (&choked_full, false)
+        // Rotate last failed peer to the back of its own role class BEFORE truncation (P1-24, P1-13).
+        let rotate_last_failed = |list: &mut Vec<PipelineFact>| {
+            if let Some(prev_bad) = last_failed_route
+                && list.len() > 1
+                && let Some(pos) = list.iter().position(|f| f.record.peer == prev_bad)
+            {
+                let item = list.remove(pos);
+                list.push(item);
+            }
         };
-        let probe_ids: Vec<PeerId> = probe_pool.iter().map(|f| f.record.peer).collect();
-        if let Some(probe_peer) = scores.select_discretionary_probe(
-            run_id,
-            target_stage,
-            ServiceKind::PipelineEdge,
-            &probe_ids,
-            now_mono,
-        ) && let Some(probe_fact) = probe_pool
-            .iter()
-            .find(|f| f.record.peer == probe_peer)
-            .cloned()
-        {
-            if is_partial_probe {
-                accepted.insert(0, probe_fact);
-            } else {
-                // Insert at the start of the Full fallback class (after all Partial candidates).
-                let full_pos = accepted
+        rotate_last_failed(&mut accepted_partial);
+        rotate_last_failed(&mut accepted_full);
+
+        // Enforce original ADR 008 class budgets BEFORE probe substitution.
+        accepted_partial.truncate(2);
+        accepted_full.truncate(1);
+
+        // Substitute at most ONE probe inside an active discretionary class ONLY when that class
+        // already has an eligible choice to replace (P1-12).
+        let mut probe_peer = None;
+        if !accepted_partial.is_empty() {
+            if scores.advance_discretionary_choice(run_id, target_stage, ServiceKind::PipelineEdge)
+            {
+                let probe_ids: Vec<PeerId> = choked_partial.iter().map(|f| f.record.peer).collect();
+                if let Some(chosen) = scores.pick_probe_candidate(
+                    run_id,
+                    target_stage,
+                    ServiceKind::PipelineEdge,
+                    &probe_ids,
+                    now_mono,
+                ) && let Some(probe_fact) = choked_partial
                     .iter()
-                    .position(|f| !matches!(f.record.role, ContactRole::Partial(_)))
-                    .unwrap_or(accepted.len());
-                accepted.insert(full_pos, probe_fact);
+                    .find(|f| f.record.peer == chosen)
+                    .cloned()
+                {
+                    // Replace the trailing Partial slot and try the probe first within Partial class
+                    // while preserving the exact class count (`accepted_partial.len()` unchanged!).
+                    accepted_partial.pop();
+                    accepted_partial.insert(0, probe_fact);
+                    probe_peer = Some(chosen);
+                }
+            }
+        } else if allow_full
+            && !accepted_full.is_empty()
+            && scores.advance_discretionary_choice(run_id, target_stage, ServiceKind::PipelineEdge)
+        {
+            let probe_ids: Vec<PeerId> = choked_full.iter().map(|f| f.record.peer).collect();
+            if let Some(chosen) = scores.pick_probe_candidate(
+                run_id,
+                target_stage,
+                ServiceKind::PipelineEdge,
+                &probe_ids,
+                now_mono,
+            ) && let Some(probe_fact) = choked_full
+                .iter()
+                .find(|f| f.record.peer == chosen)
+                .cloned()
+            {
+                accepted_full[0] = probe_fact;
+                probe_peer = Some(chosen);
             }
         }
-        accepted
+
+        let mut candidates = Vec::with_capacity(accepted_partial.len() + accepted_full.len());
+        candidates.extend(accepted_partial);
+        candidates.extend(accepted_full);
+        ScoredRoutePlan {
+            candidates,
+            probe_peer,
+        }
+    }
+
+    /// Convenience wrapper around [`Self::route_candidates_scored_plan`] with `allow_full = true`
+    /// and immediate `mark_tried` on any selected probe (useful for standalone protocol callers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_candidates_scored(
+        &self,
+        run_id: RunId,
+        pipeline_digest: Digest,
+        stage_count: u16,
+        limits: RoundLimits,
+        target_stage: StageId,
+        self_peer: PeerId,
+        attempt_bytes: &[u8],
+        now_unix_us: u64,
+        now_mono_us: Option<u64>,
+        is_banned: impl Fn(&PeerId) -> bool,
+        excluded: &BTreeSet<PeerId>,
+        cooldowns: &RouteCooldownTable,
+        now_mono: Duration,
+        active_calls: impl Fn(&PeerId) -> usize,
+        scores: &mut super::peer_score::PeerScoreTable,
+    ) -> Vec<PipelineFact> {
+        use super::peer_score::{ScoreKey, ServiceKind};
+
+        let plan = self.route_candidates_scored_plan(
+            run_id,
+            pipeline_digest,
+            stage_count,
+            limits,
+            target_stage,
+            self_peer,
+            attempt_bytes,
+            now_unix_us,
+            now_mono_us,
+            is_banned,
+            excluded,
+            cooldowns,
+            now_mono,
+            active_calls,
+            true,
+            None,
+            scores,
+        );
+        if let Some(peer) = plan.probe_peer {
+            scores.mark_tried(
+                ScoreKey {
+                    run_id,
+                    stage_id: target_stage,
+                    peer,
+                    service: ServiceKind::PipelineEdge,
+                },
+                now_mono,
+            );
+        }
+        plan.candidates
     }
 
     /// Returns `true` if any healthy `Partial(0)` peer is currently fresh and online for the run.
@@ -1572,7 +1684,8 @@ mod tests {
             "neutral peer 2 must still outrank high-good peer 1 when route_rank_hash selects it"
         );
 
-        // 8th discretionary call probes choked peer 3 within the Partial class (never graylisted peer 4)!
+        // 8th discretionary call substitutes choked peer 3 IN-PLACE within Partial class
+        // (preserving exact 2-Partial + 1-Full class budgets, never graylisted peer 4)!
         let probe_res = dir.route_candidates_scored(
             [0x11; 32],
             [0x22; 32],
@@ -1590,8 +1703,139 @@ mod tests {
             |_| 0,
             &mut scores,
         );
+        assert_eq!(
+            probe_res.len(),
+            3,
+            "class budgets (2 Partial + 1 Full) preserved"
+        );
         assert_eq!(probe_res[0].record.peer[0], 3);
+        assert_eq!(probe_res[2].record.peer[0], 9);
         assert!(!probe_res.iter().any(|f| f.record.peer[0] == 4));
+
+        // P1-12 edge case A: Healthy Full + choked Partial ONLY -> must NOT create a Partial
+        // choice where no healthy Partial exists!
+        let mut dir_full_only = PipelineDirectory::default();
+        dir_full_only.observe_at(make_rec(3, ContactRole::Partial(1)), Some(100));
+        dir_full_only.observe_at(make_rec(9, ContactRole::Full), Some(100));
+        let mut s2 = PeerScoreTable::new();
+        s2.record(
+            ScoreKey {
+                run_id: [0x11; 32],
+                stage_id: 1,
+                peer: [3; 32],
+                service: ServiceKind::PipelineEdge,
+            },
+            ScoreOutcome::SentinelRejection,
+            t0,
+        );
+        for c in 1..=8u64 {
+            let plan = dir_full_only.route_candidates_scored_plan(
+                [0x11; 32],
+                [0x22; 32],
+                2,
+                limits,
+                1,
+                [0xFF; 32],
+                &c.to_le_bytes(),
+                150,
+                Some(150),
+                |_| false,
+                &excluded,
+                &cooldowns,
+                now,
+                |_| 0,
+                true,
+                None,
+                &mut s2,
+            );
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].record.peer[0], 9);
+            assert_eq!(plan.probe_peer, None);
+        }
+
+        // P1-12 edge case B: Healthy Partial + choked Full ONLY -> must NOT add a Full probe!
+        let mut dir_part_only = PipelineDirectory::default();
+        dir_part_only.observe_at(make_rec(1, ContactRole::Partial(1)), Some(100));
+        dir_part_only.observe_at(make_rec(9, ContactRole::Full), Some(100));
+        let mut s3 = PeerScoreTable::new();
+        s3.record(
+            ScoreKey {
+                run_id: [0x11; 32],
+                stage_id: 1,
+                peer: [9; 32],
+                service: ServiceKind::PipelineEdge,
+            },
+            ScoreOutcome::SentinelRejection,
+            t0,
+        );
+        for c in 1..=8u64 {
+            let plan = dir_part_only.route_candidates_scored_plan(
+                [0x11; 32],
+                [0x22; 32],
+                2,
+                limits,
+                1,
+                [0xFF; 32],
+                &c.to_le_bytes(),
+                150,
+                Some(150),
+                |_| false,
+                &excluded,
+                &cooldowns,
+                now,
+                |_| 0,
+                true,
+                None,
+                &mut s3,
+            );
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].record.peer[0], 1);
+            assert_eq!(plan.probe_peer, None);
+        }
+
+        // P1-13: `route_candidates_scored_plan` defers `last_probed` until caller calls `mark_tried`!
+        let mut dir_probe = PipelineDirectory::default();
+        dir_probe.observe_at(make_rec(1, ContactRole::Partial(1)), Some(100));
+        dir_probe.observe_at(make_rec(3, ContactRole::Partial(1)), Some(100));
+        let mut s4 = PeerScoreTable::new();
+        let k3 = ScoreKey {
+            run_id: [0x11; 32],
+            stage_id: 1,
+            peer: [3; 32],
+            service: ServiceKind::PipelineEdge,
+        };
+        s4.record(k3, ScoreOutcome::SentinelRejection, t0);
+        for c in 1..=8u64 {
+            let plan = dir_probe.route_candidates_scored_plan(
+                [0x11; 32],
+                [0x22; 32],
+                2,
+                limits,
+                1,
+                [0xFF; 32],
+                &c.to_le_bytes(),
+                150,
+                Some(150),
+                |_| false,
+                &excluded,
+                &cooldowns,
+                now,
+                |_| 0,
+                false,
+                Some([3; 32]),
+                &mut s4,
+            );
+            if c == 8 {
+                assert_eq!(plan.probe_peer, Some([3; 32]));
+                assert_eq!(plan.candidates.len(), 1);
+                assert_eq!(plan.candidates[0].record.peer[0], 3);
+                assert_eq!(
+                    s4.entry_at(k3, now).unwrap().last_probed,
+                    None,
+                    "last_probed must stay None until transport actually dials"
+                );
+            }
+        }
         Ok(())
     }
 }

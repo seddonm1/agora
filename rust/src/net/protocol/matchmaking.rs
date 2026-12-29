@@ -668,6 +668,32 @@ pub struct SlotAssignment {
 }
 
 impl SlotAssignment {
+    /// Constructs a validated non-empty half-open slot range `[slot_start, slot_end)`.
+    pub fn new(reducer: PeerId, slot_start: SlotIndex, slot_end: SlotIndex) -> Result<Self> {
+        ensure!(
+            slot_start.0 < slot_end.0,
+            "slot assignment must be non-empty ({}..{})",
+            slot_start.0,
+            slot_end.0
+        );
+        Ok(Self {
+            reducer,
+            slot_start,
+            slot_end,
+        })
+    }
+
+    /// Validates that `slot_start < slot_end <= num_chunks`.
+    pub fn validate(&self, num_chunks: u32) -> Result<()> {
+        ensure!(
+            self.slot_start.0 < self.slot_end.0 && self.slot_end.0 <= num_chunks,
+            "slot assignment [{}..{}) invalid for {num_chunks} chunks",
+            self.slot_start.0,
+            self.slot_end.0
+        );
+        Ok(())
+    }
+
     /// Number of assigned slots (`slot_end - slot_start`).
     #[inline]
     pub fn len(&self) -> u32 {
@@ -678,6 +704,78 @@ impl SlotAssignment {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.slot_end.0 <= self.slot_start.0
+    }
+}
+
+/// Validated `agora/sparta/3` chunk layout binding partition dimensions to chunk count `n`
+/// (`1 <= n <= MAX_V3_CHUNKS`, `1 <= chunk_elems <= MAX_V3_CHUNK_ELEMS`) (ADR 012 §§6.2–6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkLayoutV3 {
+    partition_elems: u64,
+    chunk_elems: u64,
+    num_chunks: u32,
+}
+
+impl ChunkLayoutV3 {
+    /// Validates `(partition_elems, chunk_elems)` and derives `n = ceil(partition_elems / chunk_elems)`.
+    pub fn new(partition_elems: u64, chunk_elems: u64) -> Result<Self> {
+        ensure!(partition_elems > 0, "partition_elems must be > 0");
+        ensure!(
+            (1..=MAX_V3_CHUNK_ELEMS).contains(&chunk_elems),
+            "chunk_elems {chunk_elems} out of range 1..={MAX_V3_CHUNK_ELEMS}"
+        );
+        let n_u64 = partition_elems.div_ceil(chunk_elems);
+        ensure!(
+            (1..=u64::from(MAX_V3_CHUNKS)).contains(&n_u64),
+            "derived chunk count {n_u64} out of range 1..={MAX_V3_CHUNKS}"
+        );
+        let num_chunks = u32::try_from(n_u64).context("chunk count conversion overflow")?;
+        Ok(Self {
+            partition_elems,
+            chunk_elems,
+            num_chunks,
+        })
+    }
+
+    /// Total scalar elements in the selected tensor partition.
+    #[inline]
+    pub const fn partition_elems(&self) -> u64 {
+        self.partition_elems
+    }
+
+    /// Maximum scalar elements per chunk (`1..=MAX_V3_CHUNK_ELEMS`).
+    #[inline]
+    pub const fn chunk_elems(&self) -> u64 {
+        self.chunk_elems
+    }
+
+    /// Exact derived number of chunks `n` (`1..=MAX_V3_CHUNKS`).
+    #[inline]
+    pub const fn num_chunks(&self) -> u32 {
+        self.num_chunks
+    }
+
+    /// Checked canonical element range `[lo, hi)` for `global` chunk (`global.0 < num_chunks`).
+    pub fn element_range(&self, global: GlobalChunkIndex) -> Result<Range<usize>> {
+        ensure!(
+            global.0 < self.num_chunks,
+            "global chunk {} out of layout bounds {}",
+            global.0,
+            self.num_chunks
+        );
+        let lo = u64::from(global.0)
+            .checked_mul(self.chunk_elems)
+            .context("global chunk offset overflow")?;
+        ensure!(
+            lo < self.partition_elems,
+            "global chunk {} offset {lo} >= partition_elems {}",
+            global.0,
+            self.partition_elems
+        );
+        let hi = lo
+            .checked_add(self.chunk_elems)
+            .map_or(self.partition_elems, |end| end.min(self.partition_elems));
+        Ok(usize::try_from(lo)?..usize::try_from(hi)?)
     }
 }
 
@@ -713,7 +811,11 @@ pub const ELECTION_BACKOFF_CAP_MS: u64 = 5_000;
 /// Redirect hint returned by a contacted peer during an `agora/sparta/3` election window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElectionRedirectV3 {
-    /// Peer that issued the redirect.
+    /// Attempt generation captured when the leader contact began.
+    pub generation: u64,
+    /// Zero-based window index captured when the leader contact began.
+    pub window: u8,
+    /// Authenticated peer that issued the redirect (must match the active contacted target).
     pub from: PeerId,
     /// Suggested better-ranked leader candidate.
     pub target: PeerId,
@@ -723,7 +825,36 @@ pub struct ElectionRedirectV3 {
     pub profile_standing: bool,
 }
 
-/// Terminal reason an `agora/sparta/3` election window closed without agreement.
+/// Active phase of [`ElectionAttemptV3`] preventing stale or out-of-phase callbacks (ADR 012 §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElectionPhaseV3 {
+    /// Ready to pick a leader target for the current window.
+    Idle,
+    /// Waiting on a contacted remote leader candidate in `(generation, window)`.
+    AwaitingLeader {
+        /// Contacted peer identity.
+        target: PeerId,
+        /// Active window index (`0..MAX_ELECTION_WINDOWS_V3`).
+        window: u8,
+        /// Active fresh-membership attempt generation.
+        generation: u64,
+    },
+    /// Acting as leader for `(generation, window)` and collecting joins.
+    LeadingSelf {
+        /// Active window index (`0..MAX_ELECTION_WINDOWS_V3`).
+        window: u8,
+        /// Active fresh-membership attempt generation.
+        generation: u64,
+    },
+    /// All windows spent (or attempt soft-refused); requires fresh-membership reset after backoff.
+    Exhausted,
+    /// Terminated by a hard safety veto (banned/invalid/incompatible top leader).
+    HardVetoed,
+    /// Terminated because the absolute election deadline elapsed.
+    DeadlineExpired,
+}
+
+/// Terminal reason an `agora/sparta/3` election window or attempt closed without agreement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElectionWindowEnd {
     /// No eligible live baseline candidates remain unvisited.
@@ -732,42 +863,72 @@ pub enum ElectionWindowEnd {
     RepeatedOrVisitedRedirect,
     /// Redirect target did not strictly improve `leader_rank_v3` over the sender.
     NonImprovingRedirect,
-    /// Redirect target is not a live eligible baseline or is locally unsafe (choked/graylisted).
+    /// Redirect target is not a live eligible baseline or is hard-unsafe.
     IneligibleOrUnsafeRedirect,
     /// Redirect selector or profile did not match this election attempt.
     RedirectContextMismatch,
-    /// The common rank-minimum candidate is locally unsafe (choked/graylisted); refusing
-    /// without silently electing a worse peer prevents cross-peer redirect bounce loops.
-    LocallyRefused,
+    /// The common rank-minimum candidate is soft-choked locally: refusing the attempt without
+    /// inserting it into `visited` prevents electing a worse peer `M` while `M` redirects to `L`.
+    SoftLocallyRefused,
+    /// Hard safety veto (e.g., banned or incompatible rank-minimum leader) terminates the attempt.
+    HardSafetyVeto,
     /// The contacted candidate failed or refused this window.
     TargetRefusedOrFailed,
+    /// The absolute election deadline expired.
+    DeadlineExpired,
+    /// Self lost baseline eligibility before sealing.
+    SelfIneligible,
 }
 
 /// Next action emitted by [`ElectionAttemptV3`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElectionStepV3 {
-    /// Contact `peer` as the candidate leader for this window.
-    ContactLeader(PeerId),
-    /// Act as leader for this window (self is the rank-minimum eligible baseline).
-    LeadSelf,
-    /// End the current window without bouncing; retry next window or back off if windows exhausted.
+    /// Contact `peer` as the candidate leader for `(generation, window)`.
+    ContactLeader {
+        /// Leader candidate to contact.
+        peer: PeerId,
+        /// Active window index.
+        window: u8,
+        /// Active attempt generation.
+        generation: u64,
+    },
+    /// Act as leader for `(generation, window)`.
+    LeadSelf {
+        /// Active window index.
+        window: u8,
+        /// Active attempt generation.
+        generation: u64,
+    },
+    /// Step down from `LeadingSelf`, drain all queued waiters, and contact `new_leader`.
+    StepDownAndDrainWaiters {
+        /// Strictly better-ranked eligible leader observed while leading.
+        new_leader: PeerId,
+        /// Active window index.
+        window: u8,
+        /// Active attempt generation.
+        generation: u64,
+    },
+    /// End the current window without bouncing; retry next window or back off if exhausted.
     EndWindow {
-        /// Reason the window ended.
+        /// Reason the window/attempt ended.
         reason: ElectionWindowEnd,
-        /// `true` if all [`MAX_ELECTION_WINDOWS_V3`] windows have been spent and caller must
-        /// wait `retry_backoff` before refreshing membership.
+        /// `true` if caller must stop trying windows in this attempt and wait `retry_backoff`
+        /// before calling [`ElectionAttemptV3::reset_for_fresh_membership`].
         exhausted_windows: bool,
         /// Exponential backoff duration (`250 ms` base, capped at `5 s`) for fresh membership retry.
         retry_backoff: Duration,
     },
+    /// Stale or out-of-phase callback (wrong generation, window, or sender) ignored without mutation.
+    IgnoredStale,
 }
 
 /// Pure Sans-I/O `agora/sparta/3` election state machine enforcing one unified rank across
 /// leader choice, cohort hints, redirects, and local step-down (ADR 012 §6.1).
 ///
-/// Guarantees that a transient local choke on `L` cannot make peer `A` elect `M` while `M`
-/// redirects to `L`, remembers all visited/redirected-from/failed/refused/hinted keys per
-/// attempt, caps each attempt at 3 windows, and computes 250 ms..=5 s exponential backoff.
+/// Enforces explicit attempt phases, `(generation, window, target)` callback binding, dynamic
+/// self-eligibility revalidation, absolute deadline enforcement, step-down waiter drainage,
+/// and strict separation between hard safety vetoes, soft local chokes (never removing a
+/// candidate from common rank to elect a worse peer), and real contact failures.
 #[derive(Clone, Debug)]
 pub struct ElectionAttemptV3 {
     run_id: RunId,
@@ -777,15 +938,17 @@ pub struct ElectionAttemptV3 {
     selector: u64,
     profile_standing: bool,
     self_peer: PeerId,
-    self_eligible_baseline: bool,
+    attempt_deadline: Duration,
     window_index: u8,
+    generation: u64,
     retry_count: u32,
+    phase: ElectionPhaseV3,
     visited: BTreeSet<PeerId>,
-    current_target: Option<PeerId>,
 }
 
 impl ElectionAttemptV3 {
-    /// Creates a new unified election attempt bound to `(run_id, view_digest, stage_id, round, selector, profile)`.
+    /// Creates a new unified election attempt bound to `(run_id, view_digest, stage_id, round,
+    /// selector, profile, attempt_deadline)`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_id: RunId,
@@ -795,7 +958,7 @@ impl ElectionAttemptV3 {
         selector: u64,
         profile_standing: bool,
         self_peer: PeerId,
-        self_eligible_baseline: bool,
+        attempt_deadline: Duration,
     ) -> Self {
         Self {
             run_id,
@@ -805,11 +968,12 @@ impl ElectionAttemptV3 {
             selector,
             profile_standing,
             self_peer,
-            self_eligible_baseline,
+            attempt_deadline,
             window_index: 0,
+            generation: 1,
             retry_count: 0,
+            phase: ElectionPhaseV3::Idle,
             visited: BTreeSet::new(),
-            current_target: None,
         }
     }
 
@@ -822,19 +986,31 @@ impl ElectionAttemptV3 {
         Duration::from_millis(ms)
     }
 
-    /// Current 0-based window index (`0..MAX_ELECTION_WINDOWS_V3`).
+    /// Current election phase.
     #[inline]
-    pub fn window_index(&self) -> u8 {
+    pub const fn phase(&self) -> ElectionPhaseV3 {
+        self.phase
+    }
+
+    /// Active attempt generation (incremented on [`Self::reset_for_fresh_membership`]).
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Current 0-based window index (`0..=MAX_ELECTION_WINDOWS_V3`).
+    #[inline]
+    pub const fn window_index(&self) -> u8 {
         self.window_index
     }
 
     /// Number of fresh-membership retry cycles started so far.
     #[inline]
-    pub fn retry_count(&self) -> u32 {
+    pub const fn retry_count(&self) -> u32 {
         self.retry_count
     }
 
-    /// Keys already visited, failed, refused, redirected-from, or hinted in this attempt.
+    /// Keys already failed, refused, redirected-from, or stale-hinted in this attempt.
     #[inline]
     pub fn visited(&self) -> &BTreeSet<PeerId> {
         &self.visited
@@ -852,10 +1028,37 @@ impl ElectionAttemptV3 {
         )
     }
 
+    fn normalized_live_set(
+        &self,
+        live_eligible_baselines: &BTreeSet<PeerId>,
+        self_eligible_now: bool,
+    ) -> BTreeSet<PeerId> {
+        let mut set = live_eligible_baselines.clone();
+        if self_eligible_now {
+            set.insert(self.self_peer);
+        } else {
+            set.remove(&self.self_peer);
+        }
+        set
+    }
+
+    fn expire_deadline(&mut self) -> ElectionStepV3 {
+        self.phase = ElectionPhaseV3::DeadlineExpired;
+        ElectionStepV3::EndWindow {
+            reason: ElectionWindowEnd::DeadlineExpired,
+            exhausted_windows: true,
+            retry_backoff: Self::backoff_for_retry(self.retry_count),
+        }
+    }
+
     fn end_window(&mut self, reason: ElectionWindowEnd) -> ElectionStepV3 {
-        self.current_target = None;
         self.window_index = self.window_index.saturating_add(1);
         let exhausted_windows = self.window_index >= MAX_ELECTION_WINDOWS_V3;
+        self.phase = if exhausted_windows {
+            ElectionPhaseV3::Exhausted
+        } else {
+            ElectionPhaseV3::Idle
+        };
         ElectionStepV3::EndWindow {
             reason,
             exhausted_windows,
@@ -863,82 +1066,129 @@ impl ElectionAttemptV3 {
         }
     }
 
-    /// Selects the candidate leader for the current window from `live_eligible_baselines`
-    /// (plus `self_peer` when `self_eligible_baseline`), optionally considering a `cohort_hint`.
+    fn terminate_attempt(
+        &mut self,
+        phase: ElectionPhaseV3,
+        reason: ElectionWindowEnd,
+    ) -> ElectionStepV3 {
+        self.phase = phase;
+        ElectionStepV3::EndWindow {
+            reason,
+            exhausted_windows: true,
+            retry_backoff: Self::backoff_for_retry(self.retry_count),
+        }
+    }
+
+    /// Selects the candidate leader for the current window when in [`ElectionPhaseV3::Idle`].
     ///
-    /// Soft local safety (`is_locally_safe`) gates participation ONLY and NEVER re-ranks
-    /// the common election: if the unvisited rank-minimum leader `L` is locally unsafe, this
-    /// refuses the window instead of contacting a worse-ranked peer `M` that would redirect to `L`.
+    /// - Revalidates `self_eligible_now` through one unified live set.
+    /// - Enforces `now < attempt_deadline`.
+    /// - Soft local choking (`is_soft_choked`) NEVER removes a candidate from common rank or
+    ///   advances to a worse-ranked peer `M`: if the common rank-minimum unvisited peer is
+    ///   soft-choked, this terminates the attempt (`SoftLocallyRefused`) until fresh-membership
+    ///   retry/backoff so `A` never elects `M` while `M` redirects to `L`.
+    /// - Hard safety veto (`is_hard_unsafe`) terminates participation in the attempt (`HardVetoed`).
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_window_target(
         &mut self,
         live_eligible_baselines: &BTreeSet<PeerId>,
+        self_eligible_now: bool,
         cohort_hint: Option<PeerId>,
-        is_locally_safe: impl Fn(PeerId) -> bool,
+        mut is_hard_unsafe: impl FnMut(PeerId) -> bool,
+        mut is_soft_choked: impl FnMut(PeerId) -> bool,
+        now: Duration,
     ) -> ElectionStepV3 {
-        if self.window_index >= MAX_ELECTION_WINDOWS_V3 {
-            return ElectionStepV3::EndWindow {
-                reason: ElectionWindowEnd::NoEligibleCandidates,
-                exhausted_windows: true,
-                retry_backoff: Self::backoff_for_retry(self.retry_count),
-            };
+        if now >= self.attempt_deadline {
+            return self.expire_deadline();
+        }
+        if self.phase != ElectionPhaseV3::Idle || self.window_index >= MAX_ELECTION_WINDOWS_V3 {
+            return ElectionStepV3::IgnoredStale;
         }
 
-        // Remember any cohort hint in `visited` if it is stale/ineligible/unsafe so it never loops.
-        let mut unvisited: Vec<PeerId> = live_eligible_baselines
+        let live = self.normalized_live_set(live_eligible_baselines, self_eligible_now);
+        // Remember genuinely stale/ineligible/hard-unsafe cohort hints so later redirects cannot loop.
+        if let Some(hint) = cohort_hint
+            && (!live.contains(&hint) || (hint != self.self_peer && is_hard_unsafe(hint)))
+        {
+            self.visited.insert(hint);
+        }
+
+        let best = live
             .iter()
             .copied()
             .filter(|p| !self.visited.contains(p))
-            .collect();
-        if self.self_eligible_baseline
-            && !self.visited.contains(&self.self_peer)
-            && !live_eligible_baselines.contains(&self.self_peer)
-        {
-            unvisited.push(self.self_peer);
-        }
-        if unvisited.is_empty() {
+            .min_by_key(|&p| self.rank(p));
+        let Some(best) = best else {
             return self.end_window(ElectionWindowEnd::NoEligibleCandidates);
-        }
+        };
 
-        // Pick strict minimum by unified `leader_rank_v3`.
-        let best = unvisited
-            .into_iter()
-            .min_by_key(|&p| self.rank(p))
-            .expect("non-empty unvisited");
-
-        // Validate optional cohort hint against the SAME unified rank: only prefer hint if it
-        // matches `best` (never allow a stale hint to override a better-ranked live peer).
-        if let Some(hint) = cohort_hint
-            && hint != best
-        {
-            // Remember stale hint so a subsequent redirect to it cannot bounce.
-            if !live_eligible_baselines.contains(&hint) || !is_locally_safe(hint) {
-                self.visited.insert(hint);
-            }
-        }
-
-        self.visited.insert(best);
         if best == self.self_peer {
-            self.current_target = Some(self.self_peer);
-            return ElectionStepV3::LeadSelf;
+            self.phase = ElectionPhaseV3::LeadingSelf {
+                window: self.window_index,
+                generation: self.generation,
+            };
+            return ElectionStepV3::LeadSelf {
+                window: self.window_index,
+                generation: self.generation,
+            };
         }
-        if !is_locally_safe(best) {
-            return self.end_window(ElectionWindowEnd::LocallyRefused);
+        if is_hard_unsafe(best) {
+            return self.terminate_attempt(
+                ElectionPhaseV3::HardVetoed,
+                ElectionWindowEnd::HardSafetyVeto,
+            );
         }
-        self.current_target = Some(best);
-        ElectionStepV3::ContactLeader(best)
+        if is_soft_choked(best) {
+            // ADR 012 §6.1: Do NOT insert `best` into `visited` or fall through to worse `M`.
+            return self.terminate_attempt(
+                ElectionPhaseV3::Exhausted,
+                ElectionWindowEnd::SoftLocallyRefused,
+            );
+        }
+
+        self.phase = ElectionPhaseV3::AwaitingLeader {
+            target: best,
+            window: self.window_index,
+            generation: self.generation,
+        };
+        ElectionStepV3::ContactLeader {
+            peer: best,
+            window: self.window_index,
+            generation: self.generation,
+        }
     }
 
-    /// Processes a redirect returned by the currently contacted peer.
+    /// Processes a redirect strictly bound to the currently active `(generation, window, target)`.
     ///
-    /// Strictly requires matching `(selector, profile)`, strict `leader_rank_v3` improvement,
-    /// an unvisited target, and a live eligible locally-safe target. Any repeated, worse, or
-    /// locally unsafe redirect ends the window immediately without bouncing back (ADR 012 §6.1).
+    /// Ignores stale/unmatched callbacks without mutating state. Otherwise enforces matching
+    /// `(selector, profile)`, strict `leader_rank_v3` improvement, an unvisited live eligible
+    /// target, and local safety; any repeated, worse, ineligible, or unsafe redirect ends the
+    /// window/attempt without bouncing back (ADR 012 §6.1).
+    #[allow(clippy::too_many_arguments)]
     pub fn on_redirect(
         &mut self,
         redir: ElectionRedirectV3,
         live_eligible_baselines: &BTreeSet<PeerId>,
-        is_locally_safe: impl Fn(PeerId) -> bool,
+        self_eligible_now: bool,
+        mut is_hard_unsafe: impl FnMut(PeerId) -> bool,
+        mut is_soft_choked: impl FnMut(PeerId) -> bool,
+        now: Duration,
     ) -> ElectionStepV3 {
+        if now >= self.attempt_deadline {
+            return self.expire_deadline();
+        }
+        let ElectionPhaseV3::AwaitingLeader {
+            target: active_target,
+            window,
+            generation,
+        } = self.phase
+        else {
+            return ElectionStepV3::IgnoredStale;
+        };
+        if redir.generation != generation || redir.window != window || redir.from != active_target {
+            return ElectionStepV3::IgnoredStale;
+        }
+
         self.visited.insert(redir.from);
         if redir.selector != self.selector || redir.profile_standing != self.profile_standing {
             return self.end_window(ElectionWindowEnd::RedirectContextMismatch);
@@ -949,34 +1199,370 @@ impl ElectionAttemptV3 {
         if self.visited.contains(&redir.target) {
             return self.end_window(ElectionWindowEnd::RepeatedOrVisitedRedirect);
         }
-        let target_is_self = redir.target == self.self_peer && self.self_eligible_baseline;
-        let target_live_eligible =
-            target_is_self || live_eligible_baselines.contains(&redir.target);
-        if !target_live_eligible || (!target_is_self && !is_locally_safe(redir.target)) {
+        let live = self.normalized_live_set(live_eligible_baselines, self_eligible_now);
+        if !live.contains(&redir.target) {
             self.visited.insert(redir.target);
             return self.end_window(ElectionWindowEnd::IneligibleOrUnsafeRedirect);
         }
-        self.visited.insert(redir.target);
-        self.current_target = Some(redir.target);
-        if target_is_self {
-            ElectionStepV3::LeadSelf
-        } else {
-            ElectionStepV3::ContactLeader(redir.target)
+        if redir.target == self.self_peer {
+            self.phase = ElectionPhaseV3::LeadingSelf { window, generation };
+            return ElectionStepV3::LeadSelf { window, generation };
+        }
+        if is_hard_unsafe(redir.target) {
+            return self.terminate_attempt(
+                ElectionPhaseV3::HardVetoed,
+                ElectionWindowEnd::HardSafetyVeto,
+            );
+        }
+        if is_soft_choked(redir.target) {
+            return self.terminate_attempt(
+                ElectionPhaseV3::Exhausted,
+                ElectionWindowEnd::SoftLocallyRefused,
+            );
+        }
+
+        self.phase = ElectionPhaseV3::AwaitingLeader {
+            target: redir.target,
+            window,
+            generation,
+        };
+        ElectionStepV3::ContactLeader {
+            peer: redir.target,
+            window,
+            generation,
         }
     }
 
-    /// Records that the contacted candidate `peer` failed, timed out, or refused this window.
-    pub fn on_target_failed_or_refused(&mut self, peer: PeerId) -> ElectionStepV3 {
+    /// Records that the currently active leader target failed, timed out, or refused this window.
+    /// Stale callbacks (wrong generation, window, or peer) are ignored without mutating state.
+    pub fn on_target_failed_or_refused(
+        &mut self,
+        generation: u64,
+        window: u8,
+        peer: PeerId,
+        now: Duration,
+    ) -> ElectionStepV3 {
+        if now >= self.attempt_deadline {
+            return self.expire_deadline();
+        }
+        let ElectionPhaseV3::AwaitingLeader {
+            target,
+            window: active_window,
+            generation: active_gen,
+        } = self.phase
+        else {
+            return ElectionStepV3::IgnoredStale;
+        };
+        if generation != active_gen || window != active_window || peer != target {
+            return ElectionStepV3::IgnoredStale;
+        }
         self.visited.insert(peer);
         self.end_window(ElectionWindowEnd::TargetRefusedOrFailed)
     }
 
-    /// Resets per-attempt window state after waiting `retry_backoff` to retry with fresh membership.
-    pub fn reset_for_fresh_membership(&mut self) {
+    /// Revalidates leadership while in [`ElectionPhaseV3::LeadingSelf`] before sealing or when a
+    /// live peer joins. Emits [`ElectionStepV3::StepDownAndDrainWaiters`] if a strictly better-
+    /// ranked eligible leader exists, or ends cleanly if self lost eligibility or deadline passed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revalidate_leadership(
+        &mut self,
+        generation: u64,
+        window: u8,
+        live_eligible_baselines: &BTreeSet<PeerId>,
+        self_eligible_now: bool,
+        mut is_hard_unsafe: impl FnMut(PeerId) -> bool,
+        mut is_soft_choked: impl FnMut(PeerId) -> bool,
+        now: Duration,
+    ) -> ElectionStepV3 {
+        if now >= self.attempt_deadline {
+            return self.expire_deadline();
+        }
+        let ElectionPhaseV3::LeadingSelf {
+            window: active_window,
+            generation: active_gen,
+        } = self.phase
+        else {
+            return ElectionStepV3::IgnoredStale;
+        };
+        if generation != active_gen || window != active_window {
+            return ElectionStepV3::IgnoredStale;
+        }
+        if !self_eligible_now {
+            self.visited.insert(self.self_peer);
+            return self.end_window(ElectionWindowEnd::SelfIneligible);
+        }
+        let live = self.normalized_live_set(live_eligible_baselines, true);
+        let best = live
+            .iter()
+            .copied()
+            .filter(|p| !self.visited.contains(p))
+            .min_by_key(|&p| self.rank(p));
+        match best {
+            Some(better)
+                if better != self.self_peer && self.rank(better) < self.rank(self.self_peer) =>
+            {
+                self.visited.insert(self.self_peer);
+                if is_hard_unsafe(better) {
+                    return self.terminate_attempt(
+                        ElectionPhaseV3::HardVetoed,
+                        ElectionWindowEnd::HardSafetyVeto,
+                    );
+                }
+                if is_soft_choked(better) {
+                    return self.terminate_attempt(
+                        ElectionPhaseV3::Exhausted,
+                        ElectionWindowEnd::SoftLocallyRefused,
+                    );
+                }
+                self.phase = ElectionPhaseV3::AwaitingLeader {
+                    target: better,
+                    window: active_window,
+                    generation: active_gen,
+                };
+                ElectionStepV3::StepDownAndDrainWaiters {
+                    new_leader: better,
+                    window: active_window,
+                    generation: active_gen,
+                }
+            }
+            _ => ElectionStepV3::LeadSelf {
+                window: active_window,
+                generation: active_gen,
+            },
+        }
+    }
+
+    /// Resets per-attempt window state after waiting `retry_backoff` to retry with fresh membership,
+    /// advancing `generation` so all prior callbacks are rejected as stale. Returns `false` if
+    /// `now >= attempt_deadline` (cannot reset past the absolute election deadline).
+    pub fn reset_for_fresh_membership(&mut self, now: Duration) -> bool {
+        if now >= self.attempt_deadline {
+            self.phase = ElectionPhaseV3::DeadlineExpired;
+            return false;
+        }
         self.retry_count = self.retry_count.saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
         self.window_index = 0;
         self.visited.clear();
-        self.current_target = None;
+        self.phase = ElectionPhaseV3::Idle;
+        true
+    }
+}
+
+/// Derives the canonical ADR 012 §6.2 permutation seed:
+/// `seed = BLAKE3("plan3\0" || common_bytes || group_id || leader || ordered_join_suffixes)`.
+pub fn derive_plan3_seed(
+    common_bytes: &[u8],
+    group_id: GroupId,
+    leader: PeerId,
+    ordered_join_suffixes: &[u8],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"plan3\0");
+    h.update(common_bytes);
+    h.update(&group_id);
+    h.update(&leader);
+    h.update(ordered_join_suffixes);
+    *h.finalize().as_bytes()
+}
+
+/// Pure Sans-I/O `agora/sparta/3` structural group plan binding roster, canonical `plan3` seed,
+/// equal integer slot allocation, and verified [`ChunkPermutation`] (ADR 012 §§6.1–6.3, §14 Wave 1).
+///
+/// Structural validity depends ONLY on the agreed inputs and NEVER consults local peer scores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPlanV3 {
+    /// Compatible training run identifier.
+    pub run_id: RunId,
+    /// Sealed authority view digest `V`.
+    pub view_digest: [u8; 32],
+    /// Logical pipeline stage (`0..S`).
+    pub stage_id: u16,
+    /// SPARTA round / selector.
+    pub round: u64,
+    /// Random ephemeral group identifier.
+    pub group_id: GroupId,
+    /// Elected leader peer ID.
+    pub leader: PeerId,
+    /// Validated chunk layout (`partition_elems`, `chunk_elems`, `num_chunks`).
+    pub layout: ChunkLayoutV3,
+    /// Sorted unique baseline-eligible Normal roster (`1..=MAX_PEERS`).
+    pub baseline_normals: Vec<PeerId>,
+    /// Canonical `plan3` seed derived from `(common_bytes, group_id, leader, ordered_join_suffixes)`.
+    pub seed: [u8; 32],
+    /// Primary slot assignments ordered by [`leader_rank_v3`].
+    pub assignments: Vec<SlotAssignment>,
+    /// Verified slot-to-global bijection derived from `seed`.
+    pub permutation: ChunkPermutation,
+}
+
+impl GroupPlanV3 {
+    /// Builds a validated `GroupPlanV3` from canonical inputs (ignoring any bandwidth claims or
+    /// local peer scores).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        run_id: RunId,
+        view_digest: [u8; 32],
+        stage_id: u16,
+        round: u64,
+        group_id: GroupId,
+        leader: PeerId,
+        layout: ChunkLayoutV3,
+        baseline_normals: &[PeerId],
+        common_bytes: &[u8],
+        ordered_join_suffixes: &[u8],
+    ) -> Result<Self> {
+        ensure!(round > 0, "round must be >= 1");
+        ensure!(
+            (1..=MAX_PEERS).contains(&baseline_normals.len()),
+            "baseline roster size out of bounds"
+        );
+        let mut sorted = baseline_normals.to_vec();
+        sorted.sort_unstable();
+        ensure!(
+            sorted.windows(2).all(|w| w[0] < w[1]),
+            "duplicate baseline peer in GroupPlanV3"
+        );
+        ensure!(
+            sorted.binary_search(&leader).is_ok(),
+            "leader must be an eligible baseline Normal in roster"
+        );
+
+        let seed = derive_plan3_seed(common_bytes, group_id, leader, ordered_join_suffixes);
+        let assignments = allocate_chunks_v3(
+            &sorted,
+            layout.num_chunks(),
+            run_id,
+            view_digest,
+            stage_id,
+            round,
+        )?;
+        let permutation = ChunkPermutation::from_seed(seed, layout.num_chunks())?;
+        Ok(Self {
+            run_id,
+            view_digest,
+            stage_id,
+            round,
+            group_id,
+            leader,
+            layout,
+            baseline_normals: sorted,
+            seed,
+            assignments,
+            permutation,
+        })
+    }
+
+    /// Recomputes and structurally validates `self` against canonical inputs, rejecting tampered
+    /// seeds, reordered/unequal reducer ranges, or non-matching permutations. Completely
+    /// independent of any caller's local [`PeerScoreTable`](super::peer_score::PeerScoreTable).
+    pub fn validate(&self, common_bytes: &[u8], ordered_join_suffixes: &[u8]) -> Result<()> {
+        let expected = Self::build(
+            self.run_id,
+            self.view_digest,
+            self.stage_id,
+            self.round,
+            self.group_id,
+            self.leader,
+            self.layout,
+            &self.baseline_normals,
+            common_bytes,
+            ordered_join_suffixes,
+        )?;
+        ensure!(
+            self.seed == expected.seed,
+            "GroupPlanV3 permutation seed mismatch"
+        );
+        ensure!(
+            self.assignments == expected.assignments,
+            "GroupPlanV3 slot assignments do not match canonical equal ranked allocation"
+        );
+        ensure!(
+            self.permutation == expected.permutation,
+            "GroupPlanV3 chunk permutation mismatch"
+        );
+        Ok(())
+    }
+
+    /// Returns the primary reducer owning canonical global chunk `k`, or an error if out of bounds.
+    pub fn primary_reducer_for_global(&self, global: GlobalChunkIndex) -> Result<PeerId> {
+        let slot = self
+            .permutation
+            .slot_for_global(global)
+            .context("global chunk index out of permutation bounds")?;
+        self.assignments
+            .iter()
+            .find(|a| slot.0 >= a.slot_start.0 && slot.0 < a.slot_end.0)
+            .map(|a| a.reducer)
+            .context("slot not covered by any primary assignment")
+    }
+}
+
+/// Pure Sans-I/O slot-aware sender cursor mapping scheduling [`SlotIndex`] to canonical
+/// [`GlobalChunkIndex`] via [`ChunkPermutation`] without ever inferring `k + 1` (ADR 012 §6.3).
+#[derive(Clone, Debug)]
+pub struct SenderCursorV3 {
+    reducer: PeerId,
+    slot_end: SlotIndex,
+    next_slot: SlotIndex,
+}
+
+impl SenderCursorV3 {
+    /// Initializes a validated cursor for `assignment` against `permutation`.
+    pub fn new(assignment: &SlotAssignment, permutation: &ChunkPermutation) -> Result<Self> {
+        assignment.validate(permutation.len())?;
+        Ok(Self {
+            reducer: assignment.reducer,
+            slot_end: assignment.slot_end,
+            next_slot: assignment.slot_start,
+        })
+    }
+
+    /// Target reducer owning this slot range.
+    #[inline]
+    pub const fn reducer(&self) -> PeerId {
+        self.reducer
+    }
+
+    /// Returns the next expected canonical [`GlobalChunkIndex`] without advancing, or `None` if done.
+    pub fn expected_global(&self, permutation: &ChunkPermutation) -> Option<GlobalChunkIndex> {
+        if self.next_slot.0 >= self.slot_end.0 {
+            return None;
+        }
+        permutation.global_for_slot(self.next_slot)
+    }
+
+    /// Validates an explicit reducer `Ready(granted)` grant against the current slot's mapped
+    /// global index and advances the slot cursor by 1 slot. Never computes `granted + 1`.
+    pub fn accept_grant(
+        &mut self,
+        granted: GlobalChunkIndex,
+        permutation: &ChunkPermutation,
+    ) -> Result<SlotIndex> {
+        let expected = self
+            .expected_global(permutation)
+            .context("sender cursor already exhausted")?;
+        ensure!(
+            granted == expected,
+            "unexpected global chunk grant {} (expected {} for slot {})",
+            granted.0,
+            expected.0,
+            self.next_slot.0
+        );
+        let consumed = self.next_slot;
+        self.next_slot = SlotIndex(
+            self.next_slot
+                .0
+                .checked_add(1)
+                .context("slot cursor overflow")?,
+        );
+        Ok(consumed)
+    }
+
+    /// Returns `true` once all assigned slots have been granted and consumed.
+    #[inline]
+    pub const fn is_complete(&self) -> bool {
+        self.next_slot.0 >= self.slot_end.0
     }
 }
 
@@ -1052,16 +1638,26 @@ impl ChunkPermutation {
     /// Builds the deterministic BLAKE3 XOF Fisher-Yates permutation `pi` of `0..n` from `seed`,
     /// using unbiased rejection sampling bounded to `8 * n + 64` 64-bit XOF words (ADR 012 §6.2).
     pub fn from_seed(seed: [u8; 32], n: u32) -> Result<Self> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"perm3\0");
+        h.update(&seed);
+        let mut xof = h.finalize_xof();
+        Self::from_word_source(n, || {
+            let mut buf = [0u8; 8];
+            xof.fill(&mut buf);
+            u64::from_le_bytes(buf)
+        })
+    }
+
+    /// Builds the Fisher-Yates permutation from an arbitrary 64-bit word stream using unbiased
+    /// rejection sampling (`x < floor(2^64 / (i+1)) * (i+1)`) capped at `8 * n + 64` words.
+    pub fn from_word_source(n: u32, mut next_word: impl FnMut() -> u64) -> Result<Self> {
         ensure!(
             (1..=MAX_V3_CHUNKS).contains(&n),
             "permutation size {n} must be in 1..={MAX_V3_CHUNKS}"
         );
         let len = n as usize;
         let mut perm: Vec<u32> = (0..n).collect();
-        let mut h = blake3::Hasher::new();
-        h.update(b"perm3\0");
-        h.update(&seed);
-        let mut xof = h.finalize_xof();
 
         let word_budget = (u64::from(n) * 8).saturating_add(64);
         let mut words_read: u64 = 0;
@@ -1075,10 +1671,9 @@ impl ChunkPermutation {
                     words_read < word_budget,
                     "permutation XOF exceeded {word_budget}-word rejection budget"
                 );
-                let mut buf = [0u8; 8];
-                xof.fill(&mut buf);
+                let w = next_word();
                 words_read += 1;
-                let x = u128::from(u64::from_le_bytes(buf));
+                let x = u128::from(w);
                 if x < limit {
                     break (x % bound) as usize;
                 }
@@ -1128,41 +1723,29 @@ impl ChunkPermutation {
         self.global_to_slot.get(global.0 as usize).copied()
     }
 
-    /// Iterates `(SlotIndex, GlobalChunkIndex)` pairs owned by `assignment` in slot order.
+    /// Validates `assignment` (`slot_start < slot_end <= self.len()`) and iterates the exact
+    /// checked `(SlotIndex, GlobalChunkIndex)` slice owned by `assignment` (ADR 012 §§6.2–6.3, P0-9).
     pub fn slots_iter(
         &self,
         assignment: &SlotAssignment,
-    ) -> impl Iterator<Item = (SlotIndex, GlobalChunkIndex)> + '_ {
-        (assignment.slot_start.0..assignment.slot_end.0).filter_map(|s| {
-            let slot = SlotIndex(s);
-            self.global_for_slot(slot).map(|g| (slot, g))
-        })
+    ) -> Result<impl Iterator<Item = (SlotIndex, GlobalChunkIndex)> + '_> {
+        assignment.validate(self.len())?;
+        let start = assignment.slot_start.0 as usize;
+        let end = assignment.slot_end.0 as usize;
+        Ok(self.slot_to_global[start..end]
+            .iter()
+            .enumerate()
+            .map(move |(offset, &g)| (SlotIndex((start + offset) as u32), g)))
     }
 
     /// Checked canonical element range `[lo, hi)` for `global` chunk within `partition_elems`,
-    /// handling uneven short tail chunks without overflow (ADR 012 §6.3).
+    /// enforcing profile bounds via [`ChunkLayoutV3`] (ADR 012 §6.3, P0-9).
     pub fn element_range(
         global: GlobalChunkIndex,
         chunk_elems: u64,
         partition_elems: u64,
     ) -> Result<Range<usize>> {
-        ensure!(
-            (1..=MAX_V3_CHUNK_ELEMS).contains(&chunk_elems),
-            "chunk_elems {chunk_elems} out of range 1..={MAX_V3_CHUNK_ELEMS}"
-        );
-        ensure!(partition_elems > 0, "partition_elems must be > 0");
-        let lo = u64::from(global.0)
-            .checked_mul(chunk_elems)
-            .context("global chunk offset overflow")?;
-        ensure!(
-            lo < partition_elems,
-            "global chunk {} out of partition bounds {partition_elems}",
-            global.0
-        );
-        let hi = lo
-            .checked_add(chunk_elems)
-            .map_or(partition_elems, |end| end.min(partition_elems));
-        Ok(usize::try_from(lo)?..usize::try_from(hi)?)
+        ChunkLayoutV3::new(partition_elems, chunk_elems)?.element_range(global)
     }
 }
 
@@ -1176,29 +1759,37 @@ mod v3_tests {
         p
     }
 
-    /// Scenario: Exercise `allocate_chunks_v3` across edge chunk counts (`n = 1, 3, 5, 11`),
-    /// `R = 1`, `n < R`, and every roster size `1..=256`, verifying that leader rank rotates
-    /// pseudo-randomly across rounds regardless of leading-zero `PeerId`s.
-    /// Guarantees: Allocation covers `0..n` exactly once with zero bandwidth-claim sensitivity,
-    /// maximum per-reducer share strictly satisfies `ceil(n / R)`, empty ranges are omitted
-    /// when `n < R`, and low-`PeerId` grinding cannot permanently win rank 0 (ADR 012 §§6.1–6.2).
+    /// Scenario: Exhaustively sweep ALL 256 reducer counts (`R = 1..=256`) across edge chunk
+    /// counts (`n = 1, 3, 5, 11, 256`), reordered input rosters, duplicate rejection, and
+    /// `GroupPlanV3` validation under diverging local peer scores.
+    /// Guarantees: Allocation covers `0..n` exactly once in `leader_rank_v3` order with
+    /// `len <= ceil(n / R)`, omits empty ranges when `n < R`, ignores input roster order and
+    /// bandwidth claims, rejects tampered plans, and validates identically regardless of local
+    /// peer scores (ADR 012 §§6.1–6.2, P1-02, P1-16, P1-22).
     #[test]
     fn v3_equal_allocation_exact_cover_share_bounds_and_leader_rotation() -> Result<()> {
         let run = [0xAA; 32];
         let view = [0xBB; 32];
-        for &r_count in &[1usize, 2, 3, 5, 10, 32, 256] {
+
+        // Exhaust all 256 reducer counts (P1-22)!
+        for r_count in 1..=MAX_PEERS {
             let peers: Vec<PeerId> = (0..r_count as u16).map(peer).collect();
             for &n in &[1u32, 3, 5, 11, 256] {
                 let alloc = allocate_chunks_v3(&peers, n, run, view, 0, 7)?;
                 let mut total = 0u32;
                 let max_expected = n.div_ceil(r_count as u32);
+                let min_expected = (n / (r_count as u32)).max(1);
                 for (i, a) in alloc.iter().enumerate() {
-                    assert!(!a.is_empty());
+                    a.validate(n)?;
                     assert_eq!(a.slot_start.0, total);
-                    assert!(a.len() <= max_expected);
-                    assert!(a.len() >= n / (r_count as u32));
+                    assert!(a.len() >= min_expected && a.len() <= max_expected);
                     if i > 0 {
                         assert_eq!(a.slot_start, alloc[i - 1].slot_end);
+                        assert!(
+                            leader_rank_v3(run, view, 0, 7, alloc[i - 1].reducer)
+                                < leader_rank_v3(run, view, 0, 7, a.reducer),
+                            "assignments must be strictly ordered by leader_rank_v3"
+                        );
                     }
                     total += a.len();
                 }
@@ -1206,6 +1797,17 @@ mod v3_tests {
                 assert_eq!(alloc.len(), r_count.min(n as usize));
             }
         }
+
+        // Reordered roster gives identical allocation; duplicates & invalid dimensions fail closed.
+        let mut p_fwd: Vec<PeerId> = (0..8u16).map(peer).collect();
+        let mut p_rev = p_fwd.clone();
+        p_rev.reverse();
+        assert_eq!(
+            allocate_chunks_v3(&p_fwd, 17, run, view, 0, 9)?,
+            allocate_chunks_v3(&p_rev, 17, run, view, 0, 9)?
+        );
+        p_fwd.push(peer(0));
+        assert!(allocate_chunks_v3(&p_fwd, 17, run, view, 0, 9).is_err());
 
         // Low-PeerId grinding resistance: peer(0) must NOT win every round's rank 0.
         let peers: Vec<PeerId> = (0..8u16).map(peer).collect();
@@ -1218,29 +1820,66 @@ mod v3_tests {
                 .unwrap();
             winners.insert(best);
         }
-        assert!(
-            winners.len() >= 4,
-            "keyed leader_rank_v3 must rotate across rounds (got {} winners)",
-            winners.len()
-        );
+        assert!(winners.len() >= 4);
+
+        // GroupPlanV3 structural validation + SenderCursorV3 explicit global grant check.
+        let layout = ChunkLayoutV3::new(11, 3)?;
+        let plan = GroupPlanV3::build(
+            run,
+            view,
+            0,
+            7,
+            [0x55; 16],
+            peers[0],
+            layout,
+            &peers[..3],
+            b"common3",
+            b"suffixes",
+        )?;
+        plan.validate(b"common3", b"suffixes")?;
+        // Tampered seed or tampered assignment must be rejected!
+        let mut bad_seed = plan.clone();
+        bad_seed.seed[0] ^= 0x01;
+        assert!(bad_seed.validate(b"common3", b"suffixes").is_err());
+        let mut bad_alloc = plan.clone();
+        bad_alloc.assignments.reverse();
+        assert!(bad_alloc.validate(b"common3", b"suffixes").is_err());
+
+        // SenderCursorV3 validates exact mapped globals and rejects wrong grants without `k + 1`.
+        let first_assign = &plan.assignments[0];
+        let mut cursor = SenderCursorV3::new(first_assign, &plan.permutation)?;
+        for (expected_slot, expected_global) in plan.permutation.slots_iter(first_assign)? {
+            let wrong = GlobalChunkIndex((expected_global.0 + 1) % plan.permutation.len());
+            if wrong != expected_global {
+                assert!(cursor.accept_grant(wrong, &plan.permutation).is_err());
+            }
+            assert_eq!(
+                cursor.accept_grant(expected_global, &plan.permutation)?,
+                expected_slot
+            );
+        }
+        assert!(cursor.is_complete());
         Ok(())
     }
 
-    /// Scenario: Construct `ChunkPermutation` for `n = 4` (with uneven tail `partition_elems = 11`,
-    /// `chunk_elems = 3`) and `n = 1024`, then map slots to globals, invert back to slots,
-    /// and check canonical element ranges.
-    /// Guarantees: `ChunkPermutation` is a verified bijection with exact inverse, handles uneven
-    /// tail chunks without overflow or mis-indexing, and maps slot ranges to disjoint global
-    /// element spans covering `0..partition_elems` (ADR 012 §6.3).
+    /// Scenario: Construct `ChunkPermutation` for uneven tail (`partition_elems = 11, chunk_elems = 3`),
+    /// max profile size (`n = 65_536`), malformed `SlotAssignment` ranges (`0..u32::MAX`, reversed,
+    /// out-of-bounds), and synthetic word streams hitting `limit - 1`, `limit`, `u64::MAX`, and
+    /// exact `8 * n + 64` word-budget exhaustion.
+    /// Guarantees: Unbiased rejection sampling accepts `limit - 1` and rejects `limit`/`u64::MAX`,
+    /// budget exhaustion fails closed, malformed assignments and `GlobalChunkIndex(65_536)` fail
+    /// closed before iteration, and max-size `65_536` permutation is a valid bijection (ADR 012 §§6.2–6.3, P0-9, P1-22).
     #[test]
     fn v3_chunk_permutation_bijection_inverse_and_uneven_tail_ranges() -> Result<()> {
+        let layout = ChunkLayoutV3::new(11, 3)?;
+        assert_eq!(layout.num_chunks(), 4);
         let p4 = ChunkPermutation::from_seed([0x42; 32], 4)?;
         let mut covered = vec![false; 11];
         for s in 0..4u32 {
             let slot = SlotIndex(s);
             let g = p4.global_for_slot(slot).unwrap();
             assert_eq!(p4.slot_for_global(g), Some(slot));
-            let range = ChunkPermutation::element_range(g, 3, 11)?;
+            let range = layout.element_range(g)?;
             if g.0 == 3 {
                 assert_eq!(range, 9..11);
             } else {
@@ -1253,21 +1892,73 @@ mod v3_tests {
         }
         assert!(covered.into_iter().all(|b| b));
 
-        let p1024 = ChunkPermutation::from_seed([0x99; 32], 1024)?;
-        assert_eq!(p1024.len(), 1024);
-        for s in 0..1024u32 {
-            let g = p1024.global_for_slot(SlotIndex(s)).unwrap();
-            assert_eq!(p1024.slot_for_global(g), Some(SlotIndex(s)));
+        // P0-9: Malformed SlotAssignments and GlobalChunkIndex(65_536) MUST fail closed!
+        let malicious = SlotAssignment {
+            reducer: peer(1),
+            slot_start: SlotIndex(0),
+            slot_end: SlotIndex(u32::MAX),
+        };
+        assert!(p4.slots_iter(&malicious).is_err());
+        let reversed = SlotAssignment {
+            reducer: peer(1),
+            slot_start: SlotIndex(3),
+            slot_end: SlotIndex(1),
+        };
+        assert!(p4.slots_iter(&reversed).is_err());
+        assert!(
+            ChunkPermutation::element_range(GlobalChunkIndex(MAX_V3_CHUNKS), 1, 65_537).is_err()
+        );
+
+        // P1-22: Rejection-sampling boundary test for n = 3 (first step i = 2, bound = 3):
+        // limit = floor(2^64 / 3) * 3 = 18_446_744_073_709_551_615 (== u64::MAX).
+        // For n = 6, first step i = 5, bound = 6: limit = (2^64 / 6) * 6 = u64::MAX - 3!
+        let bound6: u128 = 6;
+        let limit6 = (((1u128 << 64) / bound6) * bound6) as u64;
+        assert!(limit6 < u64::MAX);
+        // Feed `u64::MAX` (rejected), `limit6` (rejected), then `limit6 - 1` (accepted -> rem 5),
+        // followed by zeros for remaining steps!
+        let words = [u64::MAX, limit6, limit6 - 1, 0, 0, 0, 0];
+        let mut idx = 0usize;
+        let p_bound = ChunkPermutation::from_word_source(6, || {
+            let w = words[idx.min(words.len() - 1)];
+            idx += 1;
+            w
+        })?;
+        assert_eq!(
+            idx, 7,
+            "must reject u64::MAX and limit6, then accept limit6-1"
+        );
+        assert_eq!(
+            p_bound.global_for_slot(SlotIndex(5)),
+            Some(GlobalChunkIndex(5))
+        );
+
+        // Budget exhaustion: always returning `u64::MAX` for bound=6 must fail at 8*6 + 64 = 112 words!
+        let mut reads = 0u64;
+        let exhausted = ChunkPermutation::from_word_source(6, || {
+            reads += 1;
+            u64::MAX
+        });
+        assert!(exhausted.is_err());
+        assert_eq!(reads, 8 * 6 + 64);
+
+        // Max profile size n = 65_536 bijection + inverse check!
+        let p_max = ChunkPermutation::from_seed([0x99; 32], MAX_V3_CHUNKS)?;
+        assert_eq!(p_max.len(), MAX_V3_CHUNKS);
+        for s in [0u32, 1, 1024, 32_768, MAX_V3_CHUNKS - 1] {
+            let g = p_max.global_for_slot(SlotIndex(s)).unwrap();
+            assert_eq!(p_max.slot_for_global(g), Some(SlotIndex(s)));
         }
         Ok(())
     }
 
-    /// Scenario: Exercise `ElectionAttemptV3` under divergent local chokes (`A` locally chokes
-    /// top-ranked leader `L` while `M` redirects `A` to `L`), stale cohort hints, worse/repeated/
-    /// mismatched redirects, and 3-window exhaustion with fresh-membership backoff.
-    /// Guarantees: Local chokes never re-rank the common election or create A->M->L bounce loops,
-    /// invalid/unsafe/visited redirects immediately end the window, windows cap at 3, and retry
-    /// backoff follows `250 ms * 2^k` capped at `5 s` (ADR 012 §6.1, P0-01, P1-01).
+    /// Scenario: Exercise `ElectionAttemptV3` across explicit phases, `(generation, window, target)`
+    /// callback binding, soft local choke vs hard safety veto, dynamic self-eligibility, step-down
+    /// waiter drainage, absolute deadline expiry, and 3-window fresh-membership backoff.
+    /// Guarantees: Soft choking `L` NEVER inserts `L` into `visited` to elect worse `M`, stale or
+    /// mismatched callbacks are ignored without mutating state, self-ineligibility is rechecked
+    /// dynamically, step-down emits explicit waiter drainage, and backoff follows `250 ms..=5 s`
+    /// (ADR 012 §6.1, P0-7, P0-8, P1-15).
     #[test]
     fn v3_election_blocks_choke_redirect_loops_and_bounds_windows_and_backoff() {
         let run = [0x33; 32];
@@ -1276,97 +1967,146 @@ mod v3_tests {
         let p_b = peer(2);
         let p_c = peer(3);
         let p_d = peer(4);
+        let t0 = Duration::from_secs(10);
+        let dl = Duration::from_secs(100);
 
-        // Sort [p_b, p_c, p_d] by unified `leader_rank_v3` so L < M < W strictly.
         let mut peers = [p_b, p_c, p_d];
         peers.sort_by_key(|&p| leader_rank_v3(run, view, 0, 9, p));
         let [best_l, mid_m, worst_w] = peers;
-
-        // Case 1: A sees both L and M, and A locally chokes L. A must refuse the window rather
-        // than contacting M (which would redirect back to L).
         let live_all: BTreeSet<PeerId> = [best_l, mid_m, worst_w].into_iter().collect();
-        let mut att = ElectionAttemptV3::new(run, view, 0, 9, 9, false, self_a, false);
-        let step1 = att.pick_window_target(&live_all, Some(mid_m), |p| p != best_l);
+
+        // Case 1 (P0-7): A locally soft-chokes L -> terminates attempt cleanly (`SoftLocallyRefused`)
+        // WITHOUT inserting L into `visited` and WITHOUT advancing to elect M!
+        let mut att = ElectionAttemptV3::new(run, view, 0, 9, 9, false, self_a, dl);
+        let step1 = att.pick_window_target(&live_all, false, None, |_| false, |p| p == best_l, t0);
         assert!(matches!(
             step1,
             ElectionStepV3::EndWindow {
-                reason: ElectionWindowEnd::LocallyRefused,
-                exhausted_windows: false,
+                reason: ElectionWindowEnd::SoftLocallyRefused,
+                exhausted_windows: true,
                 retry_backoff,
             } if retry_backoff == Duration::from_millis(250)
         ));
-        assert!(att.visited().contains(&best_l));
+        assert!(!att.visited().contains(&best_l));
+        assert_eq!(att.phase(), ElectionPhaseV3::Exhausted);
+        // Calling pick_window_target again while Exhausted is ignored (must wait backoff + reset)!
+        assert_eq!(
+            att.pick_window_target(&live_all, false, None, |_| false, |_| false, t0),
+            ElectionStepV3::IgnoredStale
+        );
 
-        // Case 2: A only knows M (partial view), contacts M, and M redirects to L (choked by A).
-        // A must reject the unsafe redirect and end the window without bouncing back to M!
-        let mut att2 = ElectionAttemptV3::new(run, view, 0, 9, 9, false, self_a, false);
+        // Case 2 (P0-8): Stale/out-of-phase callbacks (wrong generation, window, or sender) are
+        // ignored without mutating state!
+        let mut att2 = ElectionAttemptV3::new(run, view, 0, 9, 9, false, self_a, dl);
+        // Redirect before contacting any leader -> IgnoredStale!
+        assert_eq!(
+            att2.on_redirect(
+                ElectionRedirectV3 {
+                    generation: 1,
+                    window: 0,
+                    from: mid_m,
+                    target: best_l,
+                    selector: 9,
+                    profile_standing: false,
+                },
+                &live_all,
+                false,
+                |_| false,
+                |_| false,
+                t0,
+            ),
+            ElectionStepV3::IgnoredStale
+        );
+        // Contact M (partial view), reject redirect from wrong peer (worst_w) as IgnoredStale!
         let live_only_m: BTreeSet<PeerId> = [mid_m].into_iter().collect();
         assert_eq!(
-            att2.pick_window_target(&live_only_m, None, |p| p != best_l),
-            ElectionStepV3::ContactLeader(mid_m)
-        );
-        let step_r = att2.on_redirect(
-            ElectionRedirectV3 {
-                from: mid_m,
-                target: best_l,
-                selector: 9,
-                profile_standing: false,
-            },
-            &live_all,
-            |p| p != best_l,
-        );
-        assert!(matches!(
-            step_r,
-            ElectionStepV3::EndWindow {
-                reason: ElectionWindowEnd::IneligibleOrUnsafeRedirect,
-                exhausted_windows: false,
-                ..
+            att2.pick_window_target(&live_only_m, false, None, |_| false, |_| false, t0),
+            ElectionStepV3::ContactLeader {
+                peer: mid_m,
+                window: 0,
+                generation: 1,
             }
-        ));
-        assert!(att2.visited().contains(&mid_m));
-        assert!(att2.visited().contains(&best_l));
-
-        // Worse-ranked redirect (M -> W) and selector mismatch must also end the window.
-        let step_worse = att2.on_redirect(
-            ElectionRedirectV3 {
-                from: mid_m,
-                target: worst_w,
-                selector: 9,
-                profile_standing: false,
-            },
-            &live_all,
-            |_| true,
         );
+        assert_eq!(
+            att2.on_redirect(
+                ElectionRedirectV3 {
+                    generation: 1,
+                    window: 0,
+                    from: worst_w,
+                    target: best_l,
+                    selector: 9,
+                    profile_standing: false,
+                },
+                &live_all,
+                false,
+                |_| false,
+                |_| false,
+                t0,
+            ),
+            ElectionStepV3::IgnoredStale
+        );
+        // Real redirect M -> W (worse rank) ends window 0!
         assert!(matches!(
-            step_worse,
+            att2.on_redirect(
+                ElectionRedirectV3 {
+                    generation: 1,
+                    window: 0,
+                    from: mid_m,
+                    target: worst_w,
+                    selector: 9,
+                    profile_standing: false,
+                },
+                &live_all,
+                false,
+                |_| false,
+                |_| false,
+                t0,
+            ),
             ElectionStepV3::EndWindow {
                 reason: ElectionWindowEnd::NonImprovingRedirect,
                 exhausted_windows: false,
                 ..
             }
         ));
-        // 3rd window exhaustion:
-        let step_exhaust = att2.on_redirect(
-            ElectionRedirectV3 {
-                from: worst_w,
-                target: best_l,
-                selector: 10, // wrong selector!
-                profile_standing: false,
-            },
-            &live_all,
-            |_| true,
-        );
-        assert!(matches!(
-            step_exhaust,
-            ElectionStepV3::EndWindow {
-                reason: ElectionWindowEnd::RedirectContextMismatch,
-                exhausted_windows: true,
-                ..
-            }
-        ));
-        assert_eq!(att2.window_index(), MAX_ELECTION_WINDOWS_V3);
+        assert_eq!(att2.window_index(), 1);
+        assert_eq!(att2.phase(), ElectionPhaseV3::Idle);
 
-        // Fresh-membership backoff progression: 250ms, 500ms, 1000ms, 2000ms, 4000ms, 5000ms, 5000ms.
+        // Case 3 (P1-15): Dynamic self-eligibility & leader step-down waiter drainage!
+        // Make self lead when alone, then a strictly better leader arrives -> StepDownAndDrainWaiters!
+        let better = (10..500u16)
+            .map(peer)
+            .find(|&p| leader_rank_v3(run, view, 0, 9, p) < leader_rank_v3(run, view, 0, 9, self_a))
+            .expect("find better ranked peer");
+        let mut att3 = ElectionAttemptV3::new(run, view, 0, 9, 9, false, self_a, dl);
+        let empty = BTreeSet::new();
+        assert_eq!(
+            att3.pick_window_target(&empty, true, None, |_| false, |_| false, t0),
+            ElectionStepV3::LeadSelf {
+                window: 0,
+                generation: 1,
+            }
+        );
+        let with_better: BTreeSet<PeerId> = [better].into_iter().collect();
+        assert_eq!(
+            att3.revalidate_leadership(1, 0, &with_better, true, |_| false, |_| false, t0),
+            ElectionStepV3::StepDownAndDrainWaiters {
+                new_leader: better,
+                window: 0,
+                generation: 1,
+            }
+        );
+
+        // Reset bumps generation so old callbacks from gen 1 are rejected; deadline blocks reset!
+        assert!(att3.reset_for_fresh_membership(t0 + Duration::from_secs(1)));
+        assert_eq!(att3.generation(), 2);
+        assert_eq!(
+            att3.on_target_failed_or_refused(1, 0, better, t0 + Duration::from_secs(1)),
+            ElectionStepV3::IgnoredStale
+        );
+        assert!(!att3.reset_for_fresh_membership(dl));
+        assert_eq!(att3.phase(), ElectionPhaseV3::DeadlineExpired);
+
+        // Backoff progression: 250, 500, 1000, 2000, 4000, 5000, 5000 ms.
         let expected_ms = [250, 500, 1000, 2000, 4000, 5000, 5000];
         for (i, &ms) in expected_ms.iter().enumerate() {
             assert_eq!(
@@ -1374,9 +2114,5 @@ mod v3_tests {
                 Duration::from_millis(ms)
             );
         }
-        att2.reset_for_fresh_membership();
-        assert_eq!(att2.retry_count(), 1);
-        assert_eq!(att2.window_index(), 0);
-        assert!(att2.visited().is_empty());
     }
 }

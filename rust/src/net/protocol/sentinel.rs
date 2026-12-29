@@ -314,12 +314,40 @@ impl AdaptiveMonitor {
     }
 }
 
+/// Settlement token binding staged ADR 012 §7.2 baseline samples to one specific round
+/// generation so cancelled, fenced, or unsettled rounds never pollute adaptive history (P0-10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SentinelRoundToken {
+    /// Round number bound to this token.
+    pub round: u64,
+    /// Monotonically increasing generation preventing stale/replayed callbacks from mutating state.
+    pub generation: u64,
+}
+
+/// Read-only snapshot of one `(FaultKind, reference_bucket)` adaptive monitor for verification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorSnapshot {
+    /// Bit pattern of the current EMA (`None` prior to first committed round).
+    pub ema_bits: Option<u64>,
+    /// Number of retained samples in the sliding IQR window.
+    pub history_len: usize,
+    /// Current frozen adaptive threshold (`None` before warmup).
+    pub threshold: Option<f64>,
+    /// Number of settled pending samples queued for the next round boundary.
+    pub pending_len: usize,
+}
+
 /// Stateful SENTINEL gate for one stage, screening contributions and returned means.
-/// Call [`Self::begin_round`] at each round boundary to publish accepted samples
-/// to the next round's baseline and decay strikes.
+/// Call [`Self::begin_round`] (legacy) or [`Self::begin_round_settlement`] + [`Self::settle_round`]
+/// (ADR 012 §7.2) at each round boundary to publish accepted samples to the next round's baseline.
 pub struct SentinelGate {
     cfg: SentinelConfig,
     monitors: BTreeMap<(FaultKind, i16), AdaptiveMonitor>,
+    /// Unsettled ADR 012 §7.2 baseline samples for `active_token`; dropped automatically on
+    /// round advance or [`Self::discard_round`] unless explicitly committed via [`Self::settle_round`].
+    staged_isolated: BTreeMap<(FaultKind, i16), BTreeMap<(u32, PeerId), f64>>,
+    active_token: Option<SentinelRoundToken>,
+    next_generation: u64,
     /// Count and most recent anomalous round for each direction.
     strikes: BTreeMap<(PeerId, FaultKind), (u32, u64)>,
     round: u64,
@@ -337,6 +365,9 @@ impl SentinelGate {
         cfg.validate()?;
         Ok(Self {
             monitors: BTreeMap::new(),
+            staged_isolated: BTreeMap::new(),
+            active_token: None,
+            next_generation: 1,
             round: 0,
             sample: 0,
             strikes: BTreeMap::new(),
@@ -355,13 +386,31 @@ impl SentinelGate {
         self.monitored_anomalies
     }
 
+    /// Returns a read-only snapshot of one adaptive monitor's EMA, window, and threshold.
+    pub fn monitor_snapshot(
+        &mut self,
+        kind: FaultKind,
+        reference_bucket: i16,
+    ) -> Option<MonitorSnapshot> {
+        let m = self.monitors.get_mut(&(kind, reference_bucket))?;
+        Some(MonitorSnapshot {
+            ema_bits: m.ema.map(f64::to_bits),
+            history_len: m.history.len(),
+            threshold: m.threshold(&self.cfg),
+            pending_len: m.pending.len(),
+        })
+    }
+
     /// Advances the stage to a new round. Thresholds stay fixed throughout a round.
+    /// Any unsettled isolated samples from a previous round are discarded automatically (P0-10).
     /// A peer earns at most one strike per direction per round, and loses one for
     /// each intervening round without a flag. Repeated or stale calls are harmless.
     pub fn begin_round(&mut self, round: u64) {
         if round <= self.round {
             return;
         }
+        self.staged_isolated.clear();
+        self.active_token = None;
         for monitor in self.monitors.values_mut() {
             for value in std::mem::take(&mut monitor.pending).into_values() {
                 monitor.record(value, &self.cfg);
@@ -374,6 +423,57 @@ impl SentinelGate {
         });
         self.round = round;
         self.sample = 0;
+    }
+
+    /// Advances to `round` (if greater than current) and opens a fresh settlement-bound token
+    /// for ADR 012 §7.2 isolated adaptive history. Unsettled samples from any prior token are
+    /// dropped automatically.
+    pub fn begin_round_settlement(&mut self, round: u64) -> SentinelRoundToken {
+        self.begin_round(round);
+        self.staged_isolated.clear();
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
+        let token = SentinelRoundToken {
+            round: self.round,
+            generation,
+        };
+        self.active_token = Some(token);
+        token
+    }
+
+    /// Commits staged baseline samples bound to `token` into `pending` (to be folded on the
+    /// next [`Self::begin_round`]), closing `token` so late callbacks cannot append history.
+    /// Returns `false` if `token` is stale or already settled/discarded.
+    pub fn settle_round(&mut self, token: SentinelRoundToken) -> bool {
+        if self.active_token != Some(token) {
+            return false;
+        }
+        self.active_token = None;
+        let staged = std::mem::take(&mut self.staged_isolated);
+        for (key, samples) in staged {
+            let monitor = self
+                .monitors
+                .entry(key)
+                .or_insert_with(|| AdaptiveMonitor::new(self.cfg.window_size));
+            for (sample_key, val) in samples {
+                monitor.pending.insert(sample_key, val);
+                if monitor.pending.len() > self.cfg.window_size {
+                    monitor.pending.pop_first();
+                }
+            }
+        }
+        true
+    }
+
+    /// Discards staged baseline samples bound to `token` (e.g., on cancellation, zero coverage,
+    /// or failed local settlement). Stale tokens are ignored and cannot clear a newer round.
+    pub fn discard_round(&mut self, token: SentinelRoundToken) -> bool {
+        if self.active_token != Some(token) {
+            return false;
+        }
+        self.active_token = None;
+        self.staged_isolated.clear();
+        true
     }
 
     /// Invalid framing or codec data always fails validation. Only enforcement votes.
@@ -480,26 +580,27 @@ impl SentinelGate {
         self.classify_frame(reducer, FaultKind::MeanAnomaly, self.sample, score)
     }
 
-    /// Discards staged pending baseline samples for the current round without folding them
-    /// (called when a round is cancelled, fenced, or fails local settlement — ADR 012 §7.2).
-    pub fn discard_pending_baselines(&mut self) {
-        for monitor in self.monitors.values_mut() {
-            monitor.pending.clear();
-        }
-    }
-
     /// Classifies a pre-computed contribution score with explicit ADR 012 §7.2 baseline
-    /// adaptive isolation: EVERY positive proposal (baseline or newcomer) is screened against
-    /// the same frozen round thresholds, while ONLY clean remote **baseline** contributions
-    /// stage samples into `pending` for next-round `Q3`/`IQR`/`EMA` calibration.
-    pub fn classify_contribution_isolated(
+    /// adaptive isolation bound to `token`:
+    /// - Rejects any non-finite `SignalScore` immediately without staging history (P2-3).
+    /// - Screens EVERY positive proposal (baseline or newcomer) against frozen round thresholds.
+    /// - Stages ONLY clean remote **baseline** contributions into `staged_isolated` when `token`
+    ///   matches the active unsettled round; history is committed ONLY via [`Self::settle_round`].
+    pub fn classify_contribution_isolated_for(
         &mut self,
+        token: SentinelRoundToken,
         sender: PeerId,
         chunk: u32,
         weight: u64,
         score: SignalScore,
         is_baseline: bool,
     ) -> GateDecision {
+        if !score.rel_l2.is_finite()
+            || !score.cosine_dist.is_finite()
+            || !score.max_delta.is_finite()
+        {
+            return self.classify_malformed();
+        }
         if self.cfg.mode == SentinelMode::Off || weight == 0 {
             return GateDecision {
                 accept: true,
@@ -508,26 +609,35 @@ impl SentinelGate {
                 score,
             };
         }
+        let stage_token = is_baseline.then_some(token);
         self.classify_frame_with_history(
             sender,
             FaultKind::ContributionAnomaly,
             chunk,
             score,
-            is_baseline,
+            HistoryStaging::SettledToken(stage_token),
         )
     }
 
     /// Classifies a pre-computed reducer mean score with explicit ADR 012 §7.2 baseline
-    /// adaptive isolation: stages samples into `pending` ONLY when `baseline_only_transcript`
-    /// is `true` (clean selected result from a baseline reducer with baseline-only positive
-    /// inputs — never feeding mixed newcomer means back into the baseline monitor!).
-    pub fn classify_mean_isolated(
+    /// adaptive isolation bound to `token`:
+    /// - Rejects any non-finite `SignalScore` immediately without staging history (P2-3).
+    /// - Stages samples ONLY when `baseline_only_transcript` is `true` AND `token` is active;
+    ///   history is committed ONLY via [`Self::settle_round`].
+    pub fn classify_mean_isolated_for(
         &mut self,
+        token: SentinelRoundToken,
         reducer: PeerId,
         chunk: u32,
         score: SignalScore,
         baseline_only_transcript: bool,
     ) -> GateDecision {
+        if !score.rel_l2.is_finite()
+            || !score.cosine_dist.is_finite()
+            || !score.max_delta.is_finite()
+        {
+            return self.classify_malformed();
+        }
         if self.cfg.mode == SentinelMode::Off {
             return GateDecision {
                 accept: true,
@@ -536,16 +646,17 @@ impl SentinelGate {
                 score,
             };
         }
+        let stage_token = baseline_only_transcript.then_some(token);
         self.classify_frame_with_history(
             reducer,
             FaultKind::MeanAnomaly,
             chunk,
             score,
-            baseline_only_transcript,
+            HistoryStaging::SettledToken(stage_token),
         )
     }
 
-    /// Classifies a scored, positive-influence frame using its global chunk index.
+    /// Classifies a scored, positive-influence frame using its global chunk index (legacy `/2` path).
     pub(crate) fn classify_frame(
         &mut self,
         peer: PeerId,
@@ -553,7 +664,13 @@ impl SentinelGate {
         chunk: u32,
         score: SignalScore,
     ) -> GateDecision {
-        self.classify_frame_with_history(peer, kind, chunk, score, true)
+        if !score.rel_l2.is_finite()
+            || !score.cosine_dist.is_finite()
+            || !score.max_delta.is_finite()
+        {
+            return self.classify_malformed();
+        }
+        self.classify_frame_with_history(peer, kind, chunk, score, HistoryStaging::LegacyDirect)
     }
 
     fn classify_frame_with_history(
@@ -562,11 +679,12 @@ impl SentinelGate {
         kind: FaultKind,
         chunk: u32,
         score: SignalScore,
-        stage_baseline_history: bool,
+        staging: HistoryStaging,
     ) -> GateDecision {
+        let monitor_key = (kind, score.reference_bucket);
         let monitor = self
             .monitors
-            .entry((kind, score.reference_bucket))
+            .entry(monitor_key)
             .or_insert_with(|| AdaptiveMonitor::new(self.cfg.window_size));
 
         let abs_floor = f64::from(self.cfg.min_abs_delta_floor);
@@ -592,11 +710,21 @@ impl SentinelGate {
         };
 
         let Some((observed, limit)) = severe_hit.or(adaptive_hit) else {
-            if stage_baseline_history {
-                monitor.pending.insert((chunk, peer), score.rel_l2);
-                if monitor.pending.len() > self.cfg.window_size {
-                    monitor.pending.pop_first();
+            match staging {
+                HistoryStaging::LegacyDirect => {
+                    monitor.pending.insert((chunk, peer), score.rel_l2);
+                    if monitor.pending.len() > self.cfg.window_size {
+                        monitor.pending.pop_first();
+                    }
                 }
+                HistoryStaging::SettledToken(Some(tok)) if self.active_token == Some(tok) => {
+                    let staged = self.staged_isolated.entry(monitor_key).or_default();
+                    staged.insert((chunk, peer), score.rel_l2);
+                    if staged.len() > self.cfg.window_size {
+                        staged.pop_first();
+                    }
+                }
+                HistoryStaging::SettledToken(_) => {}
             }
             return GateDecision {
                 accept: true,
@@ -648,6 +776,12 @@ impl SentinelGate {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HistoryStaging {
+    LegacyDirect,
+    SettledToken(Option<SentinelRoundToken>),
+}
+
 /// Fixed-point scaling factor `B = 1024` for ADR 012 §7.2 aggregation coefficients.
 pub const AGGREGATION_SCALE_B: u64 = 1_024;
 /// Maximum declared token weight per peer per round (`2^32 - 1`).
@@ -655,33 +789,227 @@ pub const MAX_DECLARED_WEIGHT_W: u64 = u32::MAX as u64;
 /// Strict upper bound `2^50` ensuring every total aggregation coefficient is exact in `f64`.
 pub const MAX_TOTAL_AGGREGATION_WEIGHT: u128 = 1u128 << 50;
 
-/// Deterministic, checked per-chunk numerical aggregation weights enforcing the ADR 012 §7.2
-/// 25% aggregate newcomer influence bound (`U / (F + U) <= 1/4`) before `Accumulator::add`.
+/// Immutable, checked per-chunk numerical aggregation weights enforcing the ADR 012 §7.2
+/// 25% aggregate newcomer influence bound (`U / (F + U) <= 1/4`) before accumulation (P2-2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregationWeightPlan {
-    /// Positive baseline contributors in ascending `PeerId` order with scaled weight `w = B * d`.
-    pub baselines: Vec<(PeerId, u64)>,
-    /// Positive newcomer contributors in ascending `PeerId` order with capped weight `w = min(B * d, c)`.
-    pub newcomers: Vec<(PeerId, u64)>,
-    /// Sum of baseline scaled weights `F = sum(B * d)`.
-    pub baseline_total: u128,
-    /// Sum of capped newcomer scaled weights `U <= floor(F / 3)`.
-    pub newcomer_total: u128,
-    /// Per-newcomer coefficient ceiling `c = floor(F / (3 * m_pos))` (`0` when no newcomers or `F == 0`).
-    pub newcomer_cap: u64,
+    baselines: Vec<(PeerId, u64)>,
+    newcomers: Vec<(PeerId, u64)>,
+    baseline_total: u128,
+    newcomer_total: u128,
+    newcomer_cap: u64,
 }
 
 impl AggregationWeightPlan {
+    /// Positive baseline contributors in ascending `PeerId` order with scaled weight `w = B * d`.
+    #[inline]
+    pub fn baselines(&self) -> &[(PeerId, u64)] {
+        &self.baselines
+    }
+
+    /// Positive newcomer contributors in ascending `PeerId` order with capped weight `w = min(B * d, c)`.
+    #[inline]
+    pub fn newcomers(&self) -> &[(PeerId, u64)] {
+        &self.newcomers
+    }
+
+    /// Sum of baseline scaled weights `F = sum(B * d)`.
+    #[inline]
+    pub const fn baseline_total(&self) -> u128 {
+        self.baseline_total
+    }
+
+    /// Sum of capped newcomer scaled weights `U <= floor(F / 3)`.
+    #[inline]
+    pub const fn newcomer_total(&self) -> u128 {
+        self.newcomer_total
+    }
+
+    /// Per-newcomer coefficient ceiling `c = floor(F / (3 * m_pos))` (`0` when no newcomers or `F == 0`).
+    #[inline]
+    pub const fn newcomer_cap(&self) -> u64 {
+        self.newcomer_cap
+    }
+
     /// Combined exact denominator `F + U` (`< 2^50`).
     #[inline]
-    pub fn total_weight(&self) -> u128 {
+    pub const fn total_weight(&self) -> u128 {
         self.baseline_total + self.newcomer_total
     }
 
     /// Returns `true` when `F == 0` (chunk has zero baseline support -> `ZeroDenominator` or `Missing`).
     #[inline]
-    pub fn is_zero_denominator(&self) -> bool {
+    pub const fn is_zero_denominator(&self) -> bool {
         self.baseline_total == 0
+    }
+
+    /// Looks up the exact checked scaled coefficient for `peer` (`None` if zero or omitted).
+    pub fn weight_for(&self, peer: &PeerId) -> Option<u64> {
+        if let Ok(i) = self.baselines.binary_search_by_key(peer, |&(p, _)| p) {
+            return Some(self.baselines[i].1);
+        }
+        if let Ok(i) = self.newcomers.binary_search_by_key(peer, |&(p, _)| p) {
+            return Some(self.newcomers[i].1);
+        }
+        None
+    }
+}
+
+/// Result of deterministic ADR 012 §7.2 screened weighted accumulation for one chunk.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccumulationOutcomeV3 {
+    /// Reduced finite weighted mean in canonical ascending `PeerId` order with exact checked
+    /// denominator `F + U` and sorted positive contributor evidence `(peer, scaled_weight)`.
+    Reduced {
+        /// Weighted mean vector (`len == chunk_len`).
+        mean: Vec<f32>,
+        /// Exact denominator `F + U` (`1..MAX_TOTAL_AGGREGATION_WEIGHT`).
+        denominator: u128,
+        /// Sorted positive contributors whose values were actually accumulated.
+        evidence: Vec<(PeerId, u64)>,
+        /// `true` iff every positive contributor in `evidence` was a baseline peer.
+        baseline_only: bool,
+    },
+    /// Every present baseline participant had zero weight (`F == 0`), so no newcomer may anchor
+    /// the chunk (`ZeroDenominator`).
+    ZeroDenominator,
+    /// Required baseline coverage was missing or incomplete (`Missing`).
+    MissingBaselineCoverage,
+}
+
+/// Pure Sans-I/O deterministic `/3` screened weighted accumulator enforcing that EVERY
+/// contributor (including the local reducer itself) enters strictly through a checked
+/// [`AggregationWeightPlan`] in canonical ascending `PeerId` order (ADR 012 §7.2, P1-17).
+#[derive(Clone, Debug)]
+pub struct ScreenedAccumulatorV3 {
+    chunk_len: usize,
+    max_declaration_w: u64,
+    baselines: BTreeMap<PeerId, (u64, Vec<f32>)>,
+    newcomers: BTreeMap<PeerId, (u64, Vec<f32>)>,
+    missing_or_rejected_baselines: usize,
+}
+
+impl ScreenedAccumulatorV3 {
+    /// Creates an empty screened accumulator for a chunk of `chunk_len` scalars.
+    pub fn new(chunk_len: usize, max_declaration_w: u64) -> Result<Self> {
+        ensure!(chunk_len > 0, "chunk_len must be > 0");
+        ensure!(
+            (1..=MAX_DECLARED_WEIGHT_W).contains(&max_declaration_w),
+            "max_declaration_w out of bounds"
+        );
+        Ok(Self {
+            chunk_len,
+            max_declaration_w,
+            baselines: BTreeMap::new(),
+            newcomers: BTreeMap::new(),
+            missing_or_rejected_baselines: 0,
+        })
+    }
+
+    /// Records a screened contribution (including the reducer's own local tensor when applicable).
+    /// Rejects duplicate peers, wrong lengths, non-finite scalars, and oversize declarations.
+    pub fn push_screened(
+        &mut self,
+        peer: PeerId,
+        declared_weight: u64,
+        is_baseline: bool,
+        values: Vec<f32>,
+    ) -> Result<()> {
+        ensure!(
+            !self.baselines.contains_key(&peer) && !self.newcomers.contains_key(&peer),
+            "duplicate peer in ScreenedAccumulatorV3"
+        );
+        ensure!(
+            declared_weight <= self.max_declaration_w,
+            "declared weight {declared_weight} exceeds W={}",
+            self.max_declaration_w
+        );
+        ensure!(
+            values.len() == self.chunk_len,
+            "chunk length mismatch: got {}, expected {}",
+            values.len(),
+            self.chunk_len
+        );
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "non-finite scalar in screened contribution"
+        );
+        if is_baseline {
+            self.baselines.insert(peer, (declared_weight, values));
+        } else {
+            self.newcomers.insert(peer, (declared_weight, values));
+        }
+        Ok(())
+    }
+
+    /// Records that an expected baseline sender was absent or rejected during screening.
+    pub fn note_missing_or_rejected_baseline(&mut self) {
+        self.missing_or_rejected_baselines = self.missing_or_rejected_baselines.saturating_add(1);
+    }
+
+    /// Seals the screened set, computes the checked [`AggregationWeightPlan`], and deterministically
+    /// accumulates every positive contributor in ascending `PeerId` order using `f64` intermediates.
+    ///
+    /// `min_positive_baselines` enforces backup/quorum baseline minima (use `1` for ordinary primary).
+    pub fn finalize(&self, min_positive_baselines: usize) -> Result<AccumulationOutcomeV3> {
+        let base_decls: Vec<(PeerId, u64)> =
+            self.baselines.iter().map(|(&p, &(d, _))| (p, d)).collect();
+        let new_decls: Vec<(PeerId, u64)> =
+            self.newcomers.iter().map(|(&p, &(d, _))| (p, d)).collect();
+        let plan = compute_aggregation_weights(&base_decls, &new_decls, self.max_declaration_w)?;
+        if plan.is_zero_denominator() {
+            return Ok(if self.missing_or_rejected_baselines > 0 {
+                AccumulationOutcomeV3::MissingBaselineCoverage
+            } else {
+                AccumulationOutcomeV3::ZeroDenominator
+            });
+        }
+        if plan.baselines().len() < min_positive_baselines {
+            return Ok(AccumulationOutcomeV3::MissingBaselineCoverage);
+        }
+
+        // Canonical ascending PeerId replay order independent of network arrival order!
+        let mut ordered: Vec<(PeerId, u64, &[f32])> =
+            Vec::with_capacity(plan.baselines().len() + plan.newcomers().len());
+        for &(p, w) in plan.baselines() {
+            let (_, vals) = self
+                .baselines
+                .get(&p)
+                .context("missing baseline tensor for planned weight")?;
+            ordered.push((p, w, vals.as_slice()));
+        }
+        for &(p, w) in plan.newcomers() {
+            let (_, vals) = self
+                .newcomers
+                .get(&p)
+                .context("missing newcomer tensor for planned weight")?;
+            ordered.push((p, w, vals.as_slice()));
+        }
+        ordered.sort_by_key(|&(p, _, _)| p);
+
+        let denom = plan.total_weight();
+        let denom_f64 = denom as f64;
+        let mut acc = vec![0.0f64; self.chunk_len];
+        let mut evidence = Vec::with_capacity(ordered.len());
+        for (p, w, vals) in ordered {
+            let wf = w as f64;
+            for (slot, &v) in acc.iter_mut().zip(vals.iter()) {
+                *slot += wf * f64::from(v);
+            }
+            evidence.push((p, w));
+        }
+        let mut mean = Vec::with_capacity(self.chunk_len);
+        for sum in acc {
+            let m = (sum / denom_f64) as f32;
+            ensure!(m.is_finite(), "non-finite weighted mean after reduction");
+            mean.push(m);
+        }
+        Ok(AccumulationOutcomeV3::Reduced {
+            mean,
+            denominator: denom,
+            evidence,
+            baseline_only: plan.newcomers().is_empty(),
+        })
     }
 }
 
@@ -1187,12 +1515,13 @@ mod tests {
         assert!(node3.is_banned(&peer(5)));
     }
 
-    /// Scenario: Flood `SentinelGate` with 64 Sybil newcomer samples (`is_baseline = false`)
-    /// after calibrating on clean baseline samples (`is_baseline = true`), and verify mixed
-    /// means (`baseline_only_transcript = false`) also never pollute adaptive `Q3`/`IQR`/`EMA`.
-    /// Guarantees: Every newcomer is still screened against the frozen baseline threshold,
-    /// while `Q3`/`IQR`/`EMA` stay byte-identical and immune to Sybil quantile poisoning
-    /// (ADR 012 §7.2, Carbon P0-3).
+    /// Scenario: Calibrate `SentinelGate` via settlement-bound rounds (`begin_round_settlement` /
+    /// `settle_round`), flood 64 accepted newcomer contributions (`is_baseline = false`) and mixed
+    /// newcomer means (`classify_mean_isolated_for(..., false)`), cancel/discard an unsettled round,
+    /// replay late callbacks with stale tokens, and inject a NaN `SignalScore`.
+    /// Guarantees: Exact EMA bits, history lengths, warmup counts, and frozen thresholds stay
+    /// byte-identical to an unflooded reference gate; unsettled/discarded rounds and stale tokens
+    /// never pollute adaptive history; and non-finite scores fail closed (ADR 012 §7.2, P0-10, P1-19, P2-3).
     #[test]
     fn adaptive_isolation_blocks_sybil_quantile_poisoning() -> Result<()> {
         let cfg = SentinelConfig {
@@ -1204,102 +1533,219 @@ mod tests {
         let mut gate = SentinelGate::new(cfg)?;
         let mut clean_gate = SentinelGate::new(cfg)?;
 
-        // Warm up both gates with identical clean remote baseline samples (~0.02 rel_l2).
+        let clean_s = SignalScore {
+            rel_l2: 0.02,
+            cosine_dist: 0.001,
+            max_delta: 0.05,
+            reference_bucket: 0,
+        };
+        // Warm up both gates with identical settled baseline contributions + baseline-only means.
         for r in 1..=6u64 {
-            gate.begin_round(r);
-            clean_gate.begin_round(r);
-            let s = SignalScore {
-                rel_l2: 0.02,
-                cosine_dist: 0.001,
-                max_delta: 0.05,
-                reference_bucket: 0,
-            };
+            let t_g = gate.begin_round_settlement(r);
+            let t_c = clean_gate.begin_round_settlement(r);
             assert!(
-                gate.classify_contribution_isolated(peer(1), 0, 100, s, true)
+                gate.classify_contribution_isolated_for(t_g, peer(1), 0, 100, clean_s, true)
                     .accept
             );
             assert!(
                 clean_gate
-                    .classify_contribution_isolated(peer(1), 0, 100, s, true)
+                    .classify_contribution_isolated_for(t_c, peer(1), 0, 100, clean_s, true)
+                    .accept
+            );
+            assert!(
+                gate.classify_mean_isolated_for(t_g, peer(1), 0, clean_s, true)
+                    .accept
+            );
+            assert!(
+                clean_gate
+                    .classify_mean_isolated_for(t_c, peer(1), 0, clean_s, true)
+                    .accept
+            );
+            assert!(gate.settle_round(t_g));
+            assert!(clean_gate.settle_round(t_c));
+        }
+
+        // Round 7: Flood 64 accepted newcomer contributions + 8 mixed newcomer means into `gate`,
+        // plus inject a NaN score (P2-3), and settle cleanly.
+        let t_g7 = gate.begin_round_settlement(7);
+        let t_c7 = clean_gate.begin_round_settlement(7);
+        let sybil_score = SignalScore {
+            rel_l2: 0.049,
+            cosine_dist: 0.01,
+            max_delta: 0.05,
+            reference_bucket: 0,
+        };
+        for i in 10..74u8 {
+            assert!(
+                gate.classify_contribution_isolated_for(
+                    t_g7,
+                    peer(i),
+                    u32::from(i),
+                    100,
+                    sybil_score,
+                    false
+                )
+                .accept
+            );
+        }
+        for i in 100..108u8 {
+            assert!(
+                gate.classify_mean_isolated_for(t_g7, peer(i), u32::from(i), sybil_score, false)
                     .accept
             );
         }
-
-        // Round 7: 64 Sybil newcomers send borderline high-rel_l2 (0.049, just under min floor 0.05)
-        // or elevated samples; `gate` screens them without staging them into baseline history!
-        gate.begin_round(7);
-        clean_gate.begin_round(7);
-        for i in 10..74u8 {
-            let sybil_score = SignalScore {
-                rel_l2: 0.049,
-                cosine_dist: 0.01,
-                max_delta: 0.05,
-                reference_bucket: 0,
-            };
-            let dec = gate.classify_contribution_isolated(peer(i), 0, 100, sybil_score, false);
-            assert!(dec.accept);
-        }
-
-        // Round 8: Advance and test an anomalous 0.12 rel_l2 payload on BOTH gates -> identical rejection!
-        gate.begin_round(8);
-        clean_gate.begin_round(8);
-        let attack = SignalScore {
-            rel_l2: 0.12,
-            cosine_dist: 0.05,
-            max_delta: 0.5,
+        let nan_score = SignalScore {
+            rel_l2: f64::NAN,
+            cosine_dist: 0.0,
+            max_delta: 0.0,
             reference_bucket: 0,
         };
-        let d_gate = gate.classify_contribution_isolated(peer(200), 0, 100, attack, false);
-        let d_clean = clean_gate.classify_contribution_isolated(peer(200), 0, 100, attack, false);
-        assert!(!d_gate.accept && !d_clean.accept);
-        assert_eq!(d_gate.flagged, d_clean.flagged);
+        assert!(
+            !gate
+                .classify_contribution_isolated_for(t_g7, peer(250), 0, 100, nan_score, true)
+                .accept
+        );
+        assert!(gate.settle_round(t_g7));
+        assert!(clean_gate.settle_round(t_c7));
+
+        // Round 8: Stage a baseline sample in `gate`, then DISCARD (cancelled round) AND test a
+        // late callback with the discarded token `t_g8`!
+        let t_g8 = gate.begin_round_settlement(8);
+        let t_c8 = clean_gate.begin_round_settlement(8);
+        let cancelled_s = SignalScore {
+            rel_l2: 0.048,
+            cosine_dist: 0.01,
+            max_delta: 0.05,
+            reference_bucket: 0,
+        };
+        assert!(
+            gate.classify_contribution_isolated_for(t_g8, peer(2), 0, 100, cancelled_s, true)
+                .accept
+        );
+        assert!(gate.discard_round(t_g8));
+        // Late callback on discarded token MUST NOT stage or settle!
+        assert!(
+            gate.classify_contribution_isolated_for(t_g8, peer(3), 1, 100, cancelled_s, true)
+                .accept
+        );
+        assert!(!gate.settle_round(t_g8));
+        assert!(clean_gate.discard_round(t_c8));
+
+        // Round 9: Unsettled round (never calling settle_round) auto-discards on round 10!
+        let t_g9 = gate.begin_round_settlement(9);
+        assert!(
+            gate.classify_contribution_isolated_for(t_g9, peer(4), 0, 100, cancelled_s, true)
+                .accept
+        );
+        let _t_g10 = gate.begin_round_settlement(10);
+        let _t_c10 = clean_gate.begin_round_settlement(10);
+        // Late discard with old token `t_g9` MUST NOT clear round 10!
+        assert!(!gate.discard_round(t_g9));
+
+        // Direct EMA bits, history length, and threshold equality across BOTH monitors (P1-19)!
+        for kind in [FaultKind::ContributionAnomaly, FaultKind::MeanAnomaly] {
+            let snap_g = gate.monitor_snapshot(kind, 0).unwrap();
+            let snap_c = clean_gate.monitor_snapshot(kind, 0).unwrap();
+            assert_eq!(snap_g, snap_c, "monitor snapshot drifted for {kind:?}");
+            assert_eq!(snap_g.history_len, 6);
+        }
         Ok(())
     }
 
-    /// Scenario: Compute ADR 012 §7.2 aggregation weight plans across zero-baseline,
-    /// oversize declaration, 250 zero-work Sybil dilution, and 255 positive-newcomer flood cases.
-    /// Guarantees: Oversize declarations fail closed, zero baseline yields `ZeroDenominator`,
-    /// 250 zero-work newcomers do NOT dilute `m_pos` or shrink an honest newcomer's weight,
-    /// and 255 positive newcomers satisfy `U / (F + U) <= 1/4`, `c >= 1`, and `F + U < 2^50`
-    /// (ADR 012 §7.2, P0-05, Carbon P0-3).
+    /// Scenario: Compute ADR 012 §7.2 aggregation weight plans across zero-baseline, oversize
+    /// declaration, 250 zero-work Sybil dilution, 255 positive-newcomer flood, and deterministic
+    /// replay through `ScreenedAccumulatorV3` under reversed arrival orders.
+    /// Guarantees: Oversize declarations fail closed, zero baseline yields `ZeroDenominator` (or
+    /// `MissingBaselineCoverage` when a baseline dropped), 250 zero-work newcomers do NOT dilute
+    /// `m_pos`, 255 positive newcomers satisfy `U / (F + U) <= 1/4`, `c >= 1`, `F + U < 2^50`, and
+    /// `ScreenedAccumulatorV3` produces bit-identical means regardless of arrival order (ADR 012 §7.2, P0-05, P1-17, P2-2).
     #[test]
     fn newcomer_aggregation_weight_cap_and_zero_dilution_immunity() -> Result<()> {
         let w_max = 10_000u64;
+        let peer16 = |n: u16| {
+            let mut p = [0u8; 32];
+            p[0..2].copy_from_slice(&n.to_be_bytes());
+            p
+        };
+
         // 1. Oversize declaration rejected.
-        assert!(compute_aggregation_weights(&[(peer(1), w_max + 1)], &[], w_max).is_err());
+        assert!(compute_aggregation_weights(&[(peer16(1), w_max + 1)], &[], w_max).is_err());
 
         // 2. Zero baseline -> empty zero-denominator plan even with positive newcomers.
-        let zero_plan = compute_aggregation_weights(&[], &[(peer(2), 100)], w_max)?;
+        let zero_plan = compute_aggregation_weights(&[], &[(peer16(2), 100)], w_max)?;
         assert!(zero_plan.is_zero_denominator());
-        assert!(zero_plan.newcomers.is_empty());
+        assert!(zero_plan.newcomers().is_empty());
         assert_eq!(zero_plan.total_weight(), 0);
 
-        // 3. 250 zero-work Sybils + 1 honest newcomer alongside 1 baseline -> m_pos == 1 (ZERO dilution!).
-        let mut sybil_roster: Vec<(PeerId, u64)> = (10..=255u8).map(|i| (peer(i), 0u64)).collect();
-        sybil_roster.push((peer(5), 500));
-        let plan_no_dilute = compute_aggregation_weights(&[(peer(1), 1000)], &sybil_roster, w_max)?;
-        assert_eq!(plan_no_dilute.newcomers.len(), 1);
-        assert_eq!(plan_no_dilute.newcomer_cap, (1000 * 1024) / 3);
-        assert_eq!(plan_no_dilute.newcomers[0].1, plan_no_dilute.newcomer_cap);
+        // 3. Exactly 250 zero-work Sybils + 1 honest newcomer alongside 1 baseline -> m_pos == 1!
+        let mut sybil_roster: Vec<(PeerId, u64)> =
+            (10..260u16).map(|i| (peer16(i), 0u64)).collect();
+        assert_eq!(sybil_roster.len(), 250);
+        sybil_roster.push((peer16(5), 500));
+        let plan_no_dilute =
+            compute_aggregation_weights(&[(peer16(1), 1000)], &sybil_roster, w_max)?;
+        assert_eq!(plan_no_dilute.newcomers().len(), 1);
+        assert_eq!(plan_no_dilute.newcomer_cap(), (1000 * 1024) / 3);
+        assert_eq!(
+            plan_no_dilute.newcomers()[0].1,
+            plan_no_dilute.newcomer_cap()
+        );
 
         // 4. 1 minimal-weight baseline (d=1) + 255 max-weight newcomers -> c >= 1 and 4*U <= F+U < 2^50!
-        let big_newcomers: Vec<(PeerId, u64)> = (1..=255u8).map(|i| (peer(i), w_max)).collect();
-        let flood_plan = compute_aggregation_weights(&[(peer(0), 1)], &big_newcomers, w_max)?;
-        assert!(flood_plan.newcomer_cap >= 1);
-        assert!(4 * flood_plan.newcomer_total <= flood_plan.total_weight());
+        let big_newcomers: Vec<(PeerId, u64)> = (1..=255u16).map(|i| (peer16(i), w_max)).collect();
+        let flood_plan = compute_aggregation_weights(&[(peer16(0), 1)], &big_newcomers, w_max)?;
+        assert!(flood_plan.newcomer_cap() >= 1);
+        assert!(4 * flood_plan.newcomer_total() <= flood_plan.total_weight());
         assert!(flood_plan.total_weight() < MAX_TOTAL_AGGREGATION_WEIGHT);
 
         // 5. Extreme W = u32::MAX with 1 baseline + 255 newcomers stays exact in binary64 (< 2^50).
-        let max_newcomers: Vec<(PeerId, u64)> = (1..=255u8)
-            .map(|i| (peer(i), MAX_DECLARED_WEIGHT_W))
+        let max_newcomers: Vec<(PeerId, u64)> = (1..=255u16)
+            .map(|i| (peer16(i), MAX_DECLARED_WEIGHT_W))
             .collect();
         let extreme = compute_aggregation_weights(
-            &[(peer(0), MAX_DECLARED_WEIGHT_W)],
+            &[(peer16(0), MAX_DECLARED_WEIGHT_W)],
             &max_newcomers,
             MAX_DECLARED_WEIGHT_W,
         )?;
-        assert!(4 * extreme.newcomer_total <= extreme.total_weight());
+        assert!(4 * extreme.newcomer_total() <= extreme.total_weight());
         assert!(extreme.total_weight() < MAX_TOTAL_AGGREGATION_WEIGHT);
+
+        // 6. ScreenedAccumulatorV3 deterministic canonical order & Missing vs ZeroDenominator (P1-17).
+        let mut acc_a = ScreenedAccumulatorV3::new(3, w_max)?;
+        acc_a.push_screened(peer16(1), 100, true, vec![1.0, 2.0, 3.0])?;
+        acc_a.push_screened(peer16(2), 100, false, vec![9.0, 9.0, 9.0])?;
+        let mut acc_b = ScreenedAccumulatorV3::new(3, w_max)?;
+        acc_b.push_screened(peer16(2), 100, false, vec![9.0, 9.0, 9.0])?;
+        acc_b.push_screened(peer16(1), 100, true, vec![1.0, 2.0, 3.0])?;
+        let out_a = acc_a.finalize(1)?;
+        let out_b = acc_b.finalize(1)?;
+        assert_eq!(out_a, out_b);
+        let AccumulationOutcomeV3::Reduced {
+            mean,
+            baseline_only,
+            evidence,
+            ..
+        } = out_a
+        else {
+            panic!("expected Reduced outcome");
+        };
+        assert!(!baseline_only);
+        assert_eq!(evidence.len(), 2);
+        // Baseline weight = 102400, newcomer capped at floor(102400/3) = 34133 (<= 1/4 of total).
+        // Mean of (1.0 with 3/4 weight, 9.0 with 1/4 weight) <= 3.0!
+        assert!(mean[0] <= 3.0001 && mean[0] >= 2.999);
+
+        let mut acc_zero = ScreenedAccumulatorV3::new(2, w_max)?;
+        acc_zero.push_screened(peer16(1), 0, true, vec![0.0, 0.0])?;
+        assert_eq!(
+            acc_zero.finalize(1)?,
+            AccumulationOutcomeV3::ZeroDenominator
+        );
+        acc_zero.note_missing_or_rejected_baseline();
+        assert_eq!(
+            acc_zero.finalize(1)?,
+            AccumulationOutcomeV3::MissingBaselineCoverage
+        );
         Ok(())
     }
 }

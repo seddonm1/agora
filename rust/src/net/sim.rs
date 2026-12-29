@@ -4294,6 +4294,77 @@ pub mod partial_harness {
             })
         }
 
+        /// Enables ADR 012 §5 local peer scoring on this simulated Partial node (both outbound
+        /// routing and inbound pre-admission enforcement on stage `k > 0`).
+        pub fn enable_peer_scoring(&mut self) -> Result<()> {
+            self.config.peer_scoring_enabled = true;
+            if self.stage_id > 0 {
+                self.node.register_pipeline_service(
+                    self.config.clone(),
+                    self.owner.clone(),
+                    self.shared.clone(),
+                    None,
+                )?;
+            }
+            Ok(())
+        }
+
+        /// Returns a read-only snapshot of one `PipelineEdge` peer score entry from live transport state.
+        pub fn edge_score_snapshot(
+            &self,
+            stage_id: StageId,
+            peer: PeerId,
+        ) -> Option<crate::net::protocol::peer_score::PeerScoreEntry> {
+            let now = self.node.fabric.elapsed();
+            self.shared.lock().unwrap().scores.entry_at(
+                crate::net::protocol::peer_score::ScoreKey {
+                    run_id: self.config.run_id,
+                    stage_id,
+                    peer,
+                    service: crate::net::protocol::peer_score::ServiceKind::PipelineEdge,
+                },
+                now,
+            )
+        }
+
+        /// Returns the current `ScoreClass` of `peer` on `(stage_id, PipelineEdge)` in live transport state.
+        pub fn edge_score_class(
+            &self,
+            stage_id: StageId,
+            peer: PeerId,
+        ) -> crate::net::protocol::peer_score::ScoreClass {
+            let now = self.node.fabric.elapsed();
+            self.shared.lock().unwrap().scores.classify(
+                crate::net::protocol::peer_score::ScoreKey {
+                    run_id: self.config.run_id,
+                    stage_id,
+                    peer,
+                    service: crate::net::protocol::peer_score::ServiceKind::PipelineEdge,
+                },
+                now,
+            )
+        }
+
+        /// Records a direct `PipelineEdge` score outcome in this node's live transport table for DST.
+        pub fn inject_edge_score_for_test(
+            &self,
+            stage_id: StageId,
+            peer: PeerId,
+            outcome: crate::net::protocol::peer_score::ScoreOutcome,
+        ) {
+            let now = self.node.fabric.elapsed();
+            self.shared.lock().unwrap().scores.record(
+                crate::net::protocol::peer_score::ScoreKey {
+                    run_id: self.config.run_id,
+                    stage_id,
+                    peer,
+                    service: crate::net::protocol::peer_score::ServiceKind::PipelineEdge,
+                },
+                outcome,
+                now,
+            );
+        }
+
         /// Runs one complete driver attempt from stage 0, returning `(mean_loss, window, forward_bytes, backward_bytes)`.
         pub async fn drive_step(
             &self,

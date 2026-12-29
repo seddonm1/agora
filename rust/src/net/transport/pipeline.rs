@@ -41,7 +41,7 @@ use crate::{
     net::protocol::{
         PeerId, RunId,
         matchmaking::RoundLimits,
-        peer_score::{PeerScoreTable, ScoreKey, ScoreOutcome, ServiceKind},
+        peer_score::{PeerScoreTable, ScoreClass, ScoreKey, ScoreOutcome, ServiceKind},
         pipeline::{
             Attempt, Control, EdgeMachine, EdgeTranscript, EndpointRef, GuardRejectionReport,
             MAX_PIPELINE_CONTROL_BYTES, MAX_WINDOW, OpenBody, PIPELINE_ALPN, PIPELINE_GUARDED_ALPN,
@@ -107,6 +107,9 @@ pub(crate) struct PipelineConfig {
     pub timeout: Duration,
     /// `true` when operating on pre-commit guarded `agora/pipeline/2` (ADR 011 §8.5).
     pub guarded: bool,
+    /// `true` when ADR 012 §5 local peer scoring & 1-in-8 probing is enabled for this run.
+    /// Defaults to `false` so legacy `/1` and `/2` runs preserve exact ADR 008 routing/cooldowns (P0-1).
+    pub peer_scoring_enabled: bool,
 }
 
 impl PipelineConfig {
@@ -171,12 +174,21 @@ impl PipelineConfig {
             max_activation_bytes,
             timeout,
             guarded: false,
+            peer_scoring_enabled: false,
         })
     }
 
     /// Enables or disables guarded `agora/pipeline/2` pre-commit validation (ADR 011 §8.5).
     pub(crate) fn with_guarded(mut self, guarded: bool) -> Self {
         self.guarded = guarded;
+        self
+    }
+
+    /// Enables or disables ADR 012 §5 local peer scoring on this pipeline endpoint (decoupled from
+    /// `guarded` because pipeline ALPN and SPARTA run version are independent — P0-1).
+    #[allow(dead_code)]
+    pub(crate) fn with_peer_scoring(mut self, enabled: bool) -> Self {
+        self.peer_scoring_enabled = enabled;
         self
     }
 
@@ -216,6 +228,33 @@ fn edge_exchange_id(attempt: Attempt) -> u64 {
     u64::from_le_bytes(out)
 }
 
+/// RAII guard holding one reference-counted active pin in [`PeerScoreTable`] while a pipeline
+/// edge is dialing or admitted, preventing eviction and probe substitution (P1-14).
+struct ScorePinGuard {
+    shared: Arc<Mutex<PipelineSharedState>>,
+    key: ScoreKey,
+}
+
+impl ScorePinGuard {
+    fn try_acquire(
+        shared: &Arc<Mutex<PipelineSharedState>>,
+        key: ScoreKey,
+        now: Duration,
+    ) -> Option<Self> {
+        let ok = shared.lock().unwrap().scores.acquire_pin(key, now);
+        ok.then(|| Self {
+            shared: shared.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for ScorePinGuard {
+    fn drop(&mut self) {
+        self.shared.lock().unwrap().scores.release_pin(self.key);
+    }
+}
+
 /// Shared mutable pipeline routing, replay, scoring, and SENTINEL state for one endpoint.
 pub(crate) struct PipelineSharedState {
     pub replay: ReplayGuard,
@@ -247,9 +286,12 @@ impl PipelineSharedState {
         }
     }
 
-    /// Records a coalesced ADR 012 §5 `PipelineEdge` observation for one attempt.
-    pub(crate) fn record_edge_score(
+    /// Observes and immediately finalizes one standalone ADR 012 §5 `PipelineEdge` outcome
+    /// (gated on `enabled` so legacy `/1` and `/2` runs stay completely unaffected — P0-1).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_edge_score(
         &mut self,
+        enabled: bool,
         run_id: RunId,
         stage_id: StageId,
         peer: PeerId,
@@ -257,17 +299,23 @@ impl PipelineSharedState {
         outcome: ScoreOutcome,
         now: Duration,
     ) {
+        if !enabled || outcome == ScoreOutcome::NoChange {
+            return;
+        }
+        let exch = edge_exchange_id(attempt);
         let key = ScoreKey {
             run_id,
             stage_id,
             peer,
             service: ServiceKind::PipelineEdge,
         };
-        self.scores
-            .record_coalesced(edge_exchange_id(attempt), key, outcome, now);
+        if self.scores.observe_incident(exch, key, outcome, now) {
+            let _ = self.scores.finalize_incident(exch, key, now);
+        }
     }
 
-    /// Clears route cooldowns and active caller tracking for a banned peer.
+    /// Clears route cooldowns and failed-route rotation memory for a banned peer.
+    /// Active inbound/outbound call guards own their own RAII cleanup on drop/cancellation (P2-4).
     pub(crate) fn on_peer_banned(&mut self, peer: PeerId) {
         self.cooldowns.clear_peer(peer);
         self.last_failed_route.retain(|_, p| *p != peer);
@@ -1064,6 +1112,59 @@ async fn wait_sparta_pressure(
     Ok(())
 }
 
+/// Typed wire error distinguishing local cancellation/parent disconnect from remote transport
+/// failure and genuine malformed/trailing-bytes protocol violations (ADR 012 §5, P0-2, P0-4).
+enum WireError {
+    Cancelled(anyhow::Error),
+    ParentDisconnected(anyhow::Error),
+    TransportOrTimeout(anyhow::Error),
+    Protocol(anyhow::Error),
+}
+
+impl WireError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Cancelled(e)
+            | Self::ParentDisconnected(e)
+            | Self::TransportOrTimeout(e)
+            | Self::Protocol(e) => e,
+        }
+    }
+
+    fn score_outcome(&self) -> ScoreOutcome {
+        match self {
+            Self::Cancelled(_) | Self::ParentDisconnected(_) => ScoreOutcome::NoChange,
+            Self::TransportOrTimeout(_) => ScoreOutcome::TransientFailure,
+            Self::Protocol(_) => ScoreOutcome::ProtocolViolation,
+        }
+    }
+}
+
+/// Maps an outbound dial error to a score outcome, avoiding penalizing healthy peers for local
+/// cancellation, revoked pins, or local resource/connection caps (P0-2).
+fn classify_dial_error(
+    err: &anyhow::Error,
+    stop: &CancellationToken,
+    cancel: &AttemptCancel,
+) -> ScoreOutcome {
+    if stop.is_cancelled() || cancel.is_cancelled() {
+        return ScoreOutcome::NoChange;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("revoked")
+        || msg.contains("pin")
+        || msg.contains("budget")
+        || msg.contains("cancelled")
+        || msg.contains("outbound connection")
+        || msg.contains("connection limit")
+        || msg.contains("cap")
+    {
+        ScoreOutcome::NoChange
+    } else {
+        ScoreOutcome::TransientFailure
+    }
+}
+
 async fn write_all_checked<S: SendHalf>(
     tx: &mut S,
     buf: &[u8],
@@ -1080,55 +1181,75 @@ async fn write_all_checked<S: SendHalf>(
     }
 }
 
+async fn read_exact_typed<R: RecvHalf>(
+    rx: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> std::result::Result<(), WireError> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(WireError::Cancelled(anyhow::anyhow!("pipeline read cancelled"))),
+        res = timeout_at(deadline, rx.read_exact(buf)) => {
+            match res {
+                Err(_) => Err(WireError::TransportOrTimeout(anyhow::anyhow!("pipeline read timed out"))),
+                Ok(Err(e)) => Err(WireError::TransportOrTimeout(e)),
+                Ok(Ok(())) => Ok(()),
+            }
+        }
+    }
+}
+
 async fn read_exact_checked<R: RecvHalf>(
     rx: &mut R,
     buf: &mut [u8],
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<()> {
-    tokio::select! {
-        biased;
-        _ = stop.cancelled() => bail!("pipeline read cancelled"),
-        res = timeout_at(deadline, rx.read_exact(buf)) => {
-            res.map_err(|_| anyhow::anyhow!("pipeline read timed out"))??;
-            Ok(())
-        }
-    }
+    read_exact_typed(rx, buf, deadline, stop)
+        .await
+        .map_err(WireError::into_error)
 }
 
 /// Reads exact bytes from `rx` while simultaneously monitoring an idle parent send half
 /// `parent_tx.stopped()` for upstream cancellation/reset (P1-27).
-async fn read_exact_with_parent<R: RecvHalf, PS: SendHalf>(
+async fn read_exact_with_parent_typed<R: RecvHalf, PS: SendHalf>(
     rx: &mut R,
     parent_tx: &mut PS,
     buf: &mut [u8],
     deadline: Instant,
     stop: &CancellationToken,
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     tokio::select! {
         biased;
-        _ = stop.cancelled() => bail!("pipeline read cancelled"),
-        _ = parent_tx.stopped() => bail!("parent disconnected while waiting on child"),
+        _ = stop.cancelled() => Err(WireError::Cancelled(anyhow::anyhow!("pipeline read cancelled"))),
+        _ = parent_tx.stopped() => Err(WireError::ParentDisconnected(anyhow::anyhow!("parent disconnected while waiting on child"))),
         res = timeout_at(deadline, rx.read_exact(buf)) => {
-            res.map_err(|_| anyhow::anyhow!("pipeline read timed out"))??;
-            Ok(())
+            match res {
+                Err(_) => Err(WireError::TransportOrTimeout(anyhow::anyhow!("pipeline read timed out"))),
+                Ok(Err(e)) => Err(WireError::TransportOrTimeout(e)),
+                Ok(Ok(())) => Ok(()),
+            }
         }
     }
 }
 
-async fn expect_eof_checked<R: RecvHalf>(
+async fn expect_eof_typed<R: RecvHalf>(
     rx: &mut R,
     deadline: Instant,
     stop: &CancellationToken,
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     let mut probe = [0u8; 1];
     tokio::select! {
         biased;
-        _ = stop.cancelled() => bail!("pipeline EOF wait cancelled"),
+        _ = stop.cancelled() => Err(WireError::Cancelled(anyhow::anyhow!("pipeline EOF wait cancelled"))),
         res = timeout_at(deadline, rx.read(&mut probe)) => {
-            let maybe = res.map_err(|_| anyhow::anyhow!("pipeline EOF wait timed out"))??;
-            ensure!(maybe.is_none(), "trailing bytes before pipeline EOF");
-            Ok(())
+            match res {
+                Err(_) => Err(WireError::TransportOrTimeout(anyhow::anyhow!("pipeline EOF wait timed out"))),
+                Ok(Err(e)) => Err(WireError::TransportOrTimeout(e)),
+                Ok(Ok(Some(_))) => Err(WireError::Protocol(anyhow::anyhow!("trailing bytes before pipeline EOF"))),
+                Ok(Ok(None)) => Ok(()),
+            }
         }
     }
 }
@@ -1171,6 +1292,52 @@ async fn write_control<S: SendHalf>(
     Ok(hash)
 }
 
+async fn read_control_typed<R: RecvHalf>(
+    rx: &mut R,
+    scratch: &mut [u8],
+    verify_scratch: &mut Vec<u8>,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> std::result::Result<(Control, Digest), WireError> {
+    let mut len_buf = [0u8; 4];
+    read_exact_typed(rx, &mut len_buf, deadline, stop).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if !(1..=MAX_PIPELINE_CONTROL_BYTES).contains(&len) || len > scratch.len() {
+        return Err(WireError::Protocol(anyhow::anyhow!(
+            "pipeline control length {len} out of bounds"
+        )));
+    }
+    read_exact_typed(rx, &mut scratch[..len], deadline, stop).await?;
+    let ctrl = decode_control_body_with_scratch(&scratch[..len], verify_scratch)
+        .map_err(WireError::Protocol)?;
+    let hash = hash_tagged("control", &[&scratch[..len]]);
+    Ok((ctrl, hash))
+}
+
+/// Reads a child control frame while monitoring parent disconnect via `parent_tx.stopped()` (P1-27).
+async fn read_control_with_parent_typed<R: RecvHalf, PS: SendHalf>(
+    rx: &mut R,
+    parent_tx: &mut PS,
+    scratch: &mut [u8],
+    verify_scratch: &mut Vec<u8>,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> std::result::Result<(Control, Digest), WireError> {
+    let mut len_buf = [0u8; 4];
+    read_exact_with_parent_typed(rx, parent_tx, &mut len_buf, deadline, stop).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if !(1..=MAX_PIPELINE_CONTROL_BYTES).contains(&len) || len > scratch.len() {
+        return Err(WireError::Protocol(anyhow::anyhow!(
+            "pipeline control length {len} out of bounds"
+        )));
+    }
+    read_exact_with_parent_typed(rx, parent_tx, &mut scratch[..len], deadline, stop).await?;
+    let ctrl = decode_control_body_with_scratch(&scratch[..len], verify_scratch)
+        .map_err(WireError::Protocol)?;
+    let hash = hash_tagged("control", &[&scratch[..len]]);
+    Ok((ctrl, hash))
+}
+
 async fn read_control<R: RecvHalf>(
     rx: &mut R,
     scratch: &mut [u8],
@@ -1178,20 +1345,11 @@ async fn read_control<R: RecvHalf>(
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<(Control, Digest)> {
-    let mut len_buf = [0u8; 4];
-    read_exact_checked(rx, &mut len_buf, deadline, stop).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    ensure!(
-        (1..=MAX_PIPELINE_CONTROL_BYTES).contains(&len) && len <= scratch.len(),
-        "pipeline control length {len} out of bounds"
-    );
-    read_exact_checked(rx, &mut scratch[..len], deadline, stop).await?;
-    let ctrl = decode_control_body_with_scratch(&scratch[..len], verify_scratch)?;
-    let hash = hash_tagged("control", &[&scratch[..len]]);
-    Ok((ctrl, hash))
+    read_control_typed(rx, scratch, verify_scratch, deadline, stop)
+        .await
+        .map_err(WireError::into_error)
 }
 
-/// Reads a child control frame while monitoring parent disconnect via `parent_tx.stopped()` (P1-27).
 async fn read_control_with_parent<R: RecvHalf, PS: SendHalf>(
     rx: &mut R,
     parent_tx: &mut PS,
@@ -1200,17 +1358,9 @@ async fn read_control_with_parent<R: RecvHalf, PS: SendHalf>(
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<(Control, Digest)> {
-    let mut len_buf = [0u8; 4];
-    read_exact_with_parent(rx, parent_tx, &mut len_buf, deadline, stop).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    ensure!(
-        (1..=MAX_PIPELINE_CONTROL_BYTES).contains(&len) && len <= scratch.len(),
-        "pipeline control length {len} out of bounds"
-    );
-    read_exact_with_parent(rx, parent_tx, &mut scratch[..len], deadline, stop).await?;
-    let ctrl = decode_control_body_with_scratch(&scratch[..len], verify_scratch)?;
-    let hash = hash_tagged("control", &[&scratch[..len]]);
-    Ok((ctrl, hash))
+    read_control_with_parent_typed(rx, parent_tx, scratch, verify_scratch, deadline, stop)
+        .await
+        .map_err(WireError::into_error)
 }
 
 /// Streams a `TargetsU32` tensor (`[b, T]`) in bounded 1,024-element records + 32-byte trailer.
@@ -1486,6 +1636,9 @@ async fn read_cut_tensor<R: RecvHalf>(
 /// Selects up to 2 distinct `Partial(target_stage)` candidates (and optionally up to 1 `Full`
 /// fallback candidate when `allow_full` is true), filtering shape-incompatible capacities BEFORE
 /// truncating and deprioritizing the last failed route for alternate rotation (P1-24).
+///
+/// When `cfg.peer_scoring_enabled` is `false`, uses the untouched legacy ADR 008 routing path
+/// (P0-1). Returns `(candidates, optional_probe_peer, min_slot_bytes)`.
 #[allow(clippy::too_many_arguments)]
 fn select_edge_candidates(
     cfg: &PipelineConfig,
@@ -1500,7 +1653,7 @@ fn select_edge_candidates(
     now_mono: Duration,
     is_banned: impl Fn(&PeerId) -> bool,
     shared: &mut PipelineSharedState,
-) -> Result<Vec<PipelineFact>> {
+) -> Result<(Vec<PipelineFact>, Option<PeerId>, u64)> {
     // Lower bound on single-stage activation slot bytes for capacity pre-filtering (P1-24).
     let min_slot = slot_activation_bytes(
         &cfg.pipeline,
@@ -1518,10 +1671,37 @@ fn select_edge_candidates(
     }
     let attempt_bytes = postcard::to_allocvec(&attempt)?;
     let excluded = BTreeSet::new();
-    let active_calls = &shared.active_calls;
-    let cooldowns = &shared.cooldowns;
-    let scores = &mut shared.scores;
-    let mut ranked = dir.route_candidates_scored(
+    let last_failed = shared
+        .last_failed_route
+        .get(&(cfg.run_id, target_stage))
+        .copied();
+    if cfg.peer_scoring_enabled {
+        let active_calls = &shared.active_calls;
+        let cooldowns = &shared.cooldowns;
+        let scores = &mut shared.scores;
+        let plan = dir.route_candidates_scored_plan(
+            cfg.run_id,
+            cfg.pipeline.digest(),
+            cfg.pipeline.stage_count(),
+            cfg.limits,
+            target_stage,
+            self_peer,
+            &attempt_bytes,
+            now_unix_us,
+            None,
+            is_banned,
+            &excluded,
+            cooldowns,
+            now_mono,
+            |p| active_calls.get(p).copied().unwrap_or(0),
+            allow_full,
+            last_failed,
+            scores,
+        );
+        return Ok((plan.candidates, plan.probe_peer, min_slot));
+    }
+
+    let mut ranked = dir.route_candidates(
         cfg.run_id,
         cfg.pipeline.digest(),
         cfg.pipeline.stage_count(),
@@ -1533,13 +1713,12 @@ fn select_edge_candidates(
         None,
         is_banned,
         &excluded,
-        cooldowns,
+        &shared.cooldowns,
         now_mono,
-        |p| active_calls.get(p).copied().unwrap_or(0),
-        scores,
+        |p| shared.active_calls.get(p).copied().unwrap_or(0),
     );
     // Rotate last failed peer to the back of its role class if alternatives exist (P1-24).
-    if let Some(&prev_bad) = shared.last_failed_route.get(&(cfg.run_id, target_stage))
+    if let Some(prev_bad) = last_failed
         && let Some(pos) = ranked.iter().position(|f| f.record.peer == prev_bad)
     {
         let role = ranked[pos].record.role;
@@ -1572,7 +1751,7 @@ fn select_edge_candidates(
             break;
         }
     }
-    Ok(picked)
+    Ok((picked, None, min_slot))
 }
 
 /// Active child edge connection established during reservation (`Admitted` + `Ready` received).
@@ -1582,6 +1761,7 @@ struct ConnectedChild<N: PipelineNet> {
     _rx_lease: Lease,
     _pin_guard: RoutePinGuard<N>,
     _call_guard: ActiveCallGuard,
+    _score_pin: Option<ScorePinGuard>,
     peer: PeerId,
     pin: RoutePin,
     edge: Digest,
@@ -1639,7 +1819,7 @@ async fn reserve_child_edge<N: PipelineNet>(
         return Err(ReserveEdgeError::TerminalAttempt(e));
     }
     let routes = net.routes(cfg.run_id, to);
-    let candidates = {
+    let (candidates, probe_peer, min_slot) = {
         let mut st = shared.lock().unwrap();
         select_edge_candidates(
             cfg,
@@ -1678,11 +1858,56 @@ async fn reserve_child_edge<N: PipelineNet>(
             continue;
         };
         let pin = pin_guard.pin();
-        if !pinned_fact.record.can_serve_stage(to)
+        // P1-18: Revalidate role class, stage coverage, activation capacity, cooldown, and score
+        // eligibility against the exact pinned fact before acquiring scratch or dialing!
+        if pinned_fact.record.role != cand.record.role
+            || pinned_fact.record.max_activation_bytes < min_slot
+            || !pinned_fact.record.can_serve_stage(to)
             || (!allow_full && matches!(pinned_fact.record.role, ContactRole::Full))
         {
             continue;
         }
+        let edge_key = ScoreKey {
+            run_id: cfg.run_id,
+            stage_id: to,
+            peer: target_peer,
+            service: ServiceKind::PipelineEdge,
+        };
+        let now_pre = net.now();
+        let pin_ok = {
+            let mut st = shared.lock().unwrap();
+            if st.cooldowns.is_cooling(
+                cfg.run_id,
+                to,
+                target_peer,
+                pinned_fact.record.epoch,
+                now_pre,
+            ) {
+                false
+            } else if cfg.peer_scoring_enabled {
+                match st.scores.classify(edge_key, now_pre) {
+                    ScoreClass::Accept => true,
+                    ScoreClass::Choked => {
+                        probe_peer == Some(target_peer)
+                            && st.scores.is_probe_eligible(edge_key, now_pre)
+                    }
+                    ScoreClass::Graylisted => false,
+                }
+            } else {
+                true
+            }
+        };
+        if !pin_ok {
+            continue;
+        }
+        let score_pin = if cfg.peer_scoring_enabled {
+            let Some(sp) = ScorePinGuard::try_acquire(shared, edge_key, now_pre) else {
+                continue;
+            };
+            Some(sp)
+        } else {
+            None
+        };
         // Acquire scratch pair BEFORE opening stream (P1-31).
         let Some((tx_lease, rx_lease)) = net
             .budget()
@@ -1694,6 +1919,14 @@ async fn reserve_child_edge<N: PipelineNet>(
             )));
         };
         let call_guard = ActiveCallGuard::new(shared.clone(), target_peer);
+        // P1-13: Stamp `last_probed` ONLY once post-pin validation & scratch reservation succeed!
+        if cfg.peer_scoring_enabled {
+            shared
+                .lock()
+                .unwrap()
+                .scores
+                .mark_tried(edge_key, net.now());
+        }
 
         let alpn = if cfg.guarded {
             PIPELINE_GUARDED_ALPN
@@ -1716,6 +1949,7 @@ async fn reserve_child_edge<N: PipelineNet>(
         let (tx, rx) = match pair_res {
             Ok(pair) => pair,
             Err(err) => {
+                let outcome = classify_dial_error(&err, stop, cancel);
                 {
                     let now = net.now();
                     let mut st = shared.lock().unwrap();
@@ -1726,12 +1960,13 @@ async fn reserve_child_edge<N: PipelineNet>(
                         pinned_fact.record.epoch,
                         now,
                     );
-                    st.record_edge_score(
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         to,
                         target_peer,
                         attempt,
-                        ScoreOutcome::TransientFailure,
+                        outcome,
                         now,
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
@@ -1801,6 +2036,11 @@ async fn reserve_child_edge<N: PipelineNet>(
         )
         .await
         {
+            let outcome = if stop.is_cancelled() || cancel.is_cancelled() {
+                ScoreOutcome::NoChange
+            } else {
+                ScoreOutcome::TransientFailure
+            };
             {
                 let now = net.now();
                 let mut st = shared.lock().unwrap();
@@ -1811,12 +2051,13 @@ async fn reserve_child_edge<N: PipelineNet>(
                     pinned_fact.record.epoch,
                     now,
                 );
-                st.record_edge_score(
+                st.commit_edge_score(
+                    cfg.peer_scoring_enabled,
                     cfg.run_id,
                     to,
                     target_peer,
                     attempt,
-                    ScoreOutcome::TransientFailure,
+                    outcome,
                     now,
                 );
                 st.last_failed_route.insert((cfg.run_id, to), target_peer);
@@ -1828,7 +2069,7 @@ async fn reserve_child_edge<N: PipelineNet>(
         }
 
         // Expect either Admitted or definitive pre-data Reject with matched edge + clean EOF (P1-21).
-        let first_reply = read_control(
+        let first_reply = read_control_typed(
             guard.rx.as_mut().unwrap(),
             &mut rx_scratch,
             &mut tx_scratch,
@@ -1846,9 +2087,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                 _,
             )) => {
                 let _ = guard.tx.as_mut().unwrap().finish();
-                let eof_ok = expect_eof_checked(guard.rx.as_mut().unwrap(), open_by, stop)
-                    .await
-                    .is_ok();
+                let eof_res = expect_eof_typed(guard.rx.as_mut().unwrap(), open_by, stop).await;
                 if matches!(
                     code,
                     RejectCode::Busy
@@ -1866,19 +2105,33 @@ async fn reserve_child_edge<N: PipelineNet>(
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
-                // P1-21: Only a matched-edge Reject with clean EOF is a definitive pre-admission
-                // refusal eligible for candidate retry; malformed/truncated Reject is terminal!
-                if rej_edge != edge || !eof_ok {
-                    guard.set_code(RESET_PROTOCOL);
-                    {
+                // P1-21 & P0-2: Only a matched-edge Reject with clean EOF is a definitive
+                // pre-admission refusal. Distinguish local cancellation/timeout from actual
+                // mismatched-edge or trailing-bytes protocol violation!
+                if rej_edge != edge || eof_res.is_err() {
+                    let score_outcome = if rej_edge != edge {
+                        guard.set_code(RESET_PROTOCOL);
+                        ScoreOutcome::ProtocolViolation
+                    } else {
+                        match &eof_res {
+                            Err(WireError::Protocol(_)) => {
+                                guard.set_code(RESET_PROTOCOL);
+                                ScoreOutcome::ProtocolViolation
+                            }
+                            Err(w) => w.score_outcome(),
+                            Ok(()) => ScoreOutcome::NoChange,
+                        }
+                    };
+                    if score_outcome != ScoreOutcome::NoChange {
                         let now = net.now();
                         let mut st = shared.lock().unwrap();
-                        st.record_edge_score(
+                        st.commit_edge_score(
+                            cfg.peer_scoring_enabled,
                             cfg.run_id,
                             to,
                             target_peer,
                             attempt,
-                            ScoreOutcome::ProtocolViolation,
+                            score_outcome,
                             now,
                         );
                     }
@@ -1902,7 +2155,8 @@ async fn reserve_child_edge<N: PipelineNet>(
                         pinned_fact.record.epoch,
                         now,
                     );
-                    st.record_edge_score(
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         to,
                         target_peer,
@@ -1917,7 +2171,11 @@ async fn reserve_child_edge<N: PipelineNet>(
                     "ambiguous_admission: unexpected opening reply {other:?}"
                 )));
             }
-            Err(err) => {
+            Err(wire_err) => {
+                let outcome = wire_err.score_outcome();
+                if matches!(wire_err, WireError::Protocol(_)) {
+                    guard.set_code(RESET_PROTOCOL);
+                }
                 {
                     let now = net.now();
                     let mut st = shared.lock().unwrap();
@@ -1928,25 +2186,28 @@ async fn reserve_child_edge<N: PipelineNet>(
                         pinned_fact.record.epoch,
                         now,
                     );
-                    st.record_edge_score(
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         to,
                         target_peer,
                         attempt,
-                        ScoreOutcome::TransientFailure,
+                        outcome,
                         now,
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
                 // P1-21: Child may have already admitted Open before timeout/disconnect -> NEVER hedge!
                 return Err(ReserveEdgeError::TerminalAttempt(
-                    err.context("ambiguous_admission: opening reply lost or timed out"),
+                    wire_err
+                        .into_error()
+                        .context("ambiguous_admission: opening reply lost or timed out"),
                 ));
             }
         }
 
         // Once Admitted, parent makes no other candidate choice in this attempt (ADR 008 §3).
-        let (ready_ctrl, _) = read_control(
+        let (ready_ctrl, _) = match read_control_typed(
             guard.rx.as_mut().unwrap(),
             &mut rx_scratch,
             &mut tx_scratch,
@@ -1954,22 +2215,35 @@ async fn reserve_child_edge<N: PipelineNet>(
             stop,
         )
         .await
-        .map_err(|e| {
-            let now = net.now();
-            let mut st = shared.lock().unwrap();
-            st.cooldowns
-                .record_failure(cfg.run_id, to, target_peer, pinned_fact.record.epoch, now);
-            st.record_edge_score(
-                cfg.run_id,
-                to,
-                target_peer,
-                attempt,
-                ScoreOutcome::TransientFailure,
-                now,
-            );
-            st.last_failed_route.insert((cfg.run_id, to), target_peer);
-            ReserveEdgeError::TerminalAttempt(e)
-        })?;
+        {
+            Ok(v) => v,
+            Err(wire_err) => {
+                let outcome = wire_err.score_outcome();
+                if matches!(wire_err, WireError::Protocol(_)) {
+                    guard.set_code(RESET_PROTOCOL);
+                }
+                let now = net.now();
+                let mut st = shared.lock().unwrap();
+                st.cooldowns.record_failure(
+                    cfg.run_id,
+                    to,
+                    target_peer,
+                    pinned_fact.record.epoch,
+                    now,
+                );
+                st.commit_edge_score(
+                    cfg.peer_scoring_enabled,
+                    cfg.run_id,
+                    to,
+                    target_peer,
+                    attempt,
+                    outcome,
+                    now,
+                );
+                st.last_failed_route.insert((cfg.run_id, to), target_peer);
+                return Err(ReserveEdgeError::TerminalAttempt(wire_err.into_error()));
+            }
+        };
         match ready_ctrl {
             Control::Ready {
                 edge: r_edge,
@@ -1988,7 +2262,8 @@ async fn reserve_child_edge<N: PipelineNet>(
                     {
                         let now = net.now();
                         let mut st = shared.lock().unwrap();
-                        st.record_edge_score(
+                        st.commit_edge_score(
+                            cfg.peer_scoring_enabled,
                             cfg.run_id,
                             to,
                             target_peer,
@@ -2009,6 +2284,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                     _rx_lease: rx_lease,
                     _pin_guard: pin_guard,
                     _call_guard: call_guard,
+                    _score_pin: score_pin,
                     peer: target_peer,
                     pin,
                     edge,
@@ -2034,7 +2310,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
                 let _ = guard.tx.as_mut().unwrap().finish();
-                let _ = expect_eof_checked(guard.rx.as_mut().unwrap(), deadline, stop).await;
+                let _ = expect_eof_typed(guard.rx.as_mut().unwrap(), deadline, stop).await;
                 guard.disarm();
                 return Err(ReserveEdgeError::TerminalAttempt(anyhow::anyhow!(
                     "child rejected after admission: {code:?}"
@@ -2042,6 +2318,19 @@ async fn reserve_child_edge<N: PipelineNet>(
             }
             other => {
                 guard.set_code(RESET_PROTOCOL);
+                {
+                    let now = net.now();
+                    let mut st = shared.lock().unwrap();
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
+                        cfg.run_id,
+                        to,
+                        target_peer,
+                        attempt,
+                        ScoreOutcome::ProtocolViolation,
+                        now,
+                    );
+                }
                 return Err(ReserveEdgeError::TerminalAttempt(anyhow::anyhow!(
                     "unexpected reply after Admitted: {other:?}"
                 )));
@@ -2296,6 +2585,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
     let mut sent_decision_hash: Option<Digest> = None;
 
     let mut guard_rejected: Option<GuardRejectionReport> = None;
+    let mut child_fault: Option<ScoreOutcome> = None;
     let run_result: Result<(f64, f64, f64, bool, u64, u64, Digest)> = async {
         while !sched.is_complete() {
             // Fill window: ascending i (slice each microbatch ON DEMAND after reservation, P1-5/9).
@@ -2330,15 +2620,24 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     targets: targets_meta,
                     hidden: hidden_meta,
                 };
-                let ctrl_h = write_control(
+                let ctrl_h = match write_control(
                     child.guard.tx.as_mut().unwrap(),
                     &req,
                     &mut child.tx_scratch,
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
-                let (t_dig, t_bytes) = write_targets_tensor(
+                .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if !attempt_stop.is_cancelled() {
+                            child_fault = Some(ScoreOutcome::TransientFailure);
+                        }
+                        return Err(e);
+                    }
+                };
+                let (t_dig, t_bytes) = match write_targets_tensor(
                     child.guard.tx.as_mut().unwrap(),
                     net.budget(),
                     ctrl_h,
@@ -2348,8 +2647,17 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
-                let (h_dig, h_bytes) = write_cut_tensor(
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !attempt_stop.is_cancelled() {
+                            child_fault = Some(ScoreOutcome::TransientFailure);
+                        }
+                        return Err(e);
+                    }
+                };
+                let (h_dig, h_bytes) = match write_cut_tensor(
                     child.guard.tx.as_mut().unwrap(),
                     net.budget(),
                     ctrl_h,
@@ -2361,7 +2669,16 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !attempt_stop.is_cancelled() {
+                            child_fault = Some(ScoreOutcome::TransientFailure);
+                        }
+                        return Err(e);
+                    }
+                };
                 forward_bytes += t_bytes + h_bytes;
                 let fwd_item = item_digest(ctrl_h, &[t_dig, h_dig]);
                 child.forward_digests[usize::from(i)] = Some(fwd_item);
@@ -2375,14 +2692,27 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     !net.is_banned(&child.peer) && net.check_pin(&child.pin),
                     "downstream peer banned or invalidated during drain"
                 );
-                let (ctrl, ctrl_h) = read_control(
+                let (ctrl, ctrl_h) = match read_control_typed(
                     child.guard.rx.as_mut().unwrap(),
                     &mut child.rx_scratch,
                     &mut child.tx_scratch,
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
+                .await
+                {
+                    Ok(v) => v,
+                    Err(w) => {
+                        if matches!(w, WireError::Protocol(_)) {
+                            child.guard.set_code(RESET_PROTOCOL);
+                        }
+                        let out = w.score_outcome();
+                        if out != ScoreOutcome::NoChange {
+                            child_fault = Some(out);
+                        }
+                        return Err(w.into_error());
+                    }
+                };
                 let Control::BackwardResp {
                     edge,
                     i: wire_i,
@@ -2393,6 +2723,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 } = ctrl
                 else {
                     child.guard.set_code(RESET_PROTOCOL);
+                    child_fault = Some(ScoreOutcome::ProtocolViolation);
                     bail!("expected BackwardResp, got {ctrl:?}");
                 };
                 let bad_ctrl = edge != child.edge
@@ -2408,6 +2739,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     .is_err();
                 if bad_ctrl {
                     child.guard.set_code(RESET_PROTOCOL);
+                    child_fault = Some(ScoreOutcome::ProtocolViolation);
                     let acc = {
                         shared.lock().unwrap().sentinel.record_protocol_violation(
                             cfg.run_id,
@@ -2425,9 +2757,13 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     bail!("invalid BackwardResp control on item {i}");
                 }
                 let loss = f32::from_bits(loss_bits);
-                ensure!(loss.is_finite() && loss >= 0.0, "invalid backward loss");
+                if !(loss.is_finite() && loss >= 0.0) {
+                    child.guard.set_code(RESET_PROTOCOL);
+                    child_fault = Some(ScoreOutcome::ProtocolViolation);
+                    bail!("invalid backward loss");
+                }
 
-                let body = read_cut_tensor(
+                let body = match read_cut_tensor(
                     child.guard.rx.as_mut().unwrap(),
                     ctrl_h,
                     &grad_meta,
@@ -2437,7 +2773,23 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
+                .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if !attempt_stop.is_cancelled() {
+                            let msg = e.to_string();
+                            child_fault =
+                                Some(if msg.contains("mismatch") || msg.contains("malformed") {
+                                    child.guard.set_code(RESET_PROTOCOL);
+                                    ScoreOutcome::ProtocolViolation
+                                } else {
+                                    ScoreOutcome::TransientFailure
+                                });
+                        }
+                        return Err(e);
+                    }
+                };
                 backward_bytes += body.bytes;
                 let features_res = if body.had_non_finite_word {
                     Err(anyhow::anyhow!("non-finite cut gradient word"))
@@ -2460,6 +2812,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 }
                 if !gate.accept {
                     child.guard.set_code(RESET_GATED);
+                    child_fault = Some(ScoreOutcome::SentinelRejection);
                     {
                         let now = net.now();
                         let mut st = shared.lock().unwrap();
@@ -2468,14 +2821,6 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                             local_end,
                             child.peer,
                             child.pin.epoch,
-                            now,
-                        );
-                        st.record_edge_score(
-                            cfg.run_id,
-                            local_end,
-                            child.peer,
-                            attempt,
-                            ScoreOutcome::SentinelRejection,
                             now,
                         );
                         st.last_failed_route
@@ -2514,14 +2859,27 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
         }
 
         // Receive child Prepared and enforce EXACT ordered f64 loss equality (P1-19)!
-        let (prep_ctrl, prep_hash) = read_control(
+        let (prep_ctrl, prep_hash) = match read_control_typed(
             child.guard.rx.as_mut().unwrap(),
             &mut child.rx_scratch,
             &mut child.tx_scratch,
             deadline,
             &attempt_stop,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(w) => {
+                if matches!(w, WireError::Protocol(_)) {
+                    child.guard.set_code(RESET_PROTOCOL);
+                }
+                let out = w.score_outcome();
+                if out != ScoreOutcome::NoChange {
+                    child_fault = Some(out);
+                }
+                return Err(w.into_error());
+            }
+        };
         let Control::Prepared {
             edge,
             path,
@@ -2533,19 +2891,22 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
         } = prep_ctrl
         else {
             child.guard.set_code(RESET_PROTOCOL);
+            child_fault = Some(ScoreOutcome::ProtocolViolation);
             bail!("expected Prepared, got {prep_ctrl:?}");
         };
         let wire_loss_sum = f64::from_bits(loss_bits);
-        ensure!(
-            edge == child.edge
-                && path == child.path
-                && transcript == child.transcript.digest()
-                && valid == norm_tokens
-                && valid == valid_total
-                && wire_loss_sum.is_finite()
-                && loss_bits == loss_sum_f64.to_bits(),
-            "Prepared binding or canonical loss mismatch at driver"
-        );
+        if edge != child.edge
+            || path != child.path
+            || transcript != child.transcript.digest()
+            || valid != norm_tokens
+            || valid != valid_total
+            || !wire_loss_sum.is_finite()
+            || loss_bits != loss_sum_f64.to_bits()
+        {
+            child.guard.set_code(RESET_PROTOCOL);
+            child_fault = Some(ScoreOutcome::ProtocolViolation);
+            bail!("Prepared binding or canonical loss mismatch at driver");
+        }
         let mean_loss = wire_loss_sum / (norm_tokens as f64);
         check_ce_envelope(mean_loss)?;
 
@@ -2682,6 +3043,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 }
                 other => {
                     child.guard.set_code(RESET_PROTOCOL);
+                    child_fault = Some(ScoreOutcome::ProtocolViolation);
                     bail!("expected GuardReady or GuardRejected, got {other:?}");
                 }
             }
@@ -2714,27 +3076,60 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
             scale_bits: scale.to_bits(),
         };
         commit_sent = true;
-        let decision_hash = write_control(
+        let decision_hash = match write_control(
             child.guard.tx.as_mut().unwrap(),
             &commit_ctrl,
             &mut child.tx_scratch,
             deadline,
             &attempt_stop,
         )
-        .await?;
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                if !attempt_stop.is_cancelled() {
+                    child_fault = Some(ScoreOutcome::TransientFailure);
+                }
+                return Err(e);
+            }
+        };
         sent_decision_hash = Some(decision_hash);
         child.guard.tx.as_mut().unwrap().finish()?;
 
         // Await child Applied + clean EOF before committing stage 0.
-        let (app_ctrl, _) = read_control(
+        let (app_ctrl, _) = match read_control_typed(
             child.guard.rx.as_mut().unwrap(),
             &mut child.rx_scratch,
             &mut child.tx_scratch,
             deadline,
             &attempt_stop,
         )
-        .await?;
-        expect_eof_checked(child.guard.rx.as_mut().unwrap(), deadline, &attempt_stop).await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(w) => {
+                if matches!(w, WireError::Protocol(_)) {
+                    child.guard.set_code(RESET_PROTOCOL);
+                }
+                let out = w.score_outcome();
+                if out != ScoreOutcome::NoChange {
+                    child_fault = Some(out);
+                }
+                return Err(w.into_error());
+            }
+        };
+        if let Err(w) =
+            expect_eof_typed(child.guard.rx.as_mut().unwrap(), deadline, &attempt_stop).await
+        {
+            if matches!(w, WireError::Protocol(_)) {
+                child.guard.set_code(RESET_PROTOCOL);
+            }
+            let out = w.score_outcome();
+            if out != ScoreOutcome::NoChange {
+                child_fault = Some(out);
+            }
+            return Err(w.into_error());
+        }
         let Control::Applied {
             edge: app_edge,
             decision,
@@ -2744,23 +3139,25 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
             param_version: remote_ver,
         } = app_ctrl
         else {
+            child.guard.set_code(RESET_PROTOCOL);
+            child_fault = Some(ScoreOutcome::ProtocolViolation);
             bail!("expected Applied, got {app_ctrl:?}");
         };
-        ensure!(
-            app_edge == child.edge && decision == decision_hash && end == child.end,
-            "Applied receipt binding mismatch"
-        );
+        if app_edge != child.edge || decision != decision_hash || end != child.end {
+            child.guard.set_code(RESET_PROTOCOL);
+            child_fault = Some(ScoreOutcome::ProtocolViolation);
+            bail!("Applied receipt binding mismatch");
+        }
         // P1-24: Enforce valid param_version bounds on committed receipts (cold init starts at 1).
-        match child.pin.role {
-            ContactRole::Partial(_) => ensure!(
-                updated && (2..u64::MAX).contains(&remote_ver),
-                "partial downstream must report updated=true and param_version in 2..u64::MAX"
-            ),
-            ContactRole::Full => ensure!(
-                !updated && remote_ver == 0,
-                "fallback downstream must report updated=false and param_version == 0"
-            ),
-            ContactRole::Observer => bail!("observer cannot serve pipeline"),
+        let ver_valid = match child.pin.role {
+            ContactRole::Partial(_) => updated && (2..u64::MAX).contains(&remote_ver),
+            ContactRole::Full => !updated && remote_ver == 0,
+            ContactRole::Observer => false,
+        };
+        if !ver_valid {
+            child.guard.set_code(RESET_PROTOCOL);
+            child_fault = Some(ScoreOutcome::ProtocolViolation);
+            bail!("invalid Applied receipt role/param_version from downstream");
         }
         child.guard.disarm();
 
@@ -2816,7 +3213,8 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 let mut st = shared.lock().unwrap();
                 st.cooldowns
                     .record_success(cfg.run_id, local_end, child.peer, child.pin.epoch);
-                st.record_edge_score(
+                st.commit_edge_score(
+                    cfg.peer_scoring_enabled,
                     cfg.run_id,
                     local_end,
                     child.peer,
@@ -2863,10 +3261,11 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     report: Box::new(report),
                 });
             }
-            // P1-24: Record failure cooldown on every post-admission failure!
-            if !err.to_string().contains("sentinel_rejected") {
-                let now = net.now();
-                let mut st = shared.lock().unwrap();
+            // P1-24 & P0-3: Use typed `child_fault` captured BEFORE owner cleanup (which cancels
+            // `attempt_stop`), eliminating string matching and cleanup-induced masking!
+            let now = net.now();
+            let mut st = shared.lock().unwrap();
+            if child_fault != Some(ScoreOutcome::SentinelRejection) {
                 st.cooldowns.record_failure(
                     cfg.run_id,
                     local_end,
@@ -2874,19 +3273,21 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     child.pin.epoch,
                     now,
                 );
-                if !attempt_stop.is_cancelled() {
-                    st.record_edge_score(
-                        cfg.run_id,
-                        local_end,
-                        child.peer,
-                        attempt,
-                        ScoreOutcome::TransientFailure,
-                        now,
-                    );
-                }
                 st.last_failed_route
                     .insert((cfg.run_id, local_end), child.peer);
             }
+            if let Some(outcome) = child_fault {
+                st.commit_edge_score(
+                    cfg.peer_scoring_enabled,
+                    cfg.run_id,
+                    local_end,
+                    child.peer,
+                    attempt,
+                    outcome,
+                    now,
+                );
+            }
+            drop(st);
             if commit_sent {
                 // P0-6: Return typed Uncertain with complete AttemptReport (zero string matching)!
                 return Err(DriveAttemptError::Uncertain {
@@ -2972,7 +3373,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
     // so opening delays NEVER renew the receiver's local timeout budget!
     let accept_time = accept_time_opt.unwrap_or_else(Instant::now);
     let open_by = accept_time + OPENING_CAP.min(cfg.timeout);
-    let (open_ctrl, _) = read_control(
+    let (open_ctrl, _) = match read_control_typed(
         guard.rx.as_mut().unwrap(),
         &mut rx_scratch,
         &mut tx_scratch,
@@ -2980,7 +3381,31 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         &stop,
     )
     .await
-    .map_err(ServeEdgeError::Aborted)?;
+    {
+        Ok(v) => v,
+        Err(w) => {
+            if matches!(w, WireError::Protocol(_)) {
+                guard.set_code(RESET_PROTOCOL);
+                if cfg.peer_scoring_enabled
+                    && let ContactRole::Partial(k) = cfg.role
+                    && k > 0
+                {
+                    let now = net.now();
+                    shared.lock().unwrap().scores.record(
+                        ScoreKey {
+                            run_id: cfg.run_id,
+                            stage_id: k - 1,
+                            peer: remote,
+                            service: ServiceKind::PipelineEdge,
+                        },
+                        ScoreOutcome::ProtocolViolation,
+                        now,
+                    );
+                }
+            }
+            return Err(ServeEdgeError::Aborted(w.into_error()));
+        }
+    };
     // P1-26: Capture receipt instant BEFORE proof/Ed25519 verification so auth latency NEVER
     // extends the sender's advertised `remaining_ms` budget!
     let open_received_at = Instant::now();
@@ -3002,6 +3427,22 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             .await;
             let _ = guard.tx.as_mut().unwrap().finish();
             guard.set_code(RESET_PROTOCOL);
+            if cfg.peer_scoring_enabled
+                && let ContactRole::Partial(k) = cfg.role
+                && k > 0
+            {
+                let now = net.now();
+                shared.lock().unwrap().scores.record(
+                    ScoreKey {
+                        run_id: cfg.run_id,
+                        stage_id: k - 1,
+                        peer: remote,
+                        service: ServiceKind::PipelineEdge,
+                    },
+                    ScoreOutcome::ProtocolViolation,
+                    now,
+                );
+            }
             return Err(ServeEdgeError::Aborted(err));
         }
     };
@@ -3075,6 +3516,18 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         )
         .await;
         guard.set_code(RESET_PROTOCOL);
+        if cfg.peer_scoring_enabled {
+            let now = net.now();
+            shared.lock().unwrap().commit_edge_score(
+                true,
+                cfg.run_id,
+                body.from,
+                remote,
+                body.attempt,
+                ScoreOutcome::ProtocolViolation,
+                now,
+            );
+        }
         return Err(ServeEdgeError::Aborted(err));
     }
 
@@ -3133,17 +3586,34 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             }
         };
 
-    // P1-21 + P1-24: Check inbound forward quarantine, single-admitted slot, and replay check
-    // WITHOUT advancing replay marks yet (replay marks advance ONLY after owner admits!).
+    // P1-21 + P1-24 + P0-11: Check inbound forward quarantine, ADR 012 §5 inbound score class,
+    // single-admitted slot, and replay check WITHOUT advancing replay marks yet!
+    let inbound_score_key = ScoreKey {
+        run_id: cfg.run_id,
+        stage_id: body.from,
+        peer: remote,
+        service: ServiceKind::PipelineEdge,
+    };
     let pre_reject = {
-        let st = shared.lock().unwrap();
+        let now = net.now();
+        let mut st = shared.lock().unwrap();
         if st
             .cooldowns
-            .is_cooling(cfg.run_id, body.from, remote, client_pin.epoch, net.now())
+            .is_cooling(cfg.run_id, body.from, remote, client_pin.epoch, now)
         {
             Some((
                 RejectCode::Busy,
                 "quarantined: upstream sender under local SENTINEL quarantine",
+            ))
+        } else if cfg.peer_scoring_enabled
+            && matches!(
+                st.scores.classify(inbound_score_key, now),
+                ScoreClass::Graylisted | ScoreClass::Choked
+            )
+        {
+            Some((
+                RejectCode::Busy,
+                "score_refused: upstream caller choked or graylisted on PipelineEdge",
             ))
         } else if st.incoming_admitted >= 1 || st.active_callers.contains(&remote) {
             Some((RejectCode::Busy, "busy: incoming pipeline slot occupied"))
@@ -3184,8 +3654,12 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         }
     }
     let slot_reserved = {
+        let now = net.now();
         let mut st = shared.lock().unwrap();
-        if st.incoming_admitted >= 1
+        let score_ok = !cfg.peer_scoring_enabled
+            || st.scores.classify(inbound_score_key, now) == ScoreClass::Accept;
+        if !score_ok
+            || st.incoming_admitted >= 1
             || st.active_callers.contains(&remote)
             || st.replay.check(&body, cfg.service_epoch).is_err()
         {
@@ -3217,6 +3691,11 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
     let _slot_guard = IncomingSlotGuard {
         shared: shared.clone(),
         remote,
+    };
+    let _inbound_score_pin = if cfg.peer_scoring_enabled {
+        ScorePinGuard::try_acquire(shared, inbound_score_key, net.now())
+    } else {
+        None
     };
 
     // Helper: reserve child while continuously monitoring BOTH parent send half (`stopped()`)
@@ -3629,6 +4108,8 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         bool,
     );
     let mut local_guard_rejected: Option<GuardRejectionReport> = None;
+    let mut parent_fault: Option<ScoreOutcome> = None;
+    let mut child_fault: Option<ScoreOutcome> = None;
     let serve_res: Result<ServeOutcome> = async {
         machine.on_admitted(net.now(), edge, body.micros)?;
         let path = machine.on_ready(net.now(), local_end, negotiated_w, child_path)?;
@@ -3700,14 +4181,27 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 // P1-8 / P0-3: Reserve logical activation slot BEFORE tensor ingress!
                 owner_call(deadline, &attempt_stop, owner.reserve_slot(handle, i)).await?;
 
-                let (ctrl, ctrl_h) = read_control(
+                let (ctrl, ctrl_h) = match read_control_typed(
                     guard.rx.as_mut().unwrap(),
                     &mut rx_scratch,
                     &mut tx_scratch,
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
+                .await
+                {
+                    Ok(v) => v,
+                    Err(w) => {
+                        if matches!(w, WireError::Protocol(_)) {
+                            guard.set_code(RESET_PROTOCOL);
+                        }
+                        let out = w.score_outcome();
+                        if out != ScoreOutcome::NoChange {
+                            parent_fault = Some(out);
+                        }
+                        return Err(w.into_error());
+                    }
+                };
                 let Control::ForwardReq {
                     edge: f_edge,
                     i: wire_i,
@@ -3716,6 +4210,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 } = ctrl
                 else {
                     guard.set_code(RESET_PROTOCOL);
+                    parent_fault = Some(ScoreOutcome::ProtocolViolation);
                     bail!("expected ForwardReq, got {ctrl:?}");
                 };
                 if f_edge != edge
@@ -3728,6 +4223,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                         .is_err()
                 {
                     guard.set_code(RESET_PROTOCOL);
+                    parent_fault = Some(ScoreOutcome::ProtocolViolation);
                     // P0-9: Release mutex BEFORE calling net.accuse!
                     let acc = {
                         shared.lock().unwrap().sentinel.record_protocol_violation(
@@ -3760,6 +4256,8 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     Ok(v) => v,
                     Err(err) => {
                         if err.to_string().contains("out_of_range_target") {
+                            guard.set_code(RESET_PROTOCOL);
+                            parent_fault = Some(ScoreOutcome::ProtocolViolation);
                             let acc = {
                                 shared.lock().unwrap().sentinel.record_protocol_violation(
                                     cfg.run_id,
@@ -3774,11 +4272,13 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                             if let Some(a) = acc {
                                 net.accuse(a);
                             }
+                        } else if !attempt_stop.is_cancelled() {
+                            parent_fault = Some(ScoreOutcome::TransientFailure);
                         }
                         return Err(err);
                     }
                 };
-                let h_body = read_cut_tensor(
+                let h_body = match read_cut_tensor(
                     guard.rx.as_mut().unwrap(),
                     ctrl_h,
                     &in_hidden_meta,
@@ -3788,7 +4288,24 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     deadline,
                     &attempt_stop,
                 )
-                .await?;
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !attempt_stop.is_cancelled() {
+                            let msg = e.to_string();
+                            parent_fault = Some(
+                                if msg.contains("mismatch") || msg.contains("malformed") {
+                                    guard.set_code(RESET_PROTOCOL);
+                                    ScoreOutcome::ProtocolViolation
+                                } else {
+                                    ScoreOutcome::TransientFailure
+                                },
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
                 forward_bytes += t_bytes + h_body.bytes;
 
                 // Gate incoming forward activation BEFORE calling owner!
@@ -3813,22 +4330,14 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 }
                 if !gate.accept {
                     guard.set_code(RESET_GATED);
+                    parent_fault = Some(ScoreOutcome::SentinelRejection);
                     // P1-24: Record local SENTINEL quarantine on direct forward rejection too!
                     let now = net.now();
-                    let mut st = shared.lock().unwrap();
-                    st.cooldowns.record_sentinel_quarantine(
+                    shared.lock().unwrap().cooldowns.record_sentinel_quarantine(
                         cfg.run_id,
                         body.from,
                         remote,
                         client_pin.epoch,
-                        now,
-                    );
-                    st.record_edge_score(
-                        cfg.run_id,
-                        body.from,
-                        remote,
-                        body.attempt,
-                        ScoreOutcome::SentinelRejection,
                         now,
                     );
                     bail!("sentinel_rejected: forward activation rejected on item {i}");
@@ -3954,7 +4463,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     let out_grad_meta =
                         TensorMeta::cut(TensorKind::CutGradF32, rows, body.context, out_width)?;
                     // P1-27: Monitor parent disconnect while awaiting child BackwardResp!
-                    let (ctrl, c_ctrl_h) = read_control_with_parent(
+                    let (ctrl, c_ctrl_h) = match read_control_with_parent_typed(
                         c.guard.rx.as_mut().unwrap(),
                         guard.tx.as_mut().unwrap(),
                         &mut c.rx_scratch,
@@ -3962,7 +4471,20 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                         deadline,
                         &attempt_stop,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(w) => {
+                            if matches!(w, WireError::Protocol(_)) {
+                                c.guard.set_code(RESET_PROTOCOL);
+                            }
+                            let out = w.score_outcome();
+                            if out != ScoreOutcome::NoChange {
+                                child_fault = Some(out);
+                            }
+                            return Err(w.into_error());
+                        }
+                    };
                     let Control::BackwardResp {
                         edge: b_edge,
                         i: wire_i,
@@ -3973,6 +4495,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     } = ctrl
                     else {
                         c.guard.set_code(RESET_PROTOCOL);
+                        child_fault = Some(ScoreOutcome::ProtocolViolation);
                         bail!("expected child BackwardResp, got {ctrl:?}");
                     };
                     if b_edge != c.edge
@@ -3988,6 +4511,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                         .is_err()
                     {
                         c.guard.set_code(RESET_PROTOCOL);
+                        child_fault = Some(ScoreOutcome::ProtocolViolation);
                         // P0-9: Release mutex BEFORE calling net.accuse!
                         let acc = {
                             shared.lock().unwrap().sentinel.record_protocol_violation(
@@ -4020,7 +4544,23 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                             &mut c.rx_scratch,
                             deadline,
                             &attempt_stop,
-                        ) => r?,
+                        ) => match r {
+                            Ok(b) => b,
+                            Err(e) => {
+                                if !attempt_stop.is_cancelled() {
+                                    let msg = e.to_string();
+                                    child_fault = Some(
+                                        if msg.contains("mismatch") || msg.contains("malformed") {
+                                            c.guard.set_code(RESET_PROTOCOL);
+                                            ScoreOutcome::ProtocolViolation
+                                        } else {
+                                            ScoreOutcome::TransientFailure
+                                        },
+                                    );
+                                }
+                                return Err(e);
+                            }
+                        },
                     };
                     let features_res = if g_body.had_non_finite_word {
                         Err(anyhow::anyhow!("non-finite child cut gradient word"))
@@ -4045,6 +4585,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     }
                     if !gate.accept {
                         c.guard.set_code(RESET_GATED);
+                        child_fault = Some(ScoreOutcome::SentinelRejection);
                         {
                             let now = net.now();
                             let mut st = shared.lock().unwrap();
@@ -4053,14 +4594,6 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                                 local_end,
                                 c.peer,
                                 c.pin.epoch,
-                                now,
-                            );
-                            st.record_edge_score(
-                                cfg.run_id,
-                                local_end,
-                                c.peer,
-                                body.attempt,
-                                ScoreOutcome::SentinelRejection,
                                 now,
                             );
                             st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
@@ -4153,17 +4686,33 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 biased;
                 r = guard.rx.as_mut().unwrap().read(&mut rx_probe) => match r {
                     Ok(None) => bail!("parent closed receive half while awaiting child Prepared"),
-                    Ok(Some(_)) => bail!("parent sent unexpected early bytes before Prepared"),
+                    Ok(Some(_)) => {
+                        guard.set_code(RESET_PROTOCOL);
+                        parent_fault = Some(ScoreOutcome::ProtocolViolation);
+                        bail!("parent sent unexpected early bytes before Prepared");
+                    }
                     Err(e) => return Err(e.context("parent receive half error while awaiting child Prepared")),
                 },
-                res = read_control_with_parent(
+                res = read_control_with_parent_typed(
                     c.guard.rx.as_mut().unwrap(),
                     guard.tx.as_mut().unwrap(),
                     &mut c.rx_scratch,
                     &mut c.tx_scratch,
                     deadline,
                     &attempt_stop,
-                ) => res?,
+                ) => match res {
+                    Ok(v) => v,
+                    Err(w) => {
+                        if matches!(w, WireError::Protocol(_)) {
+                            c.guard.set_code(RESET_PROTOCOL);
+                        }
+                        let out = w.score_outcome();
+                        if out != ScoreOutcome::NoChange {
+                            child_fault = Some(out);
+                        }
+                        return Err(w.into_error());
+                    }
+                },
             };
             let Control::Prepared {
                 edge: ce,
@@ -4176,18 +4725,21 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             } = cp_ctrl
             else {
                 c.guard.set_code(RESET_PROTOCOL);
+                child_fault = Some(ScoreOutcome::ProtocolViolation);
                 bail!("expected child Prepared, got {cp_ctrl:?}");
             };
             let cl_f64 = f64::from_bits(cl);
-            ensure!(
-                ce == c.edge
-                    && cp == c.path
-                    && ct == c.transcript.digest()
-                    && cv == norm_tokens
-                    && cl_f64.is_finite()
-                    && cl == machine.loss_sum_f64.to_bits(),
-                "child Prepared binding or canonical loss mismatch"
-            );
+            if ce != c.edge
+                || cp != c.path
+                || ct != c.transcript.digest()
+                || cv != norm_tokens
+                || !cl_f64.is_finite()
+                || cl != machine.loss_sum_f64.to_bits()
+            {
+                c.guard.set_code(RESET_PROTOCOL);
+                child_fault = Some(ScoreOutcome::ProtocolViolation);
+                bail!("child Prepared binding or canonical loss mismatch");
+            }
             (cp_hash, Some(cs))
         } else {
             ([0u8; 32], None)
@@ -4499,6 +5051,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                                 }
                                 other => {
                                     c.guard.set_code(RESET_PROTOCOL);
+                                    child_fault = Some(ScoreOutcome::ProtocolViolation);
                                     bail!("expected child GuardReady or GuardRejected, got {other:?}");
                                 }
                             }
@@ -4528,6 +5081,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     }
                     other => {
                         guard.set_code(RESET_PROTOCOL);
+                        parent_fault = Some(ScoreOutcome::ProtocolViolation);
                         bail!("expected CheckUpdate or AbortGuard on /2, got {other:?}");
                     }
                 }
@@ -4536,15 +5090,37 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             };
 
         // Wait for parent Commit + clean EOF.
-        let (commit_ctrl, decision_hash) = read_control(
+        let (commit_ctrl, decision_hash) = match read_control_typed(
             guard.rx.as_mut().unwrap(),
             &mut rx_scratch,
             &mut tx_scratch,
             deadline,
             &attempt_stop,
         )
-        .await?;
-        expect_eof_checked(guard.rx.as_mut().unwrap(), deadline, &attempt_stop).await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(w) => {
+                if matches!(w, WireError::Protocol(_)) {
+                    guard.set_code(RESET_PROTOCOL);
+                }
+                let out = w.score_outcome();
+                if out != ScoreOutcome::NoChange {
+                    parent_fault = Some(out);
+                }
+                return Err(w.into_error());
+            }
+        };
+        if let Err(w) = expect_eof_typed(guard.rx.as_mut().unwrap(), deadline, &attempt_stop).await {
+            if matches!(w, WireError::Protocol(_)) {
+                guard.set_code(RESET_PROTOCOL);
+            }
+            let out = w.score_outcome();
+            if out != ScoreOutcome::NoChange {
+                parent_fault = Some(out);
+            }
+            return Err(w.into_error());
+        }
         let Control::Commit {
             edge: cm_edge,
             prepared,
@@ -4554,6 +5130,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         } = commit_ctrl
         else {
             guard.set_code(RESET_PROTOCOL);
+            parent_fault = Some(ScoreOutcome::ProtocolViolation);
             bail!("expected Commit, got {commit_ctrl:?}");
         };
         let decision_matches_approved = match approved_decision {
@@ -4564,6 +5141,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         };
         if cm_edge != edge || prepared != expected_commit_prepared || !decision_matches_approved {
             guard.set_code(RESET_PROTOCOL);
+            parent_fault = Some(ScoreOutcome::ProtocolViolation);
             // P0-9: Release mutex BEFORE calling net.accuse!
             let acc = {
                 shared.lock().unwrap().sentinel.record_protocol_violation(
@@ -4593,6 +5171,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             Ok(s) => s,
             Err(err) => {
                 guard.set_code(RESET_PROTOCOL);
+                parent_fault = Some(ScoreOutcome::ProtocolViolation);
                 let acc = {
                     shared.lock().unwrap().sentinel.record_protocol_violation(
                         cfg.run_id,
@@ -4672,7 +5251,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             };
             outgoing_decision_hash = Some(c_dec_hash);
             c.guard.tx.as_mut().unwrap().finish()?;
-            let (ca_ctrl, ca_hash) = read_control_with_parent(
+            let (ca_ctrl, ca_hash) = match read_control_with_parent_typed(
                 c.guard.rx.as_mut().unwrap(),
                 guard.tx.as_mut().unwrap(),
                 &mut c.rx_scratch,
@@ -4680,13 +5259,37 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 deadline,
                 &attempt_stop,
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                Err(w) => {
+                    if matches!(w, WireError::Protocol(_)) {
+                        c.guard.set_code(RESET_PROTOCOL);
+                    }
+                    let out = w.score_outcome();
+                    if out != ScoreOutcome::NoChange {
+                        child_fault = Some(out);
+                    }
+                    return Err(w.into_error());
+                }
+            };
             tokio::select! {
                 biased;
                 _ = guard.tx.as_mut().unwrap().stopped() => {
                     bail!("parent disconnected while awaiting child Applied EOF")
                 }
-                r = expect_eof_checked(c.guard.rx.as_mut().unwrap(), deadline, &attempt_stop) => r?,
+                r = expect_eof_typed(c.guard.rx.as_mut().unwrap(), deadline, &attempt_stop) => {
+                    if let Err(w) = r {
+                        if matches!(w, WireError::Protocol(_)) {
+                            c.guard.set_code(RESET_PROTOCOL);
+                        }
+                        let out = w.score_outcome();
+                        if out != ScoreOutcome::NoChange {
+                            child_fault = Some(out);
+                        }
+                        return Err(w.into_error());
+                    }
+                }
             };
             let Control::Applied {
                 edge: cae,
@@ -4697,17 +5300,19 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 ..
             } = ca_ctrl
             else {
+                c.guard.set_code(RESET_PROTOCOL);
+                child_fault = Some(ScoreOutcome::ProtocolViolation);
                 bail!("expected child Applied, got {ca_ctrl:?}");
             };
-            ensure!(
-                cae == c.edge && cad == c_dec_hash && ca_end == c.end,
-                "child Applied binding mismatch"
-            );
-            // P1-24: Enforce valid param_version bounds on committed receipts (cold init starts at 1).
-            match c.pin.role {
-                ContactRole::Partial(_) => ensure!(ca_upd && (2..u64::MAX).contains(&ca_ver)),
-                ContactRole::Full => ensure!(!ca_upd && ca_ver == 0),
-                ContactRole::Observer => bail!("observer cannot serve"),
+            let child_ver_ok = match c.pin.role {
+                ContactRole::Partial(_) => ca_upd && (2..u64::MAX).contains(&ca_ver),
+                ContactRole::Full => !ca_upd && ca_ver == 0,
+                ContactRole::Observer => false,
+            };
+            if cae != c.edge || cad != c_dec_hash || ca_end != c.end || !child_ver_ok {
+                c.guard.set_code(RESET_PROTOCOL);
+                child_fault = Some(ScoreOutcome::ProtocolViolation);
+                bail!("child Applied binding or param_version mismatch");
             }
             c.guard.disarm();
             (ca_hash, Some(c_dec_hash))
@@ -4808,10 +5413,21 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 let now = net.now();
                 let mut st = shared.lock().unwrap();
                 let mut clean_peers = vec![(remote, body.from, CutDirection::Forward)];
+                // P0-11: Reward clean validated inbound service symmetrically!
+                st.commit_edge_score(
+                    cfg.peer_scoring_enabled,
+                    cfg.run_id,
+                    body.from,
+                    remote,
+                    body.attempt,
+                    ScoreOutcome::Success,
+                    now,
+                );
                 if let Some(c) = &child {
                     st.cooldowns
                         .record_success(cfg.run_id, local_end, c.peer, c.pin.epoch);
-                    st.record_edge_score(
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         local_end,
                         c.peer,
@@ -4861,25 +5477,45 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     report: Box::new(report),
                 });
             }
-            // P1-24: Update child failure cooldown on post-admission errors!
-            if let Some(c) = &child
-                && !err.to_string().contains("sentinel_rejected")
+            // P1-24 & P0-3 & P0-11: Commit typed `parent_fault` / `child_fault` captured BEFORE
+            // owner cleanup (which cancels `attempt_stop`), avoiding cleanup-induced masking!
             {
                 let now = net.now();
                 let mut st = shared.lock().unwrap();
-                st.cooldowns
-                    .record_failure(cfg.run_id, local_end, c.peer, c.pin.epoch, now);
-                if !attempt_stop.is_cancelled() {
-                    st.record_edge_score(
+                if let Some(pf) = parent_fault {
+                    st.commit_edge_score(
+                        cfg.peer_scoring_enabled,
                         cfg.run_id,
-                        local_end,
-                        c.peer,
+                        body.from,
+                        remote,
                         body.attempt,
-                        ScoreOutcome::TransientFailure,
+                        pf,
                         now,
                     );
                 }
-                st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
+                if let Some(c) = &child {
+                    if child_fault != Some(ScoreOutcome::SentinelRejection) {
+                        st.cooldowns.record_failure(
+                            cfg.run_id,
+                            local_end,
+                            c.peer,
+                            c.pin.epoch,
+                            now,
+                        );
+                        st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
+                    }
+                    if let Some(cf) = child_fault {
+                        st.commit_edge_score(
+                            cfg.peer_scoring_enabled,
+                            cfg.run_id,
+                            local_end,
+                            c.peer,
+                            body.attempt,
+                            cf,
+                            now,
+                        );
+                    }
+                }
             }
             // P0-6: If Commit was transmitted downstream (or local commit already executed),
             // NEVER lose that authoritative fact! Return typed `ServeEdgeError::Uncertain`.
