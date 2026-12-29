@@ -789,6 +789,106 @@ impl PipelineDirectory {
         candidates
     }
 
+    /// Returns route candidates filtered by ADR 012 §5 local [`PeerScoreTable`](super::peer_score::PeerScoreTable)
+    /// eligibility (excluding graylisted and choked peers, and optionally substituting one
+    /// non-graylisted post-cooldown choked peer within its own class every 8th discretionary
+    /// choice) while **strictly preserving** existing healthy ordering (`Partial` before `Full`,
+    /// fewer `active_calls`, descending `route_rank_hash`, ascending `peer` — never letting
+    /// positive local score stampede one peer ahead of `route_rank_hash`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_candidates_scored(
+        &self,
+        run_id: RunId,
+        pipeline_digest: Digest,
+        stage_count: u16,
+        limits: RoundLimits,
+        target_stage: StageId,
+        self_peer: PeerId,
+        attempt_bytes: &[u8],
+        now_unix_us: u64,
+        now_mono_us: Option<u64>,
+        is_banned: impl Fn(&PeerId) -> bool,
+        excluded: &BTreeSet<PeerId>,
+        cooldowns: &RouteCooldownTable,
+        now_mono: Duration,
+        active_calls: impl Fn(&PeerId) -> usize,
+        scores: &mut super::peer_score::PeerScoreTable,
+    ) -> Vec<PipelineFact> {
+        use super::peer_score::{ScoreClass, ScoreKey, ServiceKind};
+
+        let base = self.route_candidates(
+            run_id,
+            pipeline_digest,
+            stage_count,
+            limits,
+            target_stage,
+            self_peer,
+            attempt_bytes,
+            now_unix_us,
+            now_mono_us,
+            is_banned,
+            excluded,
+            cooldowns,
+            now_mono,
+            active_calls,
+        );
+
+        let mut accepted = Vec::with_capacity(base.len());
+        let mut choked_partial: Vec<PipelineFact> = Vec::new();
+        let mut choked_full: Vec<PipelineFact> = Vec::new();
+
+        for fact in base {
+            let key = ScoreKey {
+                run_id,
+                stage_id: target_stage,
+                peer: fact.record.peer,
+                service: ServiceKind::PipelineEdge,
+            };
+            match scores.classify(key, now_mono) {
+                ScoreClass::Accept => accepted.push(fact),
+                ScoreClass::Choked => match fact.record.role {
+                    ContactRole::Partial(_) => choked_partial.push(fact),
+                    ContactRole::Full => choked_full.push(fact),
+                    ContactRole::Observer => {}
+                },
+                ScoreClass::Graylisted => {}
+            }
+        }
+
+        // ADR 012 §5: Offer at most one post-cooldown choked probe within its own class
+        // every 8th discretionary call; prefer probing within the Partial class if any choked
+        // Partial exists, otherwise within the Full class.
+        let (probe_pool, is_partial_probe) = if !choked_partial.is_empty() {
+            (&choked_partial, true)
+        } else {
+            (&choked_full, false)
+        };
+        let probe_ids: Vec<PeerId> = probe_pool.iter().map(|f| f.record.peer).collect();
+        if let Some(probe_peer) = scores.select_discretionary_probe(
+            run_id,
+            target_stage,
+            ServiceKind::PipelineEdge,
+            &probe_ids,
+            now_mono,
+        ) && let Some(probe_fact) = probe_pool
+            .iter()
+            .find(|f| f.record.peer == probe_peer)
+            .cloned()
+        {
+            if is_partial_probe {
+                accepted.insert(0, probe_fact);
+            } else {
+                // Insert at the start of the Full fallback class (after all Partial candidates).
+                let full_pos = accepted
+                    .iter()
+                    .position(|f| !matches!(f.record.role, ContactRole::Partial(_)))
+                    .unwrap_or(accepted.len());
+                accepted.insert(full_pos, probe_fact);
+            }
+        }
+        accepted
+    }
+
     /// Returns `true` if any healthy `Partial(0)` peer is currently fresh and online for the run.
     #[allow(clippy::too_many_arguments)]
     pub fn has_healthy_partial_driver(
@@ -1328,6 +1428,170 @@ mod tests {
         assert!(chg2 && inv2 == vec![r1.peer]);
         assert!(!dir_inv.pin_authorized(&p_ok, |_| false));
         dir_inv.release_pin(r1.peer);
+        Ok(())
+    }
+
+    /// Scenario: Rank healthy, choked, and graylisted `Partial(1)` and `Full` pipeline routes
+    /// through `PipelineDirectory::route_candidates_scored`, boosting one healthy peer's positive
+    /// score to `good = 32` while choking another via SENTINEL rejection and graylisting a third.
+    /// Guarantees: Positive local score NEVER alters healthy `route_rank_hash` load-spreading
+    /// order (preventing herd stampeding), graylisted peers are excluded, and a post-cooldown
+    /// choked peer is probed within its class strictly on the 8th discretionary choice (ADR 012 §5, P1-2).
+    #[test]
+    fn scored_route_candidates_preserve_healthy_rank_hash_and_probe_within_class() -> Result<()> {
+        use super::super::peer_score::{PeerScoreTable, ScoreKey, ScoreOutcome, ServiceKind};
+
+        let limits = RoundLimits::new(Duration::from_secs(10))?;
+        let mut dir = PipelineDirectory::default();
+        let make_rec = |peer_byte: u8, role: ContactRole| {
+            let rec = PipelineRecordV1 {
+                version: 1,
+                peer: [peer_byte; 32],
+                incarnation: 1,
+                sequence: 1,
+                run_id: [0x11; 32],
+                pipeline_digest: [0x22; 32],
+                stage_count: 2,
+                limits,
+                role,
+                fallback: matches!(role, ContactRole::Full),
+                online: true,
+                epoch: 1,
+                max_window: 2,
+                max_activation_bytes: MIN_ACTIVATION_BYTES,
+                address: b"ticket".to_vec(),
+            };
+            PipelineFact {
+                order: DocOrder {
+                    timestamp_us: 100,
+                    content_hash: [peer_byte; 32],
+                },
+                record: rec,
+            }
+        };
+
+        dir.observe_at(make_rec(1, ContactRole::Partial(1)), Some(100));
+        dir.observe_at(make_rec(2, ContactRole::Partial(1)), Some(100));
+        dir.observe_at(make_rec(3, ContactRole::Partial(1)), Some(100));
+        dir.observe_at(make_rec(4, ContactRole::Partial(1)), Some(100));
+        dir.observe_at(make_rec(9, ContactRole::Full), Some(100));
+
+        let mut scores = PeerScoreTable::new();
+        let t0 = Duration::from_secs(10);
+        // Boost peer 1 to max positive score; peer 2 stays neutral (0); peer 3 choked; peer 4 graylisted.
+        for i in 0..20 {
+            scores.record(
+                ScoreKey {
+                    run_id: [0x11; 32],
+                    stage_id: 1,
+                    peer: [1; 32],
+                    service: ServiceKind::PipelineEdge,
+                },
+                ScoreOutcome::Success,
+                t0 + Duration::from_secs(i),
+            );
+        }
+        scores.record(
+            ScoreKey {
+                run_id: [0x11; 32],
+                stage_id: 1,
+                peer: [3; 32],
+                service: ServiceKind::PipelineEdge,
+            },
+            ScoreOutcome::SentinelRejection,
+            t0,
+        );
+        scores.record(
+            ScoreKey {
+                run_id: [0x11; 32],
+                stage_id: 1,
+                peer: [4; 32],
+                service: ServiceKind::PipelineEdge,
+            },
+            ScoreOutcome::ProtocolViolation,
+            t0,
+        );
+
+        let now = t0 + Duration::from_secs(30); // past 2s strike cooldown on peer 3
+        let cooldowns = RouteCooldownTable::default();
+        let excluded = BTreeSet::new();
+
+        // Across 1..=7 discretionary calls: peer 3 (choked) and peer 4 (graylisted) are excluded,
+        // and the relative order of peer 1 vs peer 2 MUST match unscored `route_rank_hash`!
+        let mut saw_p2_first = false;
+        for att in 1..=7u64 {
+            let att_bytes = att.to_le_bytes();
+            let unscored = dir.route_candidates(
+                [0x11; 32],
+                [0x22; 32],
+                2,
+                limits,
+                1,
+                [0xFF; 32],
+                &att_bytes,
+                150,
+                Some(150),
+                |_| false,
+                &excluded,
+                &cooldowns,
+                now,
+                |_| 0,
+            );
+            let scored = dir.route_candidates_scored(
+                [0x11; 32],
+                [0x22; 32],
+                2,
+                limits,
+                1,
+                [0xFF; 32],
+                &att_bytes,
+                150,
+                Some(150),
+                |_| false,
+                &excluded,
+                &cooldowns,
+                now,
+                |_| 0,
+                &mut scores,
+            );
+            let ids: Vec<u8> = scored.iter().map(|f| f.record.peer[0]).collect();
+            assert!(!ids.contains(&3) && !ids.contains(&4));
+            assert_eq!(ids.last(), Some(&9)); // Full fallback strictly after Partials
+            let unscored_healthy: Vec<u8> = unscored
+                .iter()
+                .map(|f| f.record.peer[0])
+                .filter(|&p| p == 1 || p == 2)
+                .collect();
+            assert_eq!(&ids[..2], &unscored_healthy[..]);
+            if ids[0] == 2 {
+                saw_p2_first = true;
+            }
+        }
+        assert!(
+            saw_p2_first,
+            "neutral peer 2 must still outrank high-good peer 1 when route_rank_hash selects it"
+        );
+
+        // 8th discretionary call probes choked peer 3 within the Partial class (never graylisted peer 4)!
+        let probe_res = dir.route_candidates_scored(
+            [0x11; 32],
+            [0x22; 32],
+            2,
+            limits,
+            1,
+            [0xFF; 32],
+            &8u64.to_le_bytes(),
+            150,
+            Some(150),
+            |_| false,
+            &excluded,
+            &cooldowns,
+            now,
+            |_| 0,
+            &mut scores,
+        );
+        assert_eq!(probe_res[0].record.peer[0], 3);
+        assert!(!probe_res.iter().any(|f| f.record.peer[0] == 4));
         Ok(())
     }
 }

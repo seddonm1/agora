@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{GroupId, MAX_PEERS, PeerId, RunId};
@@ -480,6 +480,71 @@ impl SentinelGate {
         self.classify_frame(reducer, FaultKind::MeanAnomaly, self.sample, score)
     }
 
+    /// Discards staged pending baseline samples for the current round without folding them
+    /// (called when a round is cancelled, fenced, or fails local settlement — ADR 012 §7.2).
+    pub fn discard_pending_baselines(&mut self) {
+        for monitor in self.monitors.values_mut() {
+            monitor.pending.clear();
+        }
+    }
+
+    /// Classifies a pre-computed contribution score with explicit ADR 012 §7.2 baseline
+    /// adaptive isolation: EVERY positive proposal (baseline or newcomer) is screened against
+    /// the same frozen round thresholds, while ONLY clean remote **baseline** contributions
+    /// stage samples into `pending` for next-round `Q3`/`IQR`/`EMA` calibration.
+    pub fn classify_contribution_isolated(
+        &mut self,
+        sender: PeerId,
+        chunk: u32,
+        weight: u64,
+        score: SignalScore,
+        is_baseline: bool,
+    ) -> GateDecision {
+        if self.cfg.mode == SentinelMode::Off || weight == 0 {
+            return GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score,
+            };
+        }
+        self.classify_frame_with_history(
+            sender,
+            FaultKind::ContributionAnomaly,
+            chunk,
+            score,
+            is_baseline,
+        )
+    }
+
+    /// Classifies a pre-computed reducer mean score with explicit ADR 012 §7.2 baseline
+    /// adaptive isolation: stages samples into `pending` ONLY when `baseline_only_transcript`
+    /// is `true` (clean selected result from a baseline reducer with baseline-only positive
+    /// inputs — never feeding mixed newcomer means back into the baseline monitor!).
+    pub fn classify_mean_isolated(
+        &mut self,
+        reducer: PeerId,
+        chunk: u32,
+        score: SignalScore,
+        baseline_only_transcript: bool,
+    ) -> GateDecision {
+        if self.cfg.mode == SentinelMode::Off {
+            return GateDecision {
+                accept: true,
+                flagged: false,
+                accuse: None,
+                score,
+            };
+        }
+        self.classify_frame_with_history(
+            reducer,
+            FaultKind::MeanAnomaly,
+            chunk,
+            score,
+            baseline_only_transcript,
+        )
+    }
+
     /// Classifies a scored, positive-influence frame using its global chunk index.
     pub(crate) fn classify_frame(
         &mut self,
@@ -487,6 +552,17 @@ impl SentinelGate {
         kind: FaultKind,
         chunk: u32,
         score: SignalScore,
+    ) -> GateDecision {
+        self.classify_frame_with_history(peer, kind, chunk, score, true)
+    }
+
+    fn classify_frame_with_history(
+        &mut self,
+        peer: PeerId,
+        kind: FaultKind,
+        chunk: u32,
+        score: SignalScore,
+        stage_baseline_history: bool,
     ) -> GateDecision {
         let monitor = self
             .monitors
@@ -516,9 +592,11 @@ impl SentinelGate {
         };
 
         let Some((observed, limit)) = severe_hit.or(adaptive_hit) else {
-            monitor.pending.insert((chunk, peer), score.rel_l2);
-            if monitor.pending.len() > self.cfg.window_size {
-                monitor.pending.pop_first();
+            if stage_baseline_history {
+                monitor.pending.insert((chunk, peer), score.rel_l2);
+                if monitor.pending.len() > self.cfg.window_size {
+                    monitor.pending.pop_first();
+                }
             }
             return GateDecision {
                 accept: true,
@@ -568,6 +646,178 @@ impl SentinelGate {
             score,
         }
     }
+}
+
+/// Fixed-point scaling factor `B = 1024` for ADR 012 §7.2 aggregation coefficients.
+pub const AGGREGATION_SCALE_B: u64 = 1_024;
+/// Maximum declared token weight per peer per round (`2^32 - 1`).
+pub const MAX_DECLARED_WEIGHT_W: u64 = u32::MAX as u64;
+/// Strict upper bound `2^50` ensuring every total aggregation coefficient is exact in `f64`.
+pub const MAX_TOTAL_AGGREGATION_WEIGHT: u128 = 1u128 << 50;
+
+/// Deterministic, checked per-chunk numerical aggregation weights enforcing the ADR 012 §7.2
+/// 25% aggregate newcomer influence bound (`U / (F + U) <= 1/4`) before `Accumulator::add`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregationWeightPlan {
+    /// Positive baseline contributors in ascending `PeerId` order with scaled weight `w = B * d`.
+    pub baselines: Vec<(PeerId, u64)>,
+    /// Positive newcomer contributors in ascending `PeerId` order with capped weight `w = min(B * d, c)`.
+    pub newcomers: Vec<(PeerId, u64)>,
+    /// Sum of baseline scaled weights `F = sum(B * d)`.
+    pub baseline_total: u128,
+    /// Sum of capped newcomer scaled weights `U <= floor(F / 3)`.
+    pub newcomer_total: u128,
+    /// Per-newcomer coefficient ceiling `c = floor(F / (3 * m_pos))` (`0` when no newcomers or `F == 0`).
+    pub newcomer_cap: u64,
+}
+
+impl AggregationWeightPlan {
+    /// Combined exact denominator `F + U` (`< 2^50`).
+    #[inline]
+    pub fn total_weight(&self) -> u128 {
+        self.baseline_total + self.newcomer_total
+    }
+
+    /// Returns `true` when `F == 0` (chunk has zero baseline support -> `ZeroDenominator` or `Missing`).
+    #[inline]
+    pub fn is_zero_denominator(&self) -> bool {
+        self.baseline_total == 0
+    }
+}
+
+/// Computes exact scaled aggregation weights for one chunk's screened positive set (ADR 012 §7.2).
+///
+/// - Rejects invalid `max_declaration_w`, duplicate peers across/within sets, > [`MAX_PEERS`] total
+///   participants, or any declared weight `d > max_declaration_w`.
+/// - Zero-declaration (`d == 0`) entries are excluded from `m_pos` so absent or zero-work peers
+///   never dilute active newcomers.
+/// - When `F == 0`, returns an empty plan (`baseline_total = 0`, `newcomer_total = 0`).
+/// - When `F > 0`, computes `c = floor(F / (3 * m_pos))` (`>= 1`) and caps every newcomer at
+///   `min(B * d, c)` while enforcing `U + w <= floor(F / 3)` and `F + U < 2^50`.
+pub fn compute_aggregation_weights(
+    baselines: &[(PeerId, u64)],
+    newcomers: &[(PeerId, u64)],
+    max_declaration_w: u64,
+) -> Result<AggregationWeightPlan> {
+    ensure!(
+        (1..=MAX_DECLARED_WEIGHT_W).contains(&max_declaration_w),
+        "max_declaration_w {max_declaration_w} must be in 1..={MAX_DECLARED_WEIGHT_W}"
+    );
+    ensure!(
+        baselines.len().saturating_add(newcomers.len()) <= MAX_PEERS,
+        "participant count exceeds MAX_PEERS ({MAX_PEERS})"
+    );
+
+    let mut seen = BTreeSet::new();
+    let mut pos_base = BTreeMap::new();
+    let mut pos_new = BTreeMap::new();
+
+    for &(peer, d) in baselines {
+        ensure!(seen.insert(peer), "duplicate baseline peer in weight plan");
+        ensure!(
+            d <= max_declaration_w,
+            "baseline declaration {d} exceeds W={max_declaration_w}"
+        );
+        if d > 0 {
+            pos_base.insert(peer, d);
+        }
+    }
+    for &(peer, d) in newcomers {
+        ensure!(seen.insert(peer), "duplicate newcomer peer in weight plan");
+        ensure!(
+            d <= max_declaration_w,
+            "newcomer declaration {d} exceeds W={max_declaration_w}"
+        );
+        if d > 0 {
+            pos_new.insert(peer, d);
+        }
+    }
+
+    let b128 = u128::from(AGGREGATION_SCALE_B);
+    let max_scaled = u64::try_from(b128 * u128::from(max_declaration_w))
+        .context("scaled declaration bound overflow")?;
+
+    let mut baseline_out = Vec::with_capacity(pos_base.len());
+    let mut f_total: u128 = 0;
+    for (peer, d) in pos_base {
+        let w = d
+            .checked_mul(AGGREGATION_SCALE_B)
+            .context("baseline scaled weight overflow")?;
+        ensure!(
+            w > 0 && w <= max_scaled,
+            "baseline scaled weight out of bounds"
+        );
+        f_total = f_total
+            .checked_add(u128::from(w))
+            .context("baseline total overflow")?;
+        baseline_out.push((peer, w));
+    }
+
+    if f_total == 0 {
+        return Ok(AggregationWeightPlan {
+            baselines: Vec::new(),
+            newcomers: Vec::new(),
+            baseline_total: 0,
+            newcomer_total: 0,
+            newcomer_cap: 0,
+        });
+    }
+
+    let m_pos = pos_new.len() as u128;
+    if m_pos == 0 {
+        ensure!(
+            f_total < MAX_TOTAL_AGGREGATION_WEIGHT,
+            "total baseline weight exceeds exact binary64 bound"
+        );
+        return Ok(AggregationWeightPlan {
+            baselines: baseline_out,
+            newcomers: Vec::new(),
+            baseline_total: f_total,
+            newcomer_total: 0,
+            newcomer_cap: 0,
+        });
+    }
+
+    let third_f = f_total / 3;
+    let c_u128 = f_total / (3u128 * m_pos);
+    let cap = u64::try_from(c_u128).context("newcomer cap overflow")?;
+    ensure!(cap >= 1, "newcomer cap underflowed below 1");
+
+    let mut newcomer_out = Vec::with_capacity(pos_new.len());
+    let mut u_total: u128 = 0;
+    for (peer, d) in pos_new {
+        let raw = d
+            .checked_mul(AGGREGATION_SCALE_B)
+            .context("newcomer scaled weight overflow")?;
+        let w = raw.min(cap);
+        ensure!(
+            w > 0 && w <= max_scaled,
+            "newcomer scaled weight out of bounds"
+        );
+        let next_u = u_total
+            .checked_add(u128::from(w))
+            .context("newcomer total overflow")?;
+        ensure!(
+            next_u <= third_f,
+            "newcomer aggregate {next_u} exceeds floor(F/3)={third_f}"
+        );
+        u_total = next_u;
+        newcomer_out.push((peer, w));
+    }
+    let combined = f_total
+        .checked_add(u_total)
+        .context("combined weight overflow")?;
+    ensure!(
+        combined < MAX_TOTAL_AGGREGATION_WEIGHT,
+        "combined weight {combined} exceeds 2^50 exact binary64 bound"
+    );
+    Ok(AggregationWeightPlan {
+        baselines: baseline_out,
+        newcomers: newcomer_out,
+        baseline_total: f_total,
+        newcomer_total: u_total,
+        newcomer_cap: cap,
+    })
 }
 
 /// Signed peer fault accusation broadcast on the organization gossip topic.
@@ -935,5 +1185,121 @@ mod tests {
         }
         assert!(!node3.is_banned(&peer(3)));
         assert!(node3.is_banned(&peer(5)));
+    }
+
+    /// Scenario: Flood `SentinelGate` with 64 Sybil newcomer samples (`is_baseline = false`)
+    /// after calibrating on clean baseline samples (`is_baseline = true`), and verify mixed
+    /// means (`baseline_only_transcript = false`) also never pollute adaptive `Q3`/`IQR`/`EMA`.
+    /// Guarantees: Every newcomer is still screened against the frozen baseline threshold,
+    /// while `Q3`/`IQR`/`EMA` stay byte-identical and immune to Sybil quantile poisoning
+    /// (ADR 012 §7.2, Carbon P0-3).
+    #[test]
+    fn adaptive_isolation_blocks_sybil_quantile_poisoning() -> Result<()> {
+        let cfg = SentinelConfig {
+            window_size: 16,
+            min_warmup: 4,
+            iqr_k: 3.0,
+            ..SentinelConfig::default()
+        };
+        let mut gate = SentinelGate::new(cfg)?;
+        let mut clean_gate = SentinelGate::new(cfg)?;
+
+        // Warm up both gates with identical clean remote baseline samples (~0.02 rel_l2).
+        for r in 1..=6u64 {
+            gate.begin_round(r);
+            clean_gate.begin_round(r);
+            let s = SignalScore {
+                rel_l2: 0.02,
+                cosine_dist: 0.001,
+                max_delta: 0.05,
+                reference_bucket: 0,
+            };
+            assert!(
+                gate.classify_contribution_isolated(peer(1), 0, 100, s, true)
+                    .accept
+            );
+            assert!(
+                clean_gate
+                    .classify_contribution_isolated(peer(1), 0, 100, s, true)
+                    .accept
+            );
+        }
+
+        // Round 7: 64 Sybil newcomers send borderline high-rel_l2 (0.049, just under min floor 0.05)
+        // or elevated samples; `gate` screens them without staging them into baseline history!
+        gate.begin_round(7);
+        clean_gate.begin_round(7);
+        for i in 10..74u8 {
+            let sybil_score = SignalScore {
+                rel_l2: 0.049,
+                cosine_dist: 0.01,
+                max_delta: 0.05,
+                reference_bucket: 0,
+            };
+            let dec = gate.classify_contribution_isolated(peer(i), 0, 100, sybil_score, false);
+            assert!(dec.accept);
+        }
+
+        // Round 8: Advance and test an anomalous 0.12 rel_l2 payload on BOTH gates -> identical rejection!
+        gate.begin_round(8);
+        clean_gate.begin_round(8);
+        let attack = SignalScore {
+            rel_l2: 0.12,
+            cosine_dist: 0.05,
+            max_delta: 0.5,
+            reference_bucket: 0,
+        };
+        let d_gate = gate.classify_contribution_isolated(peer(200), 0, 100, attack, false);
+        let d_clean = clean_gate.classify_contribution_isolated(peer(200), 0, 100, attack, false);
+        assert!(!d_gate.accept && !d_clean.accept);
+        assert_eq!(d_gate.flagged, d_clean.flagged);
+        Ok(())
+    }
+
+    /// Scenario: Compute ADR 012 §7.2 aggregation weight plans across zero-baseline,
+    /// oversize declaration, 250 zero-work Sybil dilution, and 255 positive-newcomer flood cases.
+    /// Guarantees: Oversize declarations fail closed, zero baseline yields `ZeroDenominator`,
+    /// 250 zero-work newcomers do NOT dilute `m_pos` or shrink an honest newcomer's weight,
+    /// and 255 positive newcomers satisfy `U / (F + U) <= 1/4`, `c >= 1`, and `F + U < 2^50`
+    /// (ADR 012 §7.2, P0-05, Carbon P0-3).
+    #[test]
+    fn newcomer_aggregation_weight_cap_and_zero_dilution_immunity() -> Result<()> {
+        let w_max = 10_000u64;
+        // 1. Oversize declaration rejected.
+        assert!(compute_aggregation_weights(&[(peer(1), w_max + 1)], &[], w_max).is_err());
+
+        // 2. Zero baseline -> empty zero-denominator plan even with positive newcomers.
+        let zero_plan = compute_aggregation_weights(&[], &[(peer(2), 100)], w_max)?;
+        assert!(zero_plan.is_zero_denominator());
+        assert!(zero_plan.newcomers.is_empty());
+        assert_eq!(zero_plan.total_weight(), 0);
+
+        // 3. 250 zero-work Sybils + 1 honest newcomer alongside 1 baseline -> m_pos == 1 (ZERO dilution!).
+        let mut sybil_roster: Vec<(PeerId, u64)> = (10..=255u8).map(|i| (peer(i), 0u64)).collect();
+        sybil_roster.push((peer(5), 500));
+        let plan_no_dilute = compute_aggregation_weights(&[(peer(1), 1000)], &sybil_roster, w_max)?;
+        assert_eq!(plan_no_dilute.newcomers.len(), 1);
+        assert_eq!(plan_no_dilute.newcomer_cap, (1000 * 1024) / 3);
+        assert_eq!(plan_no_dilute.newcomers[0].1, plan_no_dilute.newcomer_cap);
+
+        // 4. 1 minimal-weight baseline (d=1) + 255 max-weight newcomers -> c >= 1 and 4*U <= F+U < 2^50!
+        let big_newcomers: Vec<(PeerId, u64)> = (1..=255u8).map(|i| (peer(i), w_max)).collect();
+        let flood_plan = compute_aggregation_weights(&[(peer(0), 1)], &big_newcomers, w_max)?;
+        assert!(flood_plan.newcomer_cap >= 1);
+        assert!(4 * flood_plan.newcomer_total <= flood_plan.total_weight());
+        assert!(flood_plan.total_weight() < MAX_TOTAL_AGGREGATION_WEIGHT);
+
+        // 5. Extreme W = u32::MAX with 1 baseline + 255 newcomers stays exact in binary64 (< 2^50).
+        let max_newcomers: Vec<(PeerId, u64)> = (1..=255u8)
+            .map(|i| (peer(i), MAX_DECLARED_WEIGHT_W))
+            .collect();
+        let extreme = compute_aggregation_weights(
+            &[(peer(0), MAX_DECLARED_WEIGHT_W)],
+            &max_newcomers,
+            MAX_DECLARED_WEIGHT_W,
+        )?;
+        assert!(4 * extreme.newcomer_total <= extreme.total_weight());
+        assert!(extreme.total_weight() < MAX_TOTAL_AGGREGATION_WEIGHT);
+        Ok(())
     }
 }

@@ -15,12 +15,14 @@
 //! - [`pipeline`]: Authenticated `agora/pipeline/1` forward/backward/commit protocol.
 //! - [`pipeline_directory`]: Authenticated `pipeline/<peer>` directory CRDT and route ranking.
 //! - [`pipeline_sentinel`]: Pipeline SENTINEL activation/gradient anomaly gating.
+//! - [`peer_score`]: Pure Sans-I/O GossipSub v1.1 local peer scoring and BitTorrent choking (ADR 012).
 
 pub mod all_reduce;
 pub mod boundary;
 pub mod ledger;
 pub mod matchmaking;
 pub mod observer;
+pub mod peer_score;
 pub mod pipeline;
 pub mod pipeline_directory;
 pub mod pipeline_sentinel;

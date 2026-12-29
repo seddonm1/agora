@@ -41,6 +41,7 @@ use crate::{
     net::protocol::{
         PeerId, RunId,
         matchmaking::RoundLimits,
+        peer_score::{PeerScoreTable, ScoreKey, ScoreOutcome, ServiceKind},
         pipeline::{
             Attempt, Control, EdgeMachine, EdgeTranscript, EndpointRef, GuardRejectionReport,
             MAX_PIPELINE_CONTROL_BYTES, MAX_WINDOW, OpenBody, PIPELINE_ALPN, PIPELINE_GUARDED_ALPN,
@@ -202,10 +203,24 @@ impl PipelineConfig {
     }
 }
 
-/// Shared mutable pipeline routing, replay, and SENTINEL state for one endpoint.
+/// Deterministic 64-bit coalescing ID for one pipeline attempt so each attempt applies at
+/// most one net [`ScoreOutcome`] per downstream peer (ADR 012 §5).
+fn edge_exchange_id(attempt: Attempt) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pipe-score-exch\0");
+    h.update(&attempt.driver);
+    h.update(&attempt.incarnation.to_le_bytes());
+    h.update(&attempt.seq.to_le_bytes());
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(out)
+}
+
+/// Shared mutable pipeline routing, replay, scoring, and SENTINEL state for one endpoint.
 pub(crate) struct PipelineSharedState {
     pub replay: ReplayGuard,
     pub cooldowns: RouteCooldownTable,
+    pub scores: PeerScoreTable,
     pub sentinel: PipelineSentinel,
     pub active_calls: BTreeMap<PeerId, usize>,
     /// Last failed peer per `(run_id, stage)` to rotate alternates across retries (P1-24).
@@ -222,6 +237,7 @@ impl PipelineSharedState {
         Self {
             replay: ReplayGuard::default(),
             cooldowns: RouteCooldownTable::default(),
+            scores: PeerScoreTable::new(),
             sentinel,
             active_calls: BTreeMap::new(),
             last_failed_route: BTreeMap::new(),
@@ -229,6 +245,26 @@ impl PipelineSharedState {
             active_callers: BTreeSet::new(),
             admitted_aborts: 0,
         }
+    }
+
+    /// Records a coalesced ADR 012 §5 `PipelineEdge` observation for one attempt.
+    pub(crate) fn record_edge_score(
+        &mut self,
+        run_id: RunId,
+        stage_id: StageId,
+        peer: PeerId,
+        attempt: Attempt,
+        outcome: ScoreOutcome,
+        now: Duration,
+    ) {
+        let key = ScoreKey {
+            run_id,
+            stage_id,
+            peer,
+            service: ServiceKind::PipelineEdge,
+        };
+        self.scores
+            .record_coalesced(edge_exchange_id(attempt), key, outcome, now);
     }
 
     /// Clears route cooldowns and active caller tracking for a banned peer.
@@ -1463,7 +1499,7 @@ fn select_edge_candidates(
     now_unix_us: u64,
     now_mono: Duration,
     is_banned: impl Fn(&PeerId) -> bool,
-    shared: &PipelineSharedState,
+    shared: &mut PipelineSharedState,
 ) -> Result<Vec<PipelineFact>> {
     // Lower bound on single-stage activation slot bytes for capacity pre-filtering (P1-24).
     let min_slot = slot_activation_bytes(
@@ -1482,7 +1518,10 @@ fn select_edge_candidates(
     }
     let attempt_bytes = postcard::to_allocvec(&attempt)?;
     let excluded = BTreeSet::new();
-    let mut ranked = dir.route_candidates(
+    let active_calls = &shared.active_calls;
+    let cooldowns = &shared.cooldowns;
+    let scores = &mut shared.scores;
+    let mut ranked = dir.route_candidates_scored(
         cfg.run_id,
         cfg.pipeline.digest(),
         cfg.pipeline.stage_count(),
@@ -1494,9 +1533,10 @@ fn select_edge_candidates(
         None,
         is_banned,
         &excluded,
-        &shared.cooldowns,
+        cooldowns,
         now_mono,
-        |p| shared.active_calls.get(p).copied().unwrap_or(0),
+        |p| active_calls.get(p).copied().unwrap_or(0),
+        scores,
     );
     // Rotate last failed peer to the back of its role class if alternatives exist (P1-24).
     if let Some(&prev_bad) = shared.last_failed_route.get(&(cfg.run_id, target_stage))
@@ -1600,7 +1640,7 @@ async fn reserve_child_edge<N: PipelineNet>(
     }
     let routes = net.routes(cfg.run_id, to);
     let candidates = {
-        let st = shared.lock().unwrap();
+        let mut st = shared.lock().unwrap();
         select_edge_candidates(
             cfg,
             net.peer_id(),
@@ -1613,7 +1653,7 @@ async fn reserve_child_edge<N: PipelineNet>(
             net.now_unix_us(),
             net.now(),
             |p| net.is_banned(p),
-            &st,
+            &mut st,
         )
         .map_err(ReserveEdgeError::TerminalAttempt)?
     };
@@ -1677,13 +1717,22 @@ async fn reserve_child_edge<N: PipelineNet>(
             Ok(pair) => pair,
             Err(err) => {
                 {
+                    let now = net.now();
                     let mut st = shared.lock().unwrap();
                     st.cooldowns.record_failure(
                         cfg.run_id,
                         to,
                         target_peer,
                         pinned_fact.record.epoch,
-                        net.now(),
+                        now,
+                    );
+                    st.record_edge_score(
+                        cfg.run_id,
+                        to,
+                        target_peer,
+                        attempt,
+                        ScoreOutcome::TransientFailure,
+                        now,
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
@@ -1753,13 +1802,22 @@ async fn reserve_child_edge<N: PipelineNet>(
         .await
         {
             {
+                let now = net.now();
                 let mut st = shared.lock().unwrap();
                 st.cooldowns.record_failure(
                     cfg.run_id,
                     to,
                     target_peer,
                     pinned_fact.record.epoch,
-                    net.now(),
+                    now,
+                );
+                st.record_edge_score(
+                    cfg.run_id,
+                    to,
+                    target_peer,
+                    attempt,
+                    ScoreOutcome::TransientFailure,
+                    now,
                 );
                 st.last_failed_route.insert((cfg.run_id, to), target_peer);
             }
@@ -1812,6 +1870,18 @@ async fn reserve_child_edge<N: PipelineNet>(
                 // refusal eligible for candidate retry; malformed/truncated Reject is terminal!
                 if rej_edge != edge || !eof_ok {
                     guard.set_code(RESET_PROTOCOL);
+                    {
+                        let now = net.now();
+                        let mut st = shared.lock().unwrap();
+                        st.record_edge_score(
+                            cfg.run_id,
+                            to,
+                            target_peer,
+                            attempt,
+                            ScoreOutcome::ProtocolViolation,
+                            now,
+                        );
+                    }
                     return Err(ReserveEdgeError::TerminalAttempt(anyhow::anyhow!(
                         "ambiguous_admission: mismatched edge or truncated Reject ({code:?})"
                     )));
@@ -1823,13 +1893,22 @@ async fn reserve_child_edge<N: PipelineNet>(
             Ok((other, _)) => {
                 guard.set_code(RESET_PROTOCOL);
                 {
+                    let now = net.now();
                     let mut st = shared.lock().unwrap();
                     st.cooldowns.record_failure(
                         cfg.run_id,
                         to,
                         target_peer,
                         pinned_fact.record.epoch,
-                        net.now(),
+                        now,
+                    );
+                    st.record_edge_score(
+                        cfg.run_id,
+                        to,
+                        target_peer,
+                        attempt,
+                        ScoreOutcome::ProtocolViolation,
+                        now,
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
@@ -1840,13 +1919,22 @@ async fn reserve_child_edge<N: PipelineNet>(
             }
             Err(err) => {
                 {
+                    let now = net.now();
                     let mut st = shared.lock().unwrap();
                     st.cooldowns.record_failure(
                         cfg.run_id,
                         to,
                         target_peer,
                         pinned_fact.record.epoch,
-                        net.now(),
+                        now,
+                    );
+                    st.record_edge_score(
+                        cfg.run_id,
+                        to,
+                        target_peer,
+                        attempt,
+                        ScoreOutcome::TransientFailure,
+                        now,
                     );
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
@@ -1867,13 +1955,17 @@ async fn reserve_child_edge<N: PipelineNet>(
         )
         .await
         .map_err(|e| {
+            let now = net.now();
             let mut st = shared.lock().unwrap();
-            st.cooldowns.record_failure(
+            st.cooldowns
+                .record_failure(cfg.run_id, to, target_peer, pinned_fact.record.epoch, now);
+            st.record_edge_score(
                 cfg.run_id,
                 to,
                 target_peer,
-                pinned_fact.record.epoch,
-                net.now(),
+                attempt,
+                ScoreOutcome::TransientFailure,
+                now,
             );
             st.last_failed_route.insert((cfg.run_id, to), target_peer);
             ReserveEdgeError::TerminalAttempt(e)
@@ -1893,6 +1985,18 @@ async fn reserve_child_edge<N: PipelineNet>(
                 };
                 if r_edge != edge || !end_valid || window < 1 || window > offered_window {
                     guard.set_code(RESET_PROTOCOL);
+                    {
+                        let now = net.now();
+                        let mut st = shared.lock().unwrap();
+                        st.record_edge_score(
+                            cfg.run_id,
+                            to,
+                            target_peer,
+                            attempt,
+                            ScoreOutcome::ProtocolViolation,
+                            now,
+                        );
+                    }
                     return Err(ReserveEdgeError::TerminalAttempt(anyhow::anyhow!(
                         "invalid Ready fields from child (role={:?}, to={to}, end={end}, w={window})",
                         pin.role
@@ -2357,13 +2461,22 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 if !gate.accept {
                     child.guard.set_code(RESET_GATED);
                     {
+                        let now = net.now();
                         let mut st = shared.lock().unwrap();
                         st.cooldowns.record_sentinel_quarantine(
                             cfg.run_id,
                             local_end,
                             child.peer,
                             child.pin.epoch,
-                            net.now(),
+                            now,
+                        );
+                        st.record_edge_score(
+                            cfg.run_id,
+                            local_end,
+                            child.peer,
+                            attempt,
+                            ScoreOutcome::SentinelRejection,
+                            now,
                         );
                         st.last_failed_route
                             .insert((cfg.run_id, local_end), child.peer);
@@ -2699,9 +2812,18 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
         )) => {
             cancel_guard.disarm();
             {
+                let now = net.now();
                 let mut st = shared.lock().unwrap();
                 st.cooldowns
                     .record_success(cfg.run_id, local_end, child.peer, child.pin.epoch);
+                st.record_edge_score(
+                    cfg.run_id,
+                    local_end,
+                    child.peer,
+                    attempt,
+                    ScoreOutcome::Success,
+                    now,
+                );
                 if st.last_failed_route.get(&(cfg.run_id, local_end)) == Some(&child.peer) {
                     st.last_failed_route.remove(&(cfg.run_id, local_end));
                 }
@@ -2743,14 +2865,25 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
             }
             // P1-24: Record failure cooldown on every post-admission failure!
             if !err.to_string().contains("sentinel_rejected") {
+                let now = net.now();
                 let mut st = shared.lock().unwrap();
                 st.cooldowns.record_failure(
                     cfg.run_id,
                     local_end,
                     child.peer,
                     child.pin.epoch,
-                    net.now(),
+                    now,
                 );
+                if !attempt_stop.is_cancelled() {
+                    st.record_edge_score(
+                        cfg.run_id,
+                        local_end,
+                        child.peer,
+                        attempt,
+                        ScoreOutcome::TransientFailure,
+                        now,
+                    );
+                }
                 st.last_failed_route
                     .insert((cfg.run_id, local_end), child.peer);
             }
@@ -3681,12 +3814,22 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 if !gate.accept {
                     guard.set_code(RESET_GATED);
                     // P1-24: Record local SENTINEL quarantine on direct forward rejection too!
-                    shared.lock().unwrap().cooldowns.record_sentinel_quarantine(
+                    let now = net.now();
+                    let mut st = shared.lock().unwrap();
+                    st.cooldowns.record_sentinel_quarantine(
                         cfg.run_id,
                         body.from,
                         remote,
                         client_pin.epoch,
-                        net.now(),
+                        now,
+                    );
+                    st.record_edge_score(
+                        cfg.run_id,
+                        body.from,
+                        remote,
+                        body.attempt,
+                        ScoreOutcome::SentinelRejection,
+                        now,
                     );
                     bail!("sentinel_rejected: forward activation rejected on item {i}");
                 }
@@ -3903,13 +4046,22 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     if !gate.accept {
                         c.guard.set_code(RESET_GATED);
                         {
+                            let now = net.now();
                             let mut st = shared.lock().unwrap();
                             st.cooldowns.record_sentinel_quarantine(
                                 cfg.run_id,
                                 local_end,
                                 c.peer,
                                 c.pin.epoch,
-                                net.now(),
+                                now,
+                            );
+                            st.record_edge_score(
+                                cfg.run_id,
+                                local_end,
+                                c.peer,
+                                body.attempt,
+                                ScoreOutcome::SentinelRejection,
+                                now,
                             );
                             st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
                         }
@@ -4653,11 +4805,20 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         )) => {
             cancel_guard.disarm();
             {
+                let now = net.now();
                 let mut st = shared.lock().unwrap();
                 let mut clean_peers = vec![(remote, body.from, CutDirection::Forward)];
                 if let Some(c) = &child {
                     st.cooldowns
                         .record_success(cfg.run_id, local_end, c.peer, c.pin.epoch);
+                    st.record_edge_score(
+                        cfg.run_id,
+                        local_end,
+                        c.peer,
+                        body.attempt,
+                        ScoreOutcome::Success,
+                        now,
+                    );
                     if st.last_failed_route.get(&(cfg.run_id, local_end)) == Some(&c.peer) {
                         st.last_failed_route.remove(&(cfg.run_id, local_end));
                     }
@@ -4704,9 +4865,20 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             if let Some(c) = &child
                 && !err.to_string().contains("sentinel_rejected")
             {
+                let now = net.now();
                 let mut st = shared.lock().unwrap();
                 st.cooldowns
-                    .record_failure(cfg.run_id, local_end, c.peer, c.pin.epoch, net.now());
+                    .record_failure(cfg.run_id, local_end, c.peer, c.pin.epoch, now);
+                if !attempt_stop.is_cancelled() {
+                    st.record_edge_score(
+                        cfg.run_id,
+                        local_end,
+                        c.peer,
+                        body.attempt,
+                        ScoreOutcome::TransientFailure,
+                        now,
+                    );
+                }
                 st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
             }
             // P0-6: If Commit was transmitted downstream (or local commit already executed),
