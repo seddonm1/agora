@@ -1,5 +1,14 @@
 # Rust Agora TODO & Research Backlog
 
+## 0. Earned Trust, GossipSub v1.1 Peer Scoring & BitTorrent SPARTA Resilience (`agora/sparta/3`) 🚧 In Progress
+- **Design:** [ADR 012](arch/012-earned-trust-reputation-and-resilience.md) (reviewed by Astra Max & Carbon, all 46 review findings reconciled; long-term economic settlement deferred to ADR 013).
+- **Waves:**
+  - **Wave 1:** Pure Sans-I/O GossipSub v1.1 local peer scoring & BitTorrent choking (`PeerScoreTable`), structural chunk-share caps, distinct `SlotIndex`/`GlobalChunkIndex` + keyed `BLAKE3` permutation, baseline-only `SentinelGate` calibration, and newcomer aggregation weight capping.
+  - **Wave 2:** Canonical 326-byte SIMD `BLAKE3` + Ed25519 `ChunkCommitment v1`, single per-round `SnapshotMerkleRoot`, and permanent `Proof3` equivocation revocations.
+  - **Wave 3:** Long-lived overlapping `AuthorityView` grants, modulo-ring single-namespace `iroh-docs` `/3` families, and ACI-verified bounded `ReputationWindow` / `WorkLedgerV3`.
+  - **Wave 4:** Parallel multi-chunk Probationary trials, reusable witness corroboration, qualified voting, and diagnostic `r = 2` audits.
+  - **Wave 5:** Executable Endgame backup failover state machine, `2-of-3` anchor resilience, Observer `WaitFinalized` integration, and full `/3` DST + live loopback matrix.
+
 ## 1. Gradient Spikes, Data Provenance & CRDT Coordination ✅ Done
 - **Reference:** [Scaling Marin's Open LLM Pre-Training — Closing Q&A](https://openathena.ai/blog/scaling-marins-open-llm-pre-training/#closing-qa)
 - **Implemented per [ADR 011](arch/011-spike-guard-provenance-recovery.md):**
