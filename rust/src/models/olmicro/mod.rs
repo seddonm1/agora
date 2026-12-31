@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use tch::{Device, nn};
 
 use super::{
-    pipeline::{BlockSchema, Pipeline, PipelineSpec, StageDescriptor},
+    pipeline::{BlockSchema, PipelineSpec, StageDescriptor},
     spec::{ComponentGroup, ModelMetadata, ModelSpec, VerifiedAssets, validate_component_groups},
     stage::StageContext,
 };
@@ -61,10 +61,6 @@ impl ModelSpec for Olmicro {
 
     fn build_stage(&self, root: &nn::Path<'_>, context: Arc<StageContext>) -> Result<Self::Stage> {
         OlmicroStage::new(root, context)
-    }
-
-    fn legacy_v2_tag(&self, pipeline: &Pipeline) -> Option<&'static [u8]> {
-        (pipeline.stage_count() == 1).then_some(arguments::LEGACY_V2_TAG)
     }
 
     fn component_groups(&self, descriptor: &StageDescriptor) -> Result<Vec<ComponentGroup>> {

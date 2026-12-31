@@ -152,7 +152,7 @@ impl SimRng {
 /// Application protocol tag for simulated streams and targeted fault injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SimProtocol {
-    /// `agora/sparta/2` matchmaking, reduction, and Observer follow streams.
+    /// `agora/sparta/3` matchmaking, reduction, and Observer follow streams.
     Sparta,
     /// `agora/boundary/2` checkpoint bootstrap streams.
     Boundary,
@@ -1517,7 +1517,7 @@ impl SimNetwork {
             dispatcher: Arc::new(SpartaDispatcher::with_budget(ep_budget)),
             stages: Mutex::new(stages),
             sentinel_cfg: sentinel,
-            org: Mutex::new(OrgStore::new(id, sentinel.ban_quorum)),
+            org: Mutex::new(OrgStore::new(id, usize::from(sentinel.ban_quorum))),
             ban_tx,
             ledger: Mutex::default(),
             quarantine: Mutex::default(),
@@ -4292,21 +4292,6 @@ pub mod partial_harness {
                 owner,
                 shared,
             })
-        }
-
-        /// Enables ADR 012 §5 local peer scoring on this simulated Partial node (both outbound
-        /// routing and inbound pre-admission enforcement on stage `k > 0`).
-        pub fn enable_peer_scoring(&mut self) -> Result<()> {
-            self.config.peer_scoring_enabled = true;
-            if self.stage_id > 0 {
-                self.node.register_pipeline_service(
-                    self.config.clone(),
-                    self.owner.clone(),
-                    self.shared.clone(),
-                    None,
-                )?;
-            }
-            Ok(())
         }
 
         /// Returns a read-only snapshot of one `PipelineEdge` peer score entry from live transport state.

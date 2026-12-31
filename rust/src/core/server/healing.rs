@@ -1088,7 +1088,7 @@ async fn recover_via_sparta_pull_only(
         RecoveryTarget::Partial { stage_id, .. } => vec![*stage_id],
     };
     let codec = WireCodec::ExpSplitZstd(wire_precision);
-    let limits = identity.plan.limits;
+    let limits = identity.plan.policy.limits;
     let me = transport.peer_id();
     let mut heal_stages: Vec<PullHealStage> = Vec::with_capacity(owned_stages.len());
 
@@ -1571,7 +1571,11 @@ mod tests {
             },
             [0x55; 32],
             base_sha,
-            Duration::from_secs(10),
+            &crate::core::RunSetup::experimental(
+                &Split::Balanced { stages: 1 },
+                Duration::from_secs(10),
+                Default::default(),
+            )?,
         )?;
         let sha = base_sha;
 

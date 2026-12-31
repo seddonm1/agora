@@ -10,7 +10,7 @@ use agora_server::{
     core::{
         BootstrapFromObserver, ComponentMonitoringConfig, ObserverConfig, ObserverOptions,
         ObserverSafetyOptions, Participation, PipelineOptions, PipelineRole,
-        QuarantineProjectionConfig, RecoveryConfig, RecoveryObserverConfig, RunPlanV1,
+        QuarantineProjectionConfig, RecoveryConfig, RecoveryObserverConfig, RunPlan, RunSetup,
         SpikeGuardConfig, TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::{
             descriptor::parse_hex_digest,
@@ -23,10 +23,7 @@ use agora_server::{
     models::spec::{Digest, Split},
     net::{
         Invite,
-        protocol::{
-            quarantine::QuarantineConfig,
-            sentinel::{SentinelConfig, SentinelMode},
-        },
+        protocol::{quarantine::QuarantineConfig, sentinel::SentinelMode},
     },
     tch::{DEFAULT_PARTITION_SEED, WirePrecision},
 };
@@ -73,7 +70,7 @@ enum Cli {
         #[command(flatten)]
         opts: FetchOptions,
     },
-    /// Compute and write a verified `RunPlanV1` JSON file offline without starting networking.
+    /// Compute and write a verified `RunPlan` JSON file offline without starting networking.
     Plan(PlanArgs),
     /// Train a model locally or in a consensus-free Iroh cluster.
     ///
@@ -407,6 +404,10 @@ fn resolve_training_safety(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
+    /// Explicit create-only or pinned restart request for a direct trainer.
+    trainer_custody: Option<agora_server::core::server::custody::TrainerStart>,
+    /// Explicit run policy for offline planning or direct creation.
+    run_policy: Option<agora_server::core::RunPolicy>,
     /// Optional role guard (`"trainer"` only for `train`).
     role: Option<RoleConfig>,
     /// Model family identifier (`"olmicro"` default).
@@ -454,12 +455,12 @@ struct FileConfig {
     /// SENTINEL anomaly gating mode (`"enforce"`, `"monitor"`, or `"off"`).
     sentinel: Option<SentinelMode>,
     /// Distinct non-banned peer votes required to ban a client (`0` disables bans).
-    ban_quorum: Option<usize>,
+    ban_quorum: Option<u16>,
     /// Optional explicit trusted Observer pin for startup catch-up bootstrap.
     bootstrap_from_observer: Option<BootstrapJson>,
     /// Optional single hosted Partial stage ID (`0..S`, `S >= 2`).
     stage: Option<u16>,
-    /// Optional verified `RunPlanV1` JSON file (required for direct `stage > 0`).
+    /// Optional verified `RunPlan` JSON file (required for direct `stage > 0`).
     run_plan: Option<PathBuf>,
     /// Opt-in Full Trainer frozen-CPU fallback serving (`S >= 2`).
     serve_fallback: Option<bool>,
@@ -516,7 +517,7 @@ struct ObserverFileConfig {
     /// SENTINEL configuration mode.
     sentinel: Option<SentinelMode>,
     /// Ban quorum setting.
-    ban_quorum: Option<usize>,
+    ban_quorum: Option<u16>,
     /// Frozen snapshot cadence in seconds (default 60).
     snapshot_interval_secs: Option<u64>,
     /// Optional periodic disk checkpoint cadence in seconds.
@@ -533,7 +534,7 @@ struct ObserverFileConfig {
     quarantine: Option<ObserverQuarantineJson>,
 }
 
-/// Offline `RunPlanV1` generator arguments.
+/// Offline `RunPlan` generator arguments.
 #[derive(Args)]
 struct PlanArgs {
     /// Optional JSON file specifying model, split, and hyperparameters.
@@ -548,7 +549,7 @@ struct PlanArgs {
     /// Optional full-model safetensors checkpoint overriding the base weights.
     #[arg(long, value_name = "FILE")]
     weights: Option<PathBuf>,
-    /// Destination path for the canonical `RunPlanV1` JSON file.
+    /// Destination path for the canonical `RunPlan` JSON file.
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
 }
@@ -601,10 +602,10 @@ struct TrainArgs {
     /// Optional full-model safetensors checkpoint overriding the base weights.
     #[arg(long, value_name = "FILE")]
     weights: Option<PathBuf>,
-    /// Write the verified `RunPlanV1` JSON to this file before emitting an invite.
+    /// Write the verified `RunPlan` JSON to this file before emitting an invite.
     #[arg(long, value_name = "FILE", conflicts_with = "local")]
     write_run_plan: Option<PathBuf>,
-    /// Verified `RunPlanV1` JSON file (required for direct `--stage K` with `K > 0`).
+    /// Verified `RunPlan` JSON file, required for `--join` and downstream Partial stages.
     #[arg(long, value_name = "FILE")]
     run_plan: Option<PathBuf>,
     /// Run as a Partial Trainer hosting a single pipeline stage `K` (`0 <= K < S`, `S >= 2`).
@@ -684,7 +685,7 @@ struct TrainArgs {
 /// Launch settings for a CPU-only Full Observer.
 #[derive(Args)]
 struct ObserveArgs {
-    /// Required path to the verified `RunPlanV1` JSON file for the target training run.
+    /// Required path to the verified `RunPlan` JSON file for the target training run.
     #[arg(long, value_name = "FILE")]
     run_plan: PathBuf,
     /// Optional JSON file overriding Observer paths, relay, cadence, and bootstrap settings.
@@ -796,8 +797,32 @@ impl PlanArgs {
         );
         let model = file.model.unwrap_or_default();
         let split = split_from_file(file.pipeline_stages, file.pipeline_cuts)?;
+        let timeout = file
+            .timeout_secs
+            .map(Duration::from_secs)
+            .or_else(|| {
+                file.run_policy
+                    .as_ref()
+                    .map(|p| Duration::from_millis(p.limits.round_ms))
+            })
+            .unwrap_or(Duration::from_secs(600));
+        let mut sentinel = file
+            .run_policy
+            .as_ref()
+            .map(|p| p.sentinel)
+            .unwrap_or_default();
+        if let Some(mode) = file.sentinel {
+            sentinel.mode = mode;
+        }
+        if let Some(q) = file.ban_quorum {
+            sentinel.ban_quorum = q;
+        }
+        let setup = match file.run_policy {
+            Some(policy) => RunSetup::new(policy),
+            None => RunSetup::experimental(&split, timeout, sentinel)?,
+        };
         let config = TrainingConfig {
-            participation: Participation::Create(1),
+            participation: Participation::Create(1, Box::new(setup)),
             model_dir: self
                 .model_dir
                 .or(file.model_dir)
@@ -821,19 +846,13 @@ impl PlanArgs {
             context: file.context.unwrap_or(64),
             threads: file.threads.unwrap_or(2),
             lr: file.lr.unwrap_or(0.0001),
-            timeout: Duration::from_secs(file.timeout_secs.unwrap_or(600)),
+            timeout,
             wire_precision: file.wire_precision.unwrap_or_default().into(),
             partition_seed: file.partition_seed.unwrap_or(DEFAULT_PARTITION_SEED),
             device: file.device.as_deref().unwrap_or("auto").parse()?,
             bandwidth_mbps: file.bandwidth_mbps.unwrap_or(0.),
             startup_timeout: Duration::from_secs(file.startup_timeout_secs.unwrap_or(180)),
-            sentinel: SentinelConfig {
-                mode: file.sentinel.unwrap_or_default(),
-                ban_quorum: file
-                    .ban_quorum
-                    .unwrap_or_else(|| SentinelConfig::default().ban_quorum),
-                ..SentinelConfig::default()
-            },
+            sentinel,
         };
         let safety = resolve_training_safety(
             file.spike_guard,
@@ -868,7 +887,7 @@ impl TrainArgs {
 
     /// Converts CLI flags + optional JSON config into a validated [`TrainingConfig`].
     fn resolve(self) -> Result<ResolvedTrain> {
-        let participation = self.resolve_participation()?;
+        let join = self.join.as_deref().map(parse_join_invite).transpose()?;
         let file = self.load_file_config()?;
         ensure!(
             file.role != Some(RoleConfig::Observer),
@@ -933,8 +952,8 @@ impl TrainArgs {
         }
         if stage.is_none() && !serve_fallback && local_roles_raw.is_none() {
             ensure!(
-                !has_pipeline_tuning && run_plan_path.is_none(),
-                "pipeline tuning flags and --run-plan require --stage, --serve-fallback, or --local-roles"
+                !has_pipeline_tuning,
+                "pipeline tuning flags require --stage, --serve-fallback, or --local-roles"
             );
         }
         if let Some(k) = stage
@@ -961,13 +980,19 @@ impl TrainArgs {
                 let bytes = bounded_bytes(path, 1 << 20)
                     .with_context(|| format!("reading run plan from {}", path.display()))?;
                 Some(
-                    RunPlanV1::from_json_bytes(&bytes)
-                        .with_context(|| format!("parsing RunPlanV1 {}", path.display()))?,
+                    RunPlan::from_json_bytes(&bytes)
+                        .with_context(|| format!("parsing RunPlan {}", path.display()))?,
                 )
             }
             None => None,
         };
 
+        if let Some(invite) = &join {
+            imported_plan
+                .as_ref()
+                .context("--join requires --run-plan")?
+                .verify_invite(&invite.key)?;
+        }
         let split = if file.pipeline_stages.is_none() && file.pipeline_cuts.is_none() {
             imported_plan
                 .as_ref()
@@ -982,7 +1007,7 @@ impl TrainArgs {
             .transpose()?;
         if bootstrap_from_observer.is_some() {
             ensure!(
-                matches!(participation, Participation::Join(_)) && self.local.is_none(),
+                join.is_some() && self.local.is_none(),
                 "bootstrap_from_observer is only valid with direct `train --join`"
             );
             if stage.is_some() {
@@ -993,17 +1018,52 @@ impl TrainArgs {
             }
         }
 
+        ensure!(
+            file.run_policy.is_none() || (imported_plan.is_none() && join.is_none() && !self.solo),
+            "run_policy is only for new runs"
+        );
+        ensure!(
+            file.trainer_custody.is_none() || (self.local.is_none() && !self.solo),
+            "trainer_custody is for direct clustered trainers"
+        );
+        let policy = imported_plan
+            .as_ref()
+            .map(|p| &p.policy)
+            .or(file.run_policy.as_ref());
         let plan_inputs = imported_plan.as_ref().map(|p| &p.inputs);
-        // P1-2: Preserve exact millisecond precision from imported RunPlanV1 limits!
+        // P1-2: Preserve exact millisecond precision from imported RunPlan limits!
         let timeout_dur = file
             .timeout_secs
             .map(Duration::from_secs)
-            .or_else(|| {
-                imported_plan
-                    .as_ref()
-                    .map(|p| Duration::from_millis(p.limits.round_ms))
-            })
-            .unwrap_or_else(|| Duration::from_secs(600));
+            .or_else(|| policy.map(|p| Duration::from_millis(p.limits.round_ms)))
+            .unwrap_or(Duration::from_secs(600));
+        let mut sentinel = policy.map(|p| p.sentinel).unwrap_or_default();
+        if let Some(mode) = file.sentinel {
+            sentinel.mode = mode;
+        }
+        if let Some(q) = file.ban_quorum {
+            sentinel.ban_quorum = q;
+        }
+        let participation = if self.solo {
+            Participation::Solo
+        } else if let Some(invite) = join {
+            Participation::Join(invite)
+        } else {
+            let count = self.local.unwrap_or(1);
+            if self.local.is_some() {
+                ensure!((2..=256).contains(&count), "local requires 2..=256 peers");
+            }
+            let setup = match (&imported_plan, &run_plan_path) {
+                (Some(plan), Some(path)) => creator_setup(plan, path)?,
+                _ => match file.run_policy {
+                    Some(p) => RunSetup::new(p),
+                    None => {
+                        RunSetup::experimental_cohort(&split, timeout_dur, sentinel, count.max(2))?
+                    }
+                },
+            };
+            Participation::Create(count, Box::new(setup))
+        };
         let config = TrainingConfig {
             participation,
             model_dir: file
@@ -1054,13 +1114,7 @@ impl TrainArgs {
             device: file.device.as_deref().unwrap_or("auto").parse()?,
             bandwidth_mbps: file.bandwidth_mbps.unwrap_or(0.),
             startup_timeout: Duration::from_secs(file.startup_timeout_secs.unwrap_or(180)),
-            sentinel: SentinelConfig {
-                mode: file.sentinel.unwrap_or_default(),
-                ban_quorum: file
-                    .ban_quorum
-                    .unwrap_or_else(|| SentinelConfig::default().ban_quorum),
-                ..SentinelConfig::default()
-            },
+            sentinel,
         };
         model.validate(&config)?;
 
@@ -1107,7 +1161,7 @@ impl TrainArgs {
         let pipeline = if let Some(role) = pipeline_role {
             let opts = PipelineOptions {
                 role,
-                plan: imported_plan,
+                plan: imported_plan.clone(),
                 microbatches: self
                     .pipeline_microbatches
                     .or(file.pipeline_microbatches)
@@ -1194,6 +1248,8 @@ impl TrainArgs {
         safety.validate(&config.participation, stage_count)?;
 
         let options = TrainOptions {
+            custody: file.trainer_custody,
+            plan: imported_plan,
             write_run_plan: self.write_run_plan,
             bootstrap_from_observer,
         };
@@ -1207,28 +1263,32 @@ impl TrainArgs {
             local_roles,
         })
     }
+}
 
-    /// Resolves participation for direct runs (non-launcher parent).
-    fn resolve_participation(&self) -> Result<Participation> {
-        if self.solo {
-            Ok(Participation::Solo)
-        } else if let Some(invite) = &self.join {
-            Ok(Participation::Join(parse_join_invite(invite)?))
-        } else if let Some(peers) = self.local {
-            anyhow::ensure!((2..=256).contains(&peers), "local requires 2..=256 peers");
-            Ok(Participation::Create(peers))
-        } else {
-            Ok(Participation::Create(1))
-        }
-    }
+fn creator_setup(plan: &RunPlan, path: &Path) -> Result<RunSetup> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let key_path = path.with_added_extension("invite-key");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&key_path)
+        .with_context(|| format!("opening private creator key {}", key_path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() == 32 && meta.mode() & 0o077 == 0 && meta.nlink() == 1,
+        "unsafe invite key"
+    );
+    let mut key = [0; 32];
+    file.read_exact(&mut key)?;
+    RunSetup::from_plan(plan, key)
 }
 
 impl ObserveArgs {
     fn resolve(self) -> Result<ResolvedObserve> {
         let plan_bytes = bounded_bytes(&self.run_plan, 1 << 20)
             .with_context(|| format!("reading run plan from {}", self.run_plan.display()))?;
-        let plan = RunPlanV1::from_json_bytes(&plan_bytes)
-            .with_context(|| format!("parsing RunPlanV1 {}", self.run_plan.display()))?;
+        let plan = RunPlan::from_json_bytes(&plan_bytes)
+            .with_context(|| format!("parsing RunPlan {}", self.run_plan.display()))?;
         let file = match &self.config {
             Some(path) => {
                 let raw = bounded_text(path, 1 << 20)
@@ -1245,12 +1305,19 @@ impl ObserveArgs {
         let model = file.model.unwrap_or_default();
         let participation = match &self.join {
             Some(invite) => Participation::Join(parse_join_invite(invite)?),
-            None => Participation::Create(1),
+            None => Participation::Create(1, Box::new(creator_setup(&plan, &self.run_plan)?)),
         };
         let bootstrap_from_observer = file
             .bootstrap_from_observer
             .map(BootstrapJson::resolve)
             .transpose()?;
+        let mut sentinel = plan.policy.sentinel;
+        if let Some(mode) = file.sentinel {
+            sentinel.mode = mode;
+        }
+        if let Some(q) = file.ban_quorum {
+            sentinel.ban_quorum = q;
+        }
         let config = ObserverConfig {
             plan,
             model_dir: file
@@ -1265,13 +1332,7 @@ impl ObserveArgs {
             internet: self.internet,
             relay: file.relay,
             serve_relay: file.serve_relay,
-            sentinel: SentinelConfig {
-                mode: file.sentinel.unwrap_or_default(),
-                ban_quorum: file
-                    .ban_quorum
-                    .unwrap_or_else(|| SentinelConfig::default().ban_quorum),
-                ..SentinelConfig::default()
-            },
+            sentinel,
             threads: file.threads.unwrap_or(2),
             bandwidth_mbps: file.bandwidth_mbps.unwrap_or(0.0),
             startup_timeout: Duration::from_secs(file.startup_timeout_secs.unwrap_or(180)),
@@ -1553,21 +1614,29 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: An observer creates a group from a public plan and private creator key.
+    /// Guarantees: Run identity is preserved and incompatible CLI settings are rejected.
     #[test]
     fn observe_cli_validation_and_plan_binding() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let base_cfg = train(&[])?.config;
         let meta = Olmicro.metadata()?;
         let inputs = RunInputs::from_training(&base_cfg)?;
+        let setup = RunSetup::experimental(
+            &Split::Balanced { stages: 1 },
+            base_cfg.timeout,
+            base_cfg.sentinel,
+        )?;
         let identity = build_run_identity(
             &Olmicro,
             &base_cfg.split,
             inputs,
             [0x11; 32],
             meta.base_weights_sha256,
-            base_cfg.timeout,
+            &setup,
         )?;
         let plan_path = dir.path().join("plan.json");
+        super::catalog::write_creator_key(&setup, &plan_path)?;
         fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
 
         let resolved = observe(&["--run-plan", plan_path.to_str().unwrap()])?;
@@ -1575,7 +1644,7 @@ mod tests {
         assert!(resolved.config.serve_checkpoints);
         assert!(matches!(
             resolved.config.participation,
-            Participation::Create(1)
+            Participation::Create(1, _)
         ));
 
         // Reject role=trainer on observe.
@@ -1610,15 +1679,30 @@ mod tests {
         Ok(())
     }
 
+    /// Scenario: Resolve direct and file-based invites with a public plan and bounded CLI inputs.
+    /// Guarantees: Missing plans, mismatched namespaces and invalid inputs fail before networking.
     #[test]
     fn resolved_inputs_are_bounded() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("peer.ticket");
+        let cfg = train(&[])?.config;
+        let setup = cfg.run_setup(None)?;
+        let identity = build_run_identity(
+            &Olmicro,
+            &cfg.split,
+            RunInputs::from_training(&cfg)?,
+            [1; 32],
+            Olmicro.metadata()?.base_weights_sha256,
+            &setup,
+        )?;
+        let plan_path = dir.path().join("plan.json");
+        fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
+        let plan = plan_path.to_str().unwrap();
         let id = iroh::SecretKey::generate().public();
         let ticket = |addr: &str| {
             format!(
                 "agora4.{}.{}",
-                blake3::hash(b"test"),
+                blake3::Hash::from_bytes(setup.invite_key),
                 iroh_tickets::endpoint::EndpointTicket::new(
                     iroh::EndpointAddr::new(id).with_ip_addr(addr.parse().unwrap())
                 )
@@ -1626,9 +1710,16 @@ mod tests {
         };
         let valid = ticket("127.0.0.1:1234");
         fs::write(&path, format!("{valid}\n"))?;
-        assert!(train(&["--join", &valid]).is_ok());
-        assert!(train(&["--join", &ticket("192.0.2.1:1234")]).is_err());
-        assert!(train(&["--join", &" ".repeat(16_385)]).is_err());
+        let join = |ticket: &str| train(&["--join", ticket, "--run-plan", plan]);
+        assert!(train(&["--join", &valid]).is_err());
+        assert!(join(&valid).is_ok());
+        let wrong = valid.replace(
+            &blake3::Hash::from_bytes(setup.invite_key).to_string(),
+            &blake3::hash(b"other").to_string(),
+        );
+        assert!(join(&wrong).is_err());
+        assert!(join(&ticket("192.0.2.1:1234")).is_err());
+        assert!(join(&" ".repeat(16_385)).is_err());
         for n in ["1", "257"] {
             assert!(train(&["--local", n]).is_err());
         }
@@ -1643,18 +1734,20 @@ mod tests {
             assert!(train(&["--config", cfg.to_str().unwrap()]).is_err());
         }
         let file = format!("@{}", path.display());
-        let config = train(&["--join", &file])?.config;
+        let config = join(&file)?.config;
         assert!(matches!(config.participation, Participation::Join(_)));
         dir.close()?;
-        assert!(train(&["--join", &file]).is_err());
+        assert!(join(&file).is_err());
         Ok(())
     }
 
+    /// Scenario: The CLI selects solo, local, creator and joining modes.
+    /// Guarantees: Only one participation mode can be active.
     #[test]
     fn training_modes_are_exclusive() -> Result<()> {
         assert!(matches!(
             train(&[])?.config.participation,
-            Participation::Create(1)
+            Participation::Create(1, _)
         ));
         assert!(matches!(
             train(&["--solo"])?.config.participation,
@@ -1843,15 +1936,21 @@ mod tests {
         )?;
         let base_s2 = train(&["--solo", "--config", s2_plan_cfg.to_str().unwrap()])?.config;
         let meta = Olmicro.metadata()?;
+        let setup = RunSetup::experimental(
+            &Split::Balanced { stages: 2 },
+            base_s2.timeout,
+            base_s2.sentinel,
+        )?;
         let identity = build_run_identity(
             &Olmicro,
             &base_s2.split,
             RunInputs::from_training(&base_s2)?,
             [0x22; 32],
             meta.base_weights_sha256,
-            base_s2.timeout,
+            &setup,
         )?;
         let plan_path = tmp.path().join("plan.json");
+        super::catalog::write_creator_key(&setup, &plan_path)?;
         fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
 
         let s2_no_w_cfg = tmp.path().join("s2_no_w.json");
@@ -1966,15 +2065,21 @@ mod tests {
         let root = tmp.path().canonicalize()?;
         let base_s2 = train(&["--solo"])?.config;
         let meta = Olmicro.metadata()?;
+        let setup = RunSetup::experimental(
+            &Split::Balanced { stages: 2 },
+            base_s2.timeout,
+            base_s2.sentinel,
+        )?;
         let identity = build_run_identity(
             &Olmicro,
             &Split::Balanced { stages: 2 },
             RunInputs::from_training(&base_s2)?,
             [0x33; 32],
             meta.base_weights_sha256,
-            base_s2.timeout,
+            &setup,
         )?;
         let plan_path = root.join("plan.json");
+        super::catalog::write_creator_key(&setup, &plan_path)?;
         fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
 
         let json_state = root.join("json-state");
@@ -2119,11 +2224,11 @@ mod tests {
             model_dir: PathBuf::from("models/olmicro-275m-base"),
             weights: None,
             out: PathBuf::from("runs/olmicro"),
-            participation: Participation::Create(1),
+            participation: Participation::Create(1, Box::new(setup.clone())),
             internet: false,
             relay: None,
             serve_relay: None,
-            sentinel: SentinelConfig::default(),
+            sentinel: Default::default(),
             threads: 2,
             bandwidth_mbps: 0.0,
             startup_timeout: Duration::from_secs(60),
@@ -2136,7 +2241,7 @@ mod tests {
             org_state_dir: Some(cli_state.clone()),
         };
         legacy.validate_with_options(&Olmicro, &opts_persist)?;
-        legacy.participation = Participation::Create(2);
+        legacy.participation = Participation::Create(2, Box::new(setup));
         assert!(
             legacy
                 .validate_with_options(&Olmicro, &opts_persist)
@@ -2152,7 +2257,7 @@ mod tests {
     /// Guarantees: Legacy unguarded defaults remain unchanged, CLI overrides JSON overrides
     /// defaults, invalid thresholds/unknown nested fields/Solo publication or recovery Observer/
     /// Observer publication/disabled-guard recovery are all rejected before allocation, and
-    /// `plan` validates safety sections without altering `RunPlanV1` identity digests.
+    /// `plan` validates safety sections without altering `RunPlan` identity digests.
     #[test]
     fn guard_cli_json_compatibility() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2282,14 +2387,20 @@ mod tests {
 
         // 6. Observer safety options: component monitoring + quarantine quorum; reject publish.
         let plan_path = root.join("obs_plan.json");
+        let setup = RunSetup::experimental(
+            &Split::Balanced { stages: 1 },
+            def.config.timeout,
+            def.config.sentinel,
+        )?;
         let identity = build_run_identity(
             &Olmicro,
             &Split::Balanced { stages: 1 },
             RunInputs::from_training(&def.config)?,
             [0x33; 32],
             Olmicro.metadata()?.base_weights_sha256,
-            def.config.timeout,
+            &setup,
         )?;
+        super::catalog::write_creator_key(&setup, &plan_path)?;
         fs::write(&plan_path, identity.plan.to_json_bytes()?)?;
 
         let obs_ok = observe(&[

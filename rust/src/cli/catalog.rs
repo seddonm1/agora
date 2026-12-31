@@ -5,8 +5,8 @@ use std::path::Path;
 
 use agora_server::{
     core::{
-        ObserverConfig, ObserverOptions, ObserverSafetyOptions, PipelineOptions, Progress,
-        RunPlanV1, TrainOptions, TrainingConfig, TrainingSafetyOptions,
+        ObserverConfig, ObserverOptions, ObserverSafetyOptions, PipelineOptions, Progress, RunPlan,
+        TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::{
             descriptor::{RunInputs, build_run_identity},
             runtime::{LocalWorker, write_run_plan_atomic},
@@ -174,7 +174,7 @@ impl ModelId {
                 inputs,
                 corpus_id,
                 initial_sha,
-                cfg.timeout,
+                &cfg.run_setup(None)?,
             )?,
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
@@ -186,7 +186,7 @@ impl ModelId {
                     inputs,
                     corpus_id,
                     initial_sha,
-                    cfg.timeout,
+                    &cfg.run_setup(None)?,
                 )?
             }
         };
@@ -197,7 +197,7 @@ impl ModelId {
         ))
     }
 
-    /// Computes and atomically writes a verified [`RunPlanV1`](agora_server::core::RunPlanV1)
+    /// Computes and atomically writes a verified [`RunPlan`](agora_server::core::RunPlan)
     /// after verifying model assets, corpus index, and full checkpoint loadability on CPU (P1.11).
     pub(super) fn write_plan(self, cfg: &TrainingConfig, out: &Path) -> Result<()> {
         self.validate(cfg)?;
@@ -208,6 +208,7 @@ impl ModelId {
             Some(p) => CheckpointSource::Full(p),
             None => CheckpointSource::Base,
         };
+        let setup = cfg.run_setup(None)?;
         let identity = match self {
             Self::Olmicro => {
                 let assets = Olmicro.verify_assets(&cfg.model_dir)?;
@@ -219,14 +220,7 @@ impl ModelId {
                     .full_source_sha256
                     .context("verified checkpoint missing whole-file SHA-256")?;
                 drop(loaded);
-                build_run_identity(
-                    &Olmicro,
-                    &cfg.split,
-                    inputs,
-                    corpus_id,
-                    initial_sha,
-                    cfg.timeout,
-                )?
+                build_run_identity(&Olmicro, &cfg.split, inputs, corpus_id, initial_sha, &setup)?
             }
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
@@ -239,16 +233,11 @@ impl ModelId {
                     .full_source_sha256
                     .context("verified checkpoint missing whole-file SHA-256")?;
                 drop(loaded);
-                build_run_identity(
-                    &toy,
-                    &cfg.split,
-                    inputs,
-                    corpus_id,
-                    initial_sha,
-                    cfg.timeout,
-                )?
+                build_run_identity(&toy, &cfg.split, inputs, corpus_id, initial_sha, &setup)?
             }
         };
+        setup.provision(&identity.plan, out)?;
+        write_creator_key(&setup, out)?;
         write_run_plan_atomic(&identity.plan, out)?;
         println!(
             "run_plan={} run={} pipeline={} stages={}",
@@ -305,8 +294,8 @@ impl ModelId {
         }
     }
 
-    /// Computes a verified [`RunPlanV1`] in memory for mixed `--local-roles` supervision.
-    pub(super) fn build_plan(self, cfg: &TrainingConfig) -> Result<RunPlanV1> {
+    /// Computes a verified [`RunPlan`] in memory for mixed `--local-roles` supervision.
+    pub(super) fn build_plan(self, cfg: &TrainingConfig) -> Result<RunPlan> {
         self.validate(cfg)?;
         let index = CorpusIndex::inspect(&cfg.data)?;
         let inputs = RunInputs::from_training(cfg)?;
@@ -330,7 +319,7 @@ impl ModelId {
                 inputs,
                 corpus_id,
                 initial_sha,
-                cfg.timeout,
+                &cfg.run_setup(None)?,
             )?,
             #[cfg(feature = "test-hooks")]
             Self::Toy => {
@@ -342,7 +331,7 @@ impl ModelId {
                     inputs,
                     corpus_id,
                     initial_sha,
-                    cfg.timeout,
+                    &cfg.run_setup(None)?,
                 )?
             }
         };
@@ -499,4 +488,26 @@ fn sha256_file(path: &Path) -> Result<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
+}
+
+/// Store creator material separately from the distributable public plan.
+pub(super) fn write_creator_key(setup: &agora_server::core::RunSetup, out: &Path) -> Result<()> {
+    use std::io::Write;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut key = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        key.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    key.write_all(&setup.invite_key)?;
+    key.as_file().sync_all()?;
+    key.persist_noclobber(out.with_added_extension("invite-key"))?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }

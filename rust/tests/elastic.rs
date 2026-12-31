@@ -18,7 +18,7 @@ const CODEC: WireCodec = WireCodec::ExpSplitZstd(WirePrecision::Fp24);
 const LIMITS: RoundLimits = RoundLimits {
     chunk_elems: 1,
     max_members: 3,
-    sender_ms: 750,
+    sender_ms: 1000,
     round_ms: 5000,
 };
 
@@ -262,6 +262,8 @@ async fn stalled_writer_and_cancel_recovery() -> Result<()> {
     close(p).await
 }
 
+/// Scenario: A live sender transmits malicious contributions.
+/// Guarantees: SENTINEL rejects the contribution and the quorum ban converges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn sentinel_rejects_malicious_sender_and_bans_via_org_quorum() -> Result<()> {
     // Peer 0 and Peer 1 are honest reducers (~1.0 and ~1.05); Peer 2 sends sign-flipped -100.0.
@@ -278,7 +280,7 @@ async fn sentinel_rejects_malicious_sender_and_bans_via_org_quorum() -> Result<(
     let limits = RoundLimits {
         chunk_elems: 1,
         max_members: 3,
-        sender_ms: 750,
+        sender_ms: 1000,
         round_ms: 5000,
     };
     let active = form(&mut p, 1, limits).await?;
@@ -326,6 +328,8 @@ async fn sentinel_rejects_malicious_sender_and_bans_via_org_quorum() -> Result<(
     close(p).await
 }
 
+/// Scenario: A live reducer returns a malicious mean.
+/// Guarantees: Receivers reject the mean and the quorum ban converges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn sentinel_rejects_malicious_reducer_mean_and_bans_via_org_quorum() -> Result<()> {
     // Peer 2 is a malicious sole reducer (with its own SENTINEL disabled) holding -5000.0,
@@ -371,7 +375,7 @@ async fn sentinel_rejects_malicious_reducer_mean_and_bans_via_org_quorum() -> Re
     let limits = RoundLimits {
         chunk_elems: 1,
         max_members: 3,
-        sender_ms: 750,
+        sender_ms: 1000,
         round_ms: 5000,
     };
     let active = form(&mut p, 1, limits).await?;
@@ -1120,8 +1124,9 @@ async fn embedded_iroh_relay_connects_trainers_end_to_end() -> Result<()> {
     Ok(())
 }
 
-/// End-to-end live Iroh Slice 2C test using `ToyCausalLm` (`S=2`) on four real transports:
-/// 1. Starts CPU Full Observer first as invite seed from a verified `RunPlanV1`.
+/// Scenario: Four real transports share a two-stage Toy plan and an Observer.
+/// Guarantees: The group exchanges on both stages and bootstraps a verified late joiner.
+/// 1. Starts CPU Full Observer first as invite seed from a verified `RunPlan`.
 /// 2. Joins 2 Full Trainers that train and exchange concurrently on stages 0 and 1.
 /// 3. Verifies Observer follows both stages with zero weight and publishes a post-round
 ///    frozen snapshot to `iroh-docs` (`observer/<peer>`).
@@ -1179,7 +1184,14 @@ async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
         model_dir: model_dir.clone(),
         weights: None,
         split: Split::Balanced { stages: 2 },
-        participation: Participation::Create(1),
+        participation: Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(30),
+                Default::default(),
+            )?),
+        ),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -1204,7 +1216,7 @@ async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
         RunInputs::from_training(&base_train)?,
         corpus_idx.corpus_id(),
         assets.metadata().base_weights_sha256,
-        base_train.timeout,
+        &base_train.run_setup(None)?,
     )?;
 
     let obs_stop = CancellationToken::new();
@@ -1214,7 +1226,7 @@ async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
         model_dir: model_dir.clone(),
         weights: None,
         out: dir.path().join("observer-out"),
-        participation: Participation::Create(1),
+        participation: base_train.participation.clone(),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -1271,16 +1283,21 @@ async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
     let (t2_tx, mut t2_rx) = mpsc::unbounded_channel::<Progress>();
     let toy1 = toy.clone();
     let toy2 = toy.clone();
+    let opts1 = TrainOptions {
+        plan: Some(identity.plan.clone()),
+        ..Default::default()
+    };
+    let opts2 = opts1.clone();
     let t1_task = tokio::spawn(async move {
         t1_cfg
-            .run(toy1, move |ev| {
+            .run_with_options(toy1, opts1, move |ev| {
                 let _ = t1_tx.send(ev);
             })
             .await
     });
     let t2_task = tokio::spawn(async move {
         t2_cfg
-            .run(toy2, move |ev| {
+            .run_with_options(toy2, opts2, move |ev| {
                 let _ = t2_tx.send(ev);
             })
             .await
@@ -1344,9 +1361,12 @@ async fn live_two_stage_observer_bootstrap_and_graceful_save() -> Result<()> {
     let mut late_cfg = base_train.clone();
     late_cfg.participation = Participation::Join(invite);
     late_cfg.steps = 1;
-    late_cfg.timeout = Duration::from_secs(5);
+    // Both training partners have exited. Limit discovery locally, preserving the signed limits.
+    late_cfg.startup_timeout = Duration::from_secs(5);
     late_cfg.out = dir.path().join("late-out");
     let late_opts = TrainOptions {
+        custody: None,
+        plan: Some(identity.plan.clone()),
         write_run_plan: None,
         bootstrap_from_observer: Some(BootstrapFromObserver {
             peer: obs_peer,
@@ -1632,8 +1652,8 @@ async fn live_two_stage_embedded_relay_and_boundary() -> Result<()> {
     Ok(())
 }
 
-/// Phase 3 Live Iroh: S=2 Partial Trainers (`stage 0` + `stage 1`) + CPU Full Observer
-/// train end-to-end over real loopback QUIC, reduce cross-entropy loss, exchange real SPARTA
+/// Scenario: Two Partial trainers and a CPU Full Observer share a verified plan.
+/// Guarantees: They train end-to-end over real loopback QUIC, reduce cross-entropy loss, exchange real SPARTA
 /// rounds on both stages, publish a verified Observer checkpoint, and bootstrap a late-joining
 /// `stage 1` Partial Trainer via `agora/boundary/2` (`LoadScope::Stage(1)`).
 #[cfg(feature = "test-hooks")]
@@ -1642,7 +1662,7 @@ async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()
     use agora_server::{
         core::{
             BootstrapFromObserver, ObserverConfig, Participation, PipelineOptions, PipelineRole,
-            Progress, RunPlanV1, TrainOptions, TrainingConfig, server::device::DevicePolicy,
+            Progress, RunPlan, TrainOptions, TrainingConfig, server::device::DevicePolicy,
         },
         models::{
             spec::{ModelSpec, Split},
@@ -1690,18 +1710,29 @@ async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()
         sentinel: SentinelConfig::default(),
     };
 
-    // 1. Start Stage 0 driver first to write verified RunPlanV1 and emit the private invite.
+    // 1. Start Stage 0 driver first to write verified RunPlan and emit the private invite.
     // Wait — start Stage 0 ONLY after writing plan so Observer can create the seed group first!
-    let plan_cfg = base_cfg(dir.path().join("out-plan"), 16, Participation::Create(1));
+    let plan_cfg = base_cfg(
+        dir.path().join("out-plan"),
+        16,
+        Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(20),
+                Default::default(),
+            )?),
+        ),
+    );
     let plan_identity = agora_server::core::server::descriptor::build_run_identity(
         &toy,
         &plan_cfg.split,
         agora_server::core::RunInputs::from_training(&plan_cfg)?,
         agora_server::data::CorpusIndex::inspect(&data)?.corpus_id(),
         toy.metadata()?.base_weights_sha256,
-        plan_cfg.timeout,
+        &plan_cfg.run_setup(None)?,
     )?;
-    let plan: RunPlanV1 = plan_identity.plan.clone();
+    let plan: RunPlan = plan_identity.plan.clone();
     std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
 
     // 2. Spawn CPU Full Observer as group creator (`Create(1)`).
@@ -1719,7 +1750,7 @@ async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()
         model_dir: model_dir.clone(),
         weights: None,
         out: dir.path().join("out-obs"),
-        participation: Participation::Create(1),
+        participation: plan_cfg.participation.clone(),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -1868,6 +1899,8 @@ async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()
     let mut late_opts = PipelineOptions::for_role(PipelineRole::Partial(1));
     late_opts.plan = Some(plan);
     let late_train_opts = TrainOptions {
+        custody: None,
+        plan: None,
         write_run_plan: None,
         bootstrap_from_observer: Some(BootstrapFromObserver {
             peer: obs_peer,
@@ -1914,8 +1947,8 @@ async fn live_partial_s2_learning_sparta_and_late_stage_bootstrap() -> Result<()
     Ok(())
 }
 
-/// Phase 3 Live Iroh: Partial Trainer (`stage 0`) + opted-in Full Trainer (`--serve-fallback`)
-/// train concurrently over real loopback QUIC on S=2.
+/// Scenario: A Partial driver joins an opted-in Full fallback trainer.
+/// Guarantees: The driver completes real loopback training under the creator's plan.
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_partial_full_fallback_end_to_end() -> Result<()> {
@@ -1970,14 +2003,30 @@ async fn live_partial_full_fallback_end_to_end() -> Result<()> {
     let fb_stop = CancellationToken::new();
     let fb_stop_t = fb_stop.clone();
     let toy_fb = toy.clone();
-    let fb_cfg = make_cfg(dir.path().join("out-fb"), 16, Participation::Create(1));
+    let fb_cfg = make_cfg(
+        dir.path().join("out-fb"),
+        16,
+        Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(20),
+                Default::default(),
+            )?),
+        ),
+    );
+    let plan_path = dir.path().join("plan.json");
+    let output = plan_path.clone();
     let mut fb_opts = PipelineOptions::for_role(PipelineRole::FullFallback);
     fb_opts.idle_drain_until_stop = true;
     let fb_handle = tokio::spawn(async move {
         fb_cfg
             .run_pipeline_with_stop(
                 toy_fb,
-                TrainOptions::default(),
+                TrainOptions {
+                    write_run_plan: Some(output),
+                    ..Default::default()
+                },
                 fb_opts,
                 fb_stop_t,
                 move |ev| {
@@ -1997,7 +2046,10 @@ async fn live_partial_full_fallback_end_to_end() -> Result<()> {
     let p0_events = Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
     let p0_events_c = p0_events.clone();
     let p0_cfg = make_cfg(dir.path().join("out-p0"), 4, Participation::Join(invite));
-    let p0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    let mut p0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    p0_opts.plan = Some(agora_server::core::RunPlan::from_json_bytes(
+        &std::fs::read(plan_path)?,
+    )?);
     timeout(
         Duration::from_secs(60),
         p0_cfg.run_pipeline_with_stop(
@@ -3205,7 +3257,14 @@ async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()
         model_dir: model_dir.clone(),
         weights: None,
         split: Split::Balanced { stages: 2 },
-        participation: Participation::Create(1),
+        participation: Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(25),
+                Default::default(),
+            )?),
+        ),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -3230,7 +3289,7 @@ async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()
         RunInputs::from_training(&base_train)?,
         corpus_idx.corpus_id(),
         assets.metadata().base_weights_sha256,
-        base_train.timeout,
+        &base_train.run_setup(None)?,
     )?;
 
     // 1. Launch CPU Observer with component norm monitoring enabled.
@@ -3241,7 +3300,7 @@ async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()
         model_dir: model_dir.clone(),
         weights: None,
         out: dir.path().join("obs-out"),
-        participation: Participation::Create(1),
+        participation: base_train.participation.clone(),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -3303,16 +3362,15 @@ async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()
     t1_cfg.steps = 3;
     t1_cfg.out = dir.path().join("t1-out");
     let t1_toy = toy.clone();
+    let opts1 = TrainOptions {
+        plan: Some(identity.plan.clone()),
+        ..Default::default()
+    };
+    let opts2 = opts1.clone();
     let t1_safety = TrainingSafetyOptions::guarded_default();
     let t1_handle = tokio::spawn(async move {
         t1_cfg
-            .run_with_safety(
-                t1_toy,
-                TrainOptions::default(),
-                t1_safety,
-                CancellationToken::new(),
-                |_| {},
-            )
+            .run_with_safety(t1_toy, opts1, t1_safety, CancellationToken::new(), |_| {})
             .await
     });
     t1_handle.await??;
@@ -3363,15 +3421,9 @@ async fn live_heal_trusted_observer_full_and_component_monitoring() -> Result<()
     agora_server::core::test_faults::push_guard_fault_for_next_owner("nan_weights:2");
     let t2_handle = tokio::spawn(async move {
         t2_cfg
-            .run_with_safety(
-                toy,
-                TrainOptions::default(),
-                t2_safety,
-                CancellationToken::new(),
-                move |ev| {
-                    let _ = t2_tx.send(ev);
-                },
-            )
+            .run_with_safety(toy, opts2, t2_safety, CancellationToken::new(), move |ev| {
+                let _ = t2_tx.send(ev);
+            })
             .await
     });
     let mut healed_from_observer = false;
@@ -3470,7 +3522,14 @@ async fn live_partial_guard_protocol_no_silent_downgrade() -> Result<()> {
         model_dir: model_dir.clone(),
         weights: None,
         split: Split::Balanced { stages: 2 },
-        participation: Participation::Create(1),
+        participation: Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(10),
+                Default::default(),
+            )?),
+        ),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -3495,7 +3554,7 @@ async fn live_partial_guard_protocol_no_silent_downgrade() -> Result<()> {
         RunInputs::from_training(&base_cfg)?,
         corpus_idx.corpus_id(),
         assets.metadata().base_weights_sha256,
-        base_cfg.timeout,
+        &base_cfg.run_setup(None)?,
     )?;
 
     // Start UNGUARDED Stage 1 worker (/1 only).
@@ -3537,6 +3596,7 @@ async fn live_partial_guard_protocol_no_silent_downgrade() -> Result<()> {
     let mut d0_cfg = base_cfg;
     d0_cfg.participation = Participation::Join(Invite::parse(&ticket)?);
     let mut d0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    d0_opts.plan = Some(identity.plan.clone());
     d0_opts.timeout = Duration::from_secs(2);
     d0_opts.lease_ttl = Duration::from_secs(2);
     let d0_res = d0_cfg
@@ -3603,7 +3663,14 @@ async fn live_heal_without_serving_observer() -> Result<()> {
         model_dir: model_dir.clone(),
         weights: None,
         split: Split::Balanced { stages: 1 },
-        participation: Participation::Create(1),
+        participation: Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 1 },
+                Duration::from_secs(20),
+                Default::default(),
+            )?),
+        ),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -3622,6 +3689,8 @@ async fn live_heal_without_serving_observer() -> Result<()> {
         sentinel: SentinelConfig::default(),
     };
     let mut t2_cfg = t1_cfg.clone();
+    let plan_path = dir.path().join("plan.json");
+    let output = plan_path.clone();
     let t1_stop = CancellationToken::new();
     let (t1_tx, mut t1_rx) = mpsc::unbounded_channel::<Progress>();
     let t1_toy = toy.clone();
@@ -3630,7 +3699,10 @@ async fn live_heal_without_serving_observer() -> Result<()> {
         t1_cfg
             .run_with_safety(
                 t1_toy,
-                TrainOptions::default(),
+                TrainOptions {
+                    write_run_plan: Some(output),
+                    ..Default::default()
+                },
                 TrainingSafetyOptions::guarded_default(),
                 t1_stop_c,
                 move |ev| {
@@ -3653,6 +3725,12 @@ async fn live_heal_without_serving_observer() -> Result<()> {
     // Keep draining t1_rx in background so its channel stays tidy.
     let drain_t1 = tokio::spawn(async move { while t1_rx.recv().await.is_some() {} });
 
+    let opts2 = TrainOptions {
+        plan: Some(agora_server::core::RunPlan::from_json_bytes(
+            &std::fs::read(plan_path)?,
+        )?),
+        ..Default::default()
+    };
     t2_cfg.participation = Participation::Join(Invite::parse(&ticket)?);
     t2_cfg.out = dir.path().join("t2-out");
     t2_cfg.steps = 4;
@@ -3675,15 +3753,9 @@ async fn live_heal_without_serving_observer() -> Result<()> {
     agora_server::core::test_faults::push_guard_fault_for_next_owner("nan_weights:2");
     let t2_handle = tokio::spawn(async move {
         t2_cfg
-            .run_with_safety(
-                toy,
-                TrainOptions::default(),
-                t2_safety,
-                CancellationToken::new(),
-                move |ev| {
-                    let _ = t2_tx.send(ev);
-                },
-            )
+            .run_with_safety(toy, opts2, t2_safety, CancellationToken::new(), move |ev| {
+                let _ = t2_tx.send(ev);
+            })
             .await
     });
 
@@ -3803,7 +3875,14 @@ async fn live_guarded_partial_downstream_rejection_propagates_cleanly_and_resume
         model_dir: model_dir.clone(),
         weights: None,
         split: Split::Balanced { stages: 2 },
-        participation: Participation::Create(1),
+        participation: Participation::Create(
+            1,
+            Box::new(agora_server::core::RunSetup::experimental(
+                &Split::Balanced { stages: 2 },
+                Duration::from_secs(15),
+                Default::default(),
+            )?),
+        ),
         internet: false,
         relay: None,
         serve_relay: None,
@@ -3828,7 +3907,7 @@ async fn live_guarded_partial_downstream_rejection_propagates_cleanly_and_resume
         RunInputs::from_training(&w1_cfg)?,
         corpus_idx.corpus_id(),
         assets.metadata().base_weights_sha256,
-        w1_cfg.timeout,
+        &w1_cfg.run_setup(None)?,
     )?;
     let mut d0_cfg = w1_cfg.clone();
 
@@ -3899,6 +3978,7 @@ async fn live_guarded_partial_downstream_rejection_propagates_cleanly_and_resume
     d0_cfg.out = dir.path().join("d0-out");
     d0_cfg.steps = 4;
     let mut d0_opts = PipelineOptions::for_role(PipelineRole::Partial(0));
+    d0_opts.plan = Some(identity.plan.clone());
     d0_opts.timeout = Duration::from_secs(10);
     d0_opts.lease_ttl = Duration::from_secs(10);
     let (d0_tx, mut d0_rx) = mpsc::unbounded_channel::<Progress>();
@@ -3935,4 +4015,30 @@ async fn live_guarded_partial_downstream_rejection_propagates_cleanly_and_resume
     let _ = w1_handle.await;
     drain_w1.abort();
     Ok(())
+}
+
+/// Scenario: Dial a live loopback SPARTA endpoint with an incompatible ALPN, then the plan ALPN.
+/// Guarantees: Protocol negotiation rejects the first dial before opening a matchmaking route.
+#[tokio::test]
+async fn wave0_loopback_requires_canonical_sparta_alpn() -> Result<()> {
+    let server = Transport::create(false).await?;
+    let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+    let wrong = timeout(
+        WAIT,
+        client.connect(server.address(), b"agora/sparta/incompatible"),
+    )
+    .await?;
+    assert!(wrong.is_err());
+    let conn = timeout(
+        WAIT,
+        client.connect(server.address(), agora_server::net::SPARTA_ALPN),
+    )
+    .await??;
+    assert_eq!(conn.alpn(), agora_server::net::SPARTA_ALPN);
+    client.close().await;
+    server.shutdown().await
 }

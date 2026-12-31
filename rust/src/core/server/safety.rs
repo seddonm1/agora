@@ -1,9 +1,7 @@
 //! Companion runtime safety, recovery, quarantine, and Observer component-monitoring
 //! options and DTO conversion helpers (ADR 011 §§12–13).
 //!
-//! Carried alongside [`TrainingConfig`](super::runtime::TrainingConfig) and
-//! [`ObserverConfig`](super::observer::ObserverConfig) so existing public struct
-//! literals, `RunInputs`, and `RunPlanV1` remain 100% source- and wire-compatible.
+//! Local monitoring and recovery options stay outside the public run policy.
 
 use std::time::Duration;
 

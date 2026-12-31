@@ -97,7 +97,7 @@ async fn run_determinism_scenario(seed: u64) -> Result<Vec<RoundTraceEntry>> {
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 5,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
 
@@ -227,6 +227,8 @@ async fn dst_identical_seed_produces_identical_trace() -> Result<()> {
 /// Regression test for zero-weight peers near zero-valued parameters:
 /// a `weight == 0` sender MUST NOT trigger false-positive SENTINEL rejections
 /// or organization ban votes even when local reference weights are `0.0`.
+/// Scenario: An idle peer sends a zero-weight contribution near zero.
+/// Guarantees: The idle peer avoids spurious bans.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_zero_weight_peer_not_falsely_banned() -> Result<()> {
     let net = SimNetwork::new(0x0000_0020, RUN_ID, 0, FaultConfig::default());
@@ -250,7 +252,7 @@ async fn dst_zero_weight_peer_not_falsely_banned() -> Result<()> {
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 3,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
     let r1 = try_join_all(
@@ -291,6 +293,8 @@ async fn dst_zero_weight_peer_not_falsely_banned() -> Result<()> {
 
 /// Verifies RAII cancellation safety in `SimNode::run_round` (`SeekingGuard` and
 /// `RoundLease`) and faithful QUIC pipe drop/ack/duplicate-finish semantics.
+/// Scenario: Cancel a live exchange and drop stream halves.
+/// Guarantees: The next round can acquire its leases and exchange data.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_cancelled_round_and_dropped_pipe_halves_recover() -> Result<()> {
     let net = SimNetwork::new(
@@ -375,7 +379,7 @@ async fn dst_cancelled_round_and_dropped_pipe_halves_recover() -> Result<()> {
     let limits = RoundLimits {
         chunk_elems: 1,
         max_members: 3,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
 
@@ -421,6 +425,8 @@ async fn dst_cancelled_round_and_dropped_pipe_halves_recover() -> Result<()> {
 /// Multi-seed virtual-time chaos simulation exercising staggered startups,
 /// jitter, gossip drops, mid-stream sender drops, guaranteed all-zero-weight
 /// NoOp rollbacks, partitions/heals, and strict token/budget/watermark invariants.
+/// Scenario: Run several seeds with jitter and dropped messages.
+/// Guarantees: Round cancellation and completion preserve protocol invariants.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_randomized_chaos_multi_round() -> Result<()> {
     let seeds: Vec<u64> = match std::env::var("SIM_SEED") {
@@ -465,7 +471,7 @@ async fn dst_randomized_chaos_multi_round() -> Result<()> {
         let limits = RoundLimits {
             chunk_elems: 2,
             max_members: peer_count as u16,
-            sender_ms: 800,
+            sender_ms: 1000,
             round_ms: 4000,
         };
 
@@ -590,7 +596,7 @@ async fn dst_randomized_chaos_multi_round() -> Result<()> {
         let limits = RoundLimits {
             chunk_elems: 1,
             max_members: 3,
-            sender_ms: 800,
+            sender_ms: 1000,
             round_ms: 4000,
         };
         let out = try_join_all(
@@ -626,6 +632,8 @@ async fn dst_randomized_chaos_multi_round() -> Result<()> {
 /// - Verifies both attackers are gated, accused on `agora-v4 org`, banned at quorum `n = 2`,
 ///   and a late-joining peer partitioned from the cluster stays unaware until `heal()`,
 ///   then converges to the exact same ban set via per-node anti-entropy!
+/// Scenario: Partition a late joiner while the group observes malicious peers.
+/// Guarantees: Reconnection propagates quorum decisions.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_byzantine_ban_quorum_and_late_joiner_convergence() -> Result<()> {
     let net = SimNetwork::new(
@@ -643,7 +651,7 @@ async fn dst_byzantine_ban_quorum_and_late_joiner_convergence() -> Result<()> {
     let limits = RoundLimits {
         chunk_elems: 1,
         max_members: 6,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
 
@@ -826,6 +834,8 @@ async fn dst_byzantine_ban_quorum_and_late_joiner_convergence() -> Result<()> {
 
 /// Verifies that a silently stalled peer (with sub-frame QUIC flow-control window)
 /// cannot hang healthy peers or leak `ByteBudget` permits past the absolute round deadline.
+/// Scenario: Stop a sender midway through an upload.
+/// Guarantees: Deadlines bound the stall and the exchange releases its byte budget.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_stalled_peer_respects_deadline_and_releases_budget() -> Result<()> {
     let net = SimNetwork::new(
@@ -861,7 +871,7 @@ async fn dst_stalled_peer_respects_deadline_and_releases_budget() -> Result<()> 
     let limits = RoundLimits {
         chunk_elems: 1024,
         max_members: 3,
-        sender_ms: 500,
+        sender_ms: 1000,
         round_ms: 2500,
     };
 
@@ -988,6 +998,8 @@ async fn dst_membership_watch_observes_expiry() -> Result<()> {
 }
 
 /// Anomalies on either side stay in the weighted mean during monitoring.
+/// Scenario: Run anomalous exchanges in monitoring mode.
+/// Guarantees: Both directions report faults while preserving the weighted mean.
 #[tokio::test(start_paused = true)]
 async fn dst_monitor_keeps_anomalies_and_reports_both_directions() -> Result<()> {
     for mode in [SentinelMode::Monitor, SentinelMode::Off] {
@@ -1008,7 +1020,7 @@ async fn dst_monitor_keeps_anomalies_and_reports_both_directions() -> Result<()>
         let limits = RoundLimits {
             chunk_elems: 1,
             max_members: 2,
-            sender_ms: 800,
+            sender_ms: 1000,
             round_ms: 4000,
         };
         let (left, right) = tokio::try_join!(
@@ -1321,6 +1333,8 @@ async fn dst_org_loss_and_ban_during_dial() -> Result<()> {
 /// - A SENTINEL-rejected Byzantine sender earns 0 credits and is quorum-banned.
 /// - A partitioned late joiner stays isolated until `heal()`, then converges
 ///   to the exact same `ledger_snapshot()` and ban state.
+/// Scenario: Mix honest work and rejected contributions.
+/// Guarantees: The replicated ledger excludes rejected work.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_post_sentinel_work_ledger_converges_and_excludes_byzantine() -> Result<()> {
     let net = SimNetwork::new(
@@ -1356,7 +1370,7 @@ async fn dst_post_sentinel_work_ledger_converges_and_excludes_byzantine() -> Res
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 4,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
     let r1 = try_join_all(
@@ -1521,6 +1535,8 @@ async fn dst_two_stages_one_dispatcher_contend() -> Result<()> {
     Ok(())
 }
 
+/// Scenario: Cancel a stage during admission.
+/// Guarantees: The next selector can proceed without leaking a reservation.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_stage_cancel_during_admission() -> Result<()> {
     let net = SimNetwork::new(
@@ -1554,7 +1570,7 @@ async fn dst_stage_cancel_during_admission() -> Result<()> {
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 2,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4_000,
     };
 
@@ -1778,6 +1794,8 @@ async fn dst_observer_follows_trainers_two_stages() -> Result<()> {
     Ok(())
 }
 
+/// Scenario: Interrupt an Observer stream and clear the fault.
+/// Guarantees: Both trainers progress and the Observer rejoins a later round.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_receiver_liveness_and_faults() -> Result<()> {
     use agora_server::net::sim::{Direction, SimProtocol, StreamFault};
@@ -1817,7 +1835,7 @@ async fn dst_receiver_liveness_and_faults() -> Result<()> {
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 4,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
     let obs_r1 = async {
@@ -2533,7 +2551,7 @@ async fn run_two_stage_replay_scenario(seed: u64) -> Result<Vec<(u16, RoundTrace
     let limits = RoundLimits {
         chunk_elems: 2,
         max_members: 4,
-        sender_ms: 800,
+        sender_ms: 1000,
         round_ms: 4000,
     };
     let (r0, r1) = tokio::try_join!(
@@ -3726,7 +3744,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
     }
 
     // Part B: Live SimPartialPeer DST verifying:
-    //  (1) Legacy isolation (peer_scoring_enabled = false -> zero score entries created),
+    //  (1) Scoring is active from the first exchange,
     //  (2) Scored mode: stream cut attributes `TransientFailure` despite owner cleanup,
     //  (3) Clean attempt rewards BOTH outbound (p0 -> p1b) and inbound (p1b -> p0) scores,
     //  (4) Monotonic cooldown expiry allows p1a to recover without a completed round,
@@ -3749,7 +3767,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 },
             );
             let budget = SharedBudget::default();
-            let mut p0 = SimPartialPeer::spawn(
+            let p0 = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3767,7 +3785,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 Duration::from_secs(5),
             )
             .await?;
-            let mut p1a = SimPartialPeer::spawn(
+            let p1a = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3785,7 +3803,7 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
                 Duration::from_secs(5),
             )
             .await?;
-            let mut p1b = SimPartialPeer::spawn(
+            let p1b = SimPartialPeer::spawn(
                 &net,
                 &local,
                 &toy,
@@ -3807,19 +3825,11 @@ async fn dst_wave1_local_scoring_pipeline_routing_and_probe() -> Result<()> {
 
             let batch_data = make_toy_microbatches(4, 8, 2);
 
-            // (1) P0-1 Legacy isolation: before enabling peer scoring, a successful step leaves
-            // PeerScoreTable completely empty on both driver and server!
             let (loss0, _, _, _) = p0.drive_step(1, batch_data.clone(), 4, 8, 2).await?;
             assert!(loss0.is_finite());
-            assert!(p0.edge_score_snapshot(1, p1a.node.peer_id()).is_none());
-            assert!(p0.edge_score_snapshot(1, p1b.node.peer_id()).is_none());
-            assert!(p1a.edge_score_snapshot(0, p0.node.peer_id()).is_none());
-            assert!(p1b.edge_score_snapshot(0, p0.node.peer_id()).is_none());
-
-            // Enable ADR 012 §5 peer scoring on all three peers!
-            p0.enable_peer_scoring()?;
-            p1a.enable_peer_scoring()?;
-            p1b.enable_peer_scoring()?;
+            assert!([&p1a, &p1b].iter().any(|server|
+                p0.edge_score_snapshot(1, server.node.peer_id()).is_some_and(|s| s.good > 0) &&
+                server.edge_score_snapshot(0, p0.node.peer_id()).is_some_and(|s| s.good > 0)));
 
             let w1a_before = p1a.canonical_weights().await?;
             let w1b_before = p1b.canonical_weights().await?;
@@ -4283,4 +4293,411 @@ fn dst_wave1_election_redirects_allocation_and_weighted_admission() -> Result<()
     let zero_base = compute_aggregation_weights(&[(mk_peer(1), 0)], &[(mk_peer(2), 10)], 64)?;
     assert!(zero_base.is_zero_denominator() && zero_base.newcomers().is_empty());
     Ok(())
+}
+
+mod wave0 {
+    use super::*;
+    use agora_server::{
+        core::{RunMode, RunPolicy, StagePolicy},
+        net::protocol::authority::{
+            Admission, AuthorityError, AuthoritySnapshot, AuthorityStore, AuthorityView, Binding,
+            GRANT_MS, Member, Privilege, Profile, RENEW_MS, ScoreState, StageReadiness, Tier,
+        },
+    };
+    use iroh::SecretKey;
+    const T: u64 = 1_000_000_000;
+    const H: u64 = 3_600_000;
+    const DAY: u64 = 24 * H;
+
+    fn operator() -> SecretKey {
+        SecretKey::from_bytes(&[50; 32])
+    }
+    fn policy(mode: RunMode, n: usize, round: u64) -> Result<RunPolicy> {
+        let mut keys: Vec<_> = (0..n)
+            .map(|i| {
+                let mut k = [0; 32];
+                k[..2].copy_from_slice(&((i + 1) as u16).to_be_bytes());
+                k
+            })
+            .collect();
+        if n <= 3 {
+            keys = (1..=n).map(|i| peer_id(i as u8)).collect();
+        }
+        RunPolicy::new(
+            mode,
+            *operator().public().as_bytes(),
+            T,
+            vec![StagePolicy {
+                seed_keys: keys,
+                small_pins: (mode == RunMode::Small).then_some([peer_id(1), peer_id(2)]),
+            }],
+            Duration::from_millis(round),
+        )
+    }
+    fn genesis(p: &RunPolicy) -> Result<AuthoritySnapshot> {
+        let binding = Binding {
+            org: [1; 32],
+            run_id: RUN_ID,
+            policy_digest: p.digest()?,
+        };
+        Ok(AuthoritySnapshot::genesis(
+            AuthorityView::genesis(binding, p, [4; 32])?,
+            p,
+            &operator(),
+        )?)
+    }
+    fn node(p: &RunPolicy, g: &AuthoritySnapshot) -> Result<AuthorityStore> {
+        Ok(AuthorityStore::new(
+            g.grant.view.binding,
+            p.clone(),
+            g.clone(),
+            T,
+        )?)
+    }
+    fn tick(s: &mut AuthorityStore, elapsed: u64) -> Result<()> {
+        Ok(s.observe_time(Some(T + elapsed), Duration::from_millis(elapsed))?)
+    }
+    fn event(p: &RunPolicy, g: &AuthoritySnapshot, v: AuthorityView) -> Result<AuthoritySnapshot> {
+        Ok(g.successor(
+            v,
+            p,
+            &operator(),
+            g.seal.checkpoint.closed_hours,
+            Vec::new(),
+            g.state.clone(),
+        )?)
+    }
+    const PAIR: [(u16, PeerId, Privilege); 2] = [
+        (0, [1; 32], Privilege::Reduce),
+        (0, [2; 32], Privilege::Reduce),
+    ];
+
+    /// Scenario: Vary anchors, learner status, observer presence, healing direction and seed loss.
+    /// Guarantees: Only declared bootstrap modes start, with distinct live capacity and no trust fallback.
+    #[test]
+    fn bootstrap_modes_and_degraded_healing() -> Result<()> {
+        use StageReadiness::*;
+        for mode in [RunMode::Production, RunMode::Small, RunMode::Experimental] {
+            for n in [0, 1, 2, 3, 256, 257] {
+                let valid = match mode {
+                    RunMode::Production => (3..=256).contains(&n),
+                    RunMode::Small => (1..=2).contains(&n),
+                    RunMode::Experimental => (2..=256).contains(&n),
+                };
+                assert_eq!(policy(mode, n, 60_000).is_ok(), valid);
+            }
+            for n in if mode == RunMode::Small {
+                vec![1, 2]
+            } else {
+                vec![3]
+            } {
+                let p = policy(mode, n, 60_000)?;
+                let g = genesis(&p)?;
+                let mut s = node(&p, &g)?;
+                let pair = [peer_id(1), peer_id(2)];
+                assert_eq!(
+                    s.evaluate_stage_readiness(0, &pair, None, Profile::Fresh),
+                    ViewUnavailable
+                );
+                tick(&mut s, 3000)?;
+                assert_eq!(
+                    s.evaluate_stage_readiness(0, &pair, None, Profile::Fresh),
+                    Ready
+                );
+                assert_eq!(
+                    s.evaluate_stage_readiness(
+                        0,
+                        &[pair[0], pair[0], [9; 32]],
+                        None,
+                        Profile::Fresh
+                    ),
+                    DegradedSoloSkip
+                );
+                for survivor in 0..2 {
+                    assert_eq!(
+                        s.evaluate_stage_readiness(
+                            0,
+                            &[pair[survivor]],
+                            Some(pair[1 - survivor]),
+                            Profile::Standing
+                        ),
+                        if mode == RunMode::Small {
+                            Ready
+                        } else {
+                            DegradedSoloSkip
+                        }
+                    );
+                }
+                if mode == RunMode::Small {
+                    let healing = [
+                        (0, pair[1], Privilege::HealingSource),
+                        (0, pair[0], Privilege::HealingReceiver),
+                    ];
+                    let pin = s.seek(&s.advertised()?, &healing)?;
+                    s.accept(&pin, &healing)?;
+                    for r in [
+                        Privilege::Backup,
+                        Privilege::Trial,
+                        Privilege::Attest,
+                        Privilege::Reduce,
+                    ] {
+                        assert!(
+                            s.seek(&s.advertised()?, &[healing[0], healing[1], (0, pair[1], r)])
+                                .is_err()
+                        );
+                    }
+                }
+                assert!(s.seek(&s.advertised()?, &[PAIR[0]]).is_err());
+                assert!(s.seek(&s.advertised()?, &[PAIR[0], PAIR[0]]).is_err());
+                if mode == RunMode::Small && n == 1 {
+                    assert!(s.seek(&s.advertised()?, &PAIR).is_err());
+                    assert!(
+                        s.seek(&s.advertised()?, &[PAIR[0], (0, pair[1], Privilege::Send)])
+                            .is_ok()
+                    );
+                }
+                if mode != RunMode::Production {
+                    assert!(
+                        s.seek(
+                            &s.advertised()?,
+                            &[
+                                PAIR[0],
+                                (0, pair[1], Privilege::Send),
+                                (0, pair[0], Privilege::Vote)
+                            ]
+                        )
+                        .is_err()
+                    );
+                }
+                s.install_local_veto(pair[0]);
+                assert_ne!(
+                    s.evaluate_stage_readiness(0, &pair, None, Profile::Standing),
+                    Ready
+                );
+                if mode == RunMode::Production {
+                    assert_eq!(
+                        s.evaluate_stage_readiness(
+                            0,
+                            &[pair[1], peer_id(3)],
+                            None,
+                            Profile::Standing
+                        ),
+                        Ready
+                    );
+                }
+                assert!(s.established(0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Scenario: Sweep score-hour boundaries and grant deadlines with three round lengths, then lose the signer for 30 days.
+    /// Guarantees: Boundary uncertainty only drops observations, overlap honors the original deadline and standing service obeys vetoes.
+    #[test]
+    fn score_boundaries_overlap_outage_and_veto() -> Result<()> {
+        for round in [60_000, 600_000, DAY] {
+            let p = policy(RunMode::Production, 3, round)?;
+            let g = genesis(&p)?;
+            let mut s = node(&p, &g)?;
+            let genesis_digest = g.seal.checkpoint.v_digest;
+            let common = [genesis_digest];
+            for ms in H - 2001..=H + 2001 {
+                tick(&mut s, ms)?;
+                assert_eq!(
+                    s.clock().observation_epoch()?.is_none(),
+                    ms.abs_diff(H) <= 2000
+                );
+                if ms % 1000 == 0 {
+                    assert_eq!(s.seek(&common, &PAIR)?.profile(), Profile::Fresh);
+                }
+            }
+            let before = GRANT_MS - round - 2001;
+            tick(&mut s, before)?;
+            let pinned = s.seek(&common, &PAIR)?;
+            assert_eq!(pinned.profile(), Profile::Fresh);
+            tick(&mut s, before + 1)?;
+            assert_eq!(s.seek(&common, &PAIR)?.profile(), Profile::Standing);
+            s.accept(&pinned, &PAIR)?;
+            tick(&mut s, before + round)?;
+            assert!(s.accept(&pinned, &PAIR).is_err());
+            tick(&mut s, 30 * DAY)?;
+            let grant = s.seek(&common, &PAIR)?;
+            assert_eq!(grant.profile(), Profile::Standing);
+            for role in [Privilege::Trial, Privilege::Vote, Privilege::Attest] {
+                assert!(
+                    s.seek(&common, &[PAIR[0], PAIR[1], (0, [1; 32], role)])
+                        .is_err()
+                );
+            }
+            assert!(s.seek(&[[99; 32]], &PAIR).is_err());
+            s.install_local_veto([2; 32]);
+            assert_eq!(
+                s.accept(&grant, &PAIR),
+                Err(AuthorityError::ViewUnavailable)
+            );
+            assert_eq!(s.head(), &g);
+
+            let mut online = node(&p, &g)?;
+            tick(&mut online, RENEW_MS - 2000)?;
+            let next = g.grant.view.successor(&p, T + RENEW_MS)?;
+            assert_eq!(g.grant.view.valid_until_ms - next.valid_from_ms, 2 * DAY);
+            let renewed = event(&p, &g, next)?;
+            let both = [genesis_digest, renewed.seal.checkpoint.v_digest];
+            online.install(renewed)?;
+            for time in [RENEW_MS - 1999, RENEW_MS, RENEW_MS + 1999, RENEW_MS + 2000] {
+                tick(&mut online, time)?;
+                let pin = online.seek(&both, &PAIR)?;
+                assert_eq!(pin.sequence(), u64::from(time >= RENEW_MS + 2000));
+                assert_eq!(pin.profile(), Profile::Fresh);
+            }
+            tick(&mut online, GRANT_MS)?;
+            assert_eq!(online.seek(&both, &PAIR)?.profile(), Profile::Fresh);
+            assert_eq!(online.seek(&common, &PAIR)?.profile(), Profile::Standing);
+        }
+        Ok(())
+    }
+
+    /// Scenario: A participant misses two cuts, receives forged future progress, catches up and sees sixteen empty ages.
+    /// Guarantees: Only complete timely signed heads advance state, empty ages clear passes and rollback disarms service.
+    #[test]
+    fn partition_catch_up_and_empty_ages() -> Result<()> {
+        let p = policy(RunMode::Production, 3, 60_000)?;
+        let g = genesis(&p)?;
+        let mut a = node(&p, &g)?;
+        let mut b = node(&p, &g)?;
+        let mut state = g.state.clone();
+        let mut score = ScoreState {
+            buckets: [0; 16],
+            passes: 2,
+        };
+        score.buckets[0] = 16;
+        state.scores.insert((0, [1; 32]), score.clone());
+        let h = g.successor(g.grant.view.clone(), &p, &operator(), 1, vec![1], state)?;
+        let second = h.successor(
+            h.grant.view.clone(),
+            &p,
+            &operator(),
+            2,
+            vec![],
+            h.state.clone(),
+        )?;
+        tick(&mut a, H + 300_000)?;
+        a.install(h.clone())?;
+        tick(&mut b, 2 * H + 299_999)?;
+        assert_eq!(b.catch_up(second.clone()), Err(AuthorityError::Sequence));
+        assert_eq!(b.head(), &g);
+        let mut fake = second.clone();
+        fake.seal.checkpoint.closed_hours = u64::MAX;
+        assert!(b.catch_up(fake).is_err());
+        tick(&mut a, 2 * H + 300_000)?;
+        tick(&mut b, 2 * H + 300_000)?;
+        a.install(second.clone())?;
+        assert_eq!(b.install(second.clone()), Err(AuthorityError::Sequence));
+        b.catch_up(second.clone())?;
+        assert_eq!(a.head(), b.head());
+        assert!(b.catch_up(h).is_err());
+        let empty = second.successor(
+            second.grant.view.clone(),
+            &p,
+            &operator(),
+            18,
+            vec![],
+            second.state.clone(),
+        )?;
+        tick(&mut a, 18 * H + 300_000)?;
+        a.install(empty)?;
+        assert_eq!(a.head().state.scores[&(0, [1; 32])], ScoreState::default());
+        for _ in 0..16 {
+            score.close_empty(1);
+        }
+        assert_eq!(score, ScoreState::default());
+        assert_eq!(
+            a.observe_time(Some(T), Duration::from_secs(99999)),
+            Err(AuthorityError::Clock)
+        );
+        assert!(a.seek(&[g.seal.checkpoint.v_digest], &PAIR).is_err());
+        Ok(())
+    }
+
+    /// Scenario: A fourth Normal earns fresh trust, substitutes for a seed, and later loses qualification.
+    /// Guarantees: Downgrades fence all pinned roles, standing never promotes newcomers and the latch survives decay.
+    #[test]
+    fn earned_substitution_and_downgrade() -> Result<()> {
+        let p = policy(RunMode::Production, 3, 60_000)?;
+        let g = genesis(&p)?;
+        let mut s = node(&p, &g)?;
+        tick(&mut s, H)?;
+        let k = [4; 32];
+        let mut v = g.grant.view.successor(&p, T + 3000)?;
+        v.stages[0].members.insert(
+            k,
+            Member {
+                tier: Tier::Trusted,
+                ..Member::newcomer()
+            },
+        );
+        v.admissions.insert(
+            (0, k),
+            Admission {
+                slot: 3,
+                retired: false,
+            },
+        );
+        let mut state = g.state.clone();
+        let mut buckets = [0; 16];
+        buckets[0] = 16;
+        state
+            .scores
+            .insert((0, k), ScoreState { buckets, passes: 2 });
+        let earned = g.successor(v.clone(), &p, &operator(), 1, vec![1], state)?;
+        tick(&mut s, H + 300_000)?;
+        s.install(earned.clone())?;
+        let roles = [PAIR[0], (0, k, Privilege::Backup)];
+        let pin = s.seek(&s.advertised()?, &roles)?;
+        let send = [PAIR[0], (0, k, Privilege::Send)];
+        let sender = s.seek(&s.advertised()?, &send)?;
+        let live = [[1; 32], k];
+        assert_eq!(
+            s.evaluate_stage_readiness(0, &live, None, Profile::Fresh),
+            StageReadiness::Ready
+        );
+        assert_eq!(
+            s.evaluate_stage_readiness(0, &live, None, Profile::Standing),
+            StageReadiness::DegradedNoReducers
+        );
+        let cut = 17 * H + 300_000;
+        let empty =
+            |view| earned.successor(view, &p, &operator(), 17, vec![], earned.state.clone());
+        let mut aged = node(&p, &g)?;
+        tick(&mut aged, cut)?;
+        aged.install(earned.clone())?;
+        // The old earned tier cannot outlive all of its sealed buckets.
+        assert_eq!(
+            aged.install(empty(v.clone())?),
+            Err(AuthorityError::Invalid)
+        );
+        let mut down = v.successor(&p, T + cut - 2000)?;
+        down.stages[0].members.insert(k, Member::newcomer());
+        aged.install(empty(down)?)?;
+        assert_eq!(aged.head().state.scores[&(0, k)], ScoreState::default());
+        assert!(aged.established(0));
+        assert_eq!(
+            aged.evaluate_stage_readiness(0, &live, None, Profile::Fresh),
+            StageReadiness::DegradedNoReducers
+        );
+
+        // Also exercise immediate loss during an unexpired pinned attempt.
+        let mut downgraded = v.successor(&p, T + 6000)?;
+        downgraded.stages[0].members.insert(k, Member::newcomer());
+        s.install(event(&p, &earned, downgraded)?)?;
+        assert!(s.accept(&pin, &roles).is_err());
+        assert!(s.accept(&sender, &send).is_err());
+        assert!(s.seek(&[pin.digest()], &roles).is_err());
+        assert!(s.established(0));
+        assert_eq!(
+            s.evaluate_stage_readiness(0, &live, None, Profile::Fresh),
+            StageReadiness::DegradedNoReducers
+        );
+        Ok(())
+    }
 }

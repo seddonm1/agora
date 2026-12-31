@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     bootstrap::run_stage_startup_bootstrap,
-    descriptor::{RunIdentity, RunPlanV1},
+    descriptor::{RunIdentity, RunPlan},
     healing::{
         QuarantineFilterState, RecoveryTarget, emit_step_rejected_events,
         run_clustered_tier3_healing,
@@ -43,7 +43,7 @@ use crate::{
     data::{DocumentFilter, GuardedFeeder, HostBatch},
     models::spec::{LoadScope, ModelSpec, StageId},
     net::{
-        StageHealth, Transport, TransportOptions,
+        StageHealth, Transport,
         io::PipelineOrg,
         protocol::{
             matchmaking::RoundLimits,
@@ -128,7 +128,7 @@ pub struct PipelineOptions {
     /// Partial stage role or Full Trainer fallback role.
     pub role: PipelineRole,
     /// Optional verified run plan (required for direct `k > 0` and Partial Observer bootstrap).
-    pub plan: Option<RunPlanV1>,
+    pub plan: Option<RunPlan>,
     /// Number of microbatches `M` dividing `batch` (`1..=batch`, default `1`).
     pub microbatches: u16,
     /// Maximum offered in-flight microbatches per window (`1..=8`, default `1`).
@@ -410,7 +410,7 @@ impl PipelinePublisher {
             run_id: identity.plan.run_id,
             pipeline_digest: identity.plan.pipeline_digest,
             stage_count: identity.pipeline.stage_count(),
-            limits: identity.plan.limits,
+            limits: identity.plan.policy.limits,
             role,
             online: true,
             fallback,
@@ -588,7 +588,7 @@ impl TrainingConfig {
             if matches!(pipeline.role, PipelineRole::Partial(_)) {
                 ensure!(
                     pipeline.plan.is_some(),
-                    "partial bootstrap_from_observer requires a verified RunPlanV1"
+                    "partial bootstrap_from_observer requires a verified RunPlan"
                 );
             }
             let p = model.pipeline(&self.split)?;
@@ -613,27 +613,6 @@ impl TrainingConfig {
                 run_full_fallback(self, model, train, pipeline, safety, stop, report).await
             }
         }
-    }
-}
-
-async fn bind_transport(config: &TrainingConfig) -> Result<Transport> {
-    let relay = config
-        .relay
-        .as_deref()
-        .map(str::parse::<crate::net::RelayUrl>)
-        .transpose()
-        .context("invalid relay URL")?;
-    let opts = TransportOptions {
-        internet: config.internet,
-        relay,
-        serve_relay: config.serve_relay,
-        sentinel: config.sentinel,
-        bandwidth_mbps: config.bandwidth_mbps,
-    };
-    match &config.participation {
-        Participation::Solo => anyhow::bail!("pipeline role cannot run Solo"),
-        Participation::Create(_) => Transport::create_with_options(opts).await,
-        Participation::Join(invite) => Transport::join_with_options(invite.clone(), opts).await,
     }
 }
 
@@ -664,7 +643,7 @@ fn emit_attempt_terminal(
 async fn run_partial<M: ModelSpec>(
     config: TrainingConfig,
     model: M,
-    train: TrainOptions,
+    mut train: TrainOptions,
     opts: PipelineOptions,
     safety: TrainingSafetyOptions,
     stage_id: StageId,
@@ -706,7 +685,10 @@ async fn run_partial<M: ModelSpec>(
     let is_driver = stage_id == 0;
     let is_last = stage_id + 1 == stage_count;
 
-    let transport = match bind_transport(&config).await {
+    let transport = match config
+        .bind_cluster(&identity.plan, opts.worker_index, &mut train)
+        .await
+    {
         Ok(t) => t,
         Err(err) => {
             drop(owner);
@@ -930,7 +912,7 @@ async fn run_partial<M: ModelSpec>(
         );
         pipe_cfg_opt = Some(pipe_cfg);
 
-        if let Participation::Create(peers) = config.participation {
+        if let Participation::Create(peers,_) = config.participation {
             report(Progress::Invite {
                 ticket: session.as_ref().unwrap().invite(),
                 peers,
@@ -2234,7 +2216,7 @@ fn should_lead_stage0_fallback(
         identity.plan.run_id,
         identity.plan.pipeline_digest,
         s,
-        identity.plan.limits,
+        identity.plan.policy.limits,
         now_unix,
         None,
         |p| transport.is_banned(p),
@@ -2246,7 +2228,7 @@ fn should_lead_stage0_fallback(
         identity.plan.run_id,
         identity.plan.pipeline_digest,
         s,
-        identity.plan.limits,
+        identity.plan.policy.limits,
         now_unix,
         None,
         |p| transport.is_banned(p),
@@ -2258,7 +2240,7 @@ fn should_lead_stage0_fallback(
         identity.plan.run_id,
         identity.plan.pipeline_digest,
         s,
-        identity.plan.limits,
+        identity.plan.policy.limits,
         now_unix,
         None,
         |p| transport.is_banned(p),
@@ -2269,7 +2251,7 @@ fn should_lead_stage0_fallback(
 async fn run_full_fallback<M: ModelSpec>(
     config: TrainingConfig,
     model: M,
-    train: TrainOptions,
+    mut train: TrainOptions,
     opts: PipelineOptions,
     safety: TrainingSafetyOptions,
     stop: CancellationToken,
@@ -2302,7 +2284,10 @@ async fn run_full_fallback<M: ModelSpec>(
     let mut health_rx = owner.shared().health_watch();
     let identity = prepared.common.identity.clone();
     let stage_count = identity.pipeline.stage_count();
-    let transport = match bind_transport(&config).await {
+    let transport = match config
+        .bind_cluster(&identity.plan, opts.worker_index, &mut train)
+        .await
+    {
         Ok(t) => t,
         Err(err) => {
             drop(owner);
@@ -2461,7 +2446,7 @@ async fn run_full_fallback<M: ModelSpec>(
             .await?,
         );
 
-        if let Participation::Create(peers) = config.participation {
+        if let Participation::Create(peers,_) = config.participation {
             report(Progress::Invite {
                 ticket: sessions[0].0.invite(),
                 peers,

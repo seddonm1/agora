@@ -1,4 +1,4 @@
-//! Optional read-only Observer follower routes and pull streams over `agora/sparta/2`.
+//! Optional read-only Observer follower routes and pull streams over `agora/sparta/3`.
 //!
 //! Normal reducers publish each locally produced quantized mean into an immutable
 //! [`FollowRoute`] when a formed group contains optional
@@ -32,7 +32,7 @@ use crate::{
     net::protocol::{
         PeerId,
         all_reduce::{Evidence, ReduceStreamHeader},
-        matchmaking::{ExchangeFlow, GroupInfo},
+        matchmaking::GroupInfo,
         scheduling::RoundKey,
     },
     tch::{WireCodec, WirePrecision, codec},
@@ -416,7 +416,7 @@ async fn connect_follow<N: SpartaNet>(
 ) -> Result<Stream<N::Send, N::Recv>> {
     let header = ReduceStreamHeader {
         key: e.group.key(),
-        digest: e.group.digest_for(ExchangeFlow::Paced)?,
+        digest: e.group.digest()?,
         sender: e.local,
         reducer: reducer_id,
         weight: 0,

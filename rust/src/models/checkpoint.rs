@@ -1342,9 +1342,6 @@ mod tests {
                     self.builds.fetch_add(1, Ordering::SeqCst);
                     self.inner.build_stage(root, context)
                 }
-                fn legacy_v2_tag(&self, pipeline: &Pipeline) -> Option<&'static [u8]> {
-                    self.inner.legacy_v2_tag(pipeline)
-                }
             }
             let counting = CountingSpec {
                 inner: toy,

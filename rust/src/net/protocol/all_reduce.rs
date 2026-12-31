@@ -1,9 +1,5 @@
 //! Stream bindings, sender transitions, evidence and checked buffer dimensions.
-use super::{
-    AveragingMode, PeerId,
-    matchmaking::{ExchangeFlow, GroupInfo},
-    scheduling::RoundKey,
-};
+use super::{AveragingMode, PeerId, matchmaking::GroupInfo, scheduling::RoundKey};
 use crate::{
     core::all_reduce::partition::DEFAULT_CHUNK_ELEMS,
     tch::{WireCodec, codec},
@@ -27,22 +23,11 @@ pub struct ReduceStreamHeader {
     pub weight: u64,
 }
 impl ReduceStreamHeader {
-    /// Validates all bindings for a legacy (`ExchangeFlow::Legacy`) ordinary reduce stream.
+    /// Validates an ordinary Normal or Client reduction opening.
     pub fn validate(&self, g: &GroupInfo, remote: PeerId, local: PeerId) -> Result<()> {
-        self.validate_for(g, ExchangeFlow::Legacy, remote, local)
-    }
-
-    /// Validates all bindings for an ordinary (`Normal` or `Client`) reduce stream on `flow`.
-    pub fn validate_for(
-        &self,
-        g: &GroupInfo,
-        flow: ExchangeFlow,
-        remote: PeerId,
-        local: PeerId,
-    ) -> Result<()> {
         ensure!(
             self.key == g.key()
-                && self.digest == g.digest_for(flow)?
+                && self.digest == g.digest()?
                 && self.sender == remote
                 && remote != local
                 && self.reducer == local
@@ -59,7 +44,7 @@ impl ReduceStreamHeader {
     pub fn validate_follow(&self, g: &GroupInfo, remote: PeerId, local: PeerId) -> Result<()> {
         ensure!(
             self.key == g.key()
-                && self.digest == g.digest_for(ExchangeFlow::Paced)?
+                && self.digest == g.digest()?
                 && self.sender == remote
                 && remote != local
                 && self.reducer == local
@@ -161,16 +146,8 @@ pub enum SenderState {
     Retired,
 }
 impl SenderState {
-    /// Legacy open transition: moves immediately to `AwaitFrame(k, by)`.
-    pub fn on_open(&mut self, k: u32) -> Result<()> {
-        let Self::AwaitOpen(by) = *self else {
-            anyhow::bail!("duplicate open")
-        };
-        *self = Self::AwaitFrame(k, by);
-        Ok(())
-    }
     /// Paced open transition: moves to `AwaitGrant(k)` with no remote timeout until Ready is sent.
-    pub fn on_open_paced(&mut self, k: u32) -> Result<()> {
+    pub fn on_open(&mut self, k: u32) -> Result<()> {
         let Self::AwaitOpen(_) = *self else {
             anyhow::bail!("duplicate open")
         };
@@ -210,21 +187,8 @@ impl SenderState {
         *self = Self::Submitted(k);
         Ok(())
     }
-    /// Legacy write completion: immediately rearms next chunk frame timer.
-    pub fn on_write_done(&mut self, k: u32, end: u32, by: Duration) -> Result<()> {
-        ensure!(
-            matches!(*self,Self::Replying(i,_) if i==k) && k < end,
-            "wrong reply"
-        );
-        *self = if k + 1 == end {
-            Self::Finished
-        } else {
-            Self::AwaitFrame(k + 1, by)
-        };
-        Ok(())
-    }
     /// Paced write completion: enters `AwaitGrant(k + 1)` with no remote timeout until next grant.
-    pub fn on_write_done_paced(&mut self, k: u32, end: u32) -> Result<()> {
+    pub fn on_write_done(&mut self, k: u32, end: u32) -> Result<()> {
         ensure!(
             matches!(*self,Self::Replying(i,_) if i==k) && k < end,
             "wrong reply"

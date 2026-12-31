@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     bootstrap::{BootstrapFromObserver, run_startup_bootstrap},
-    descriptor::{RunIdentity, RunPlanV1, verify_plan},
+    descriptor::{RunIdentity, RunPlan, verify_plan},
     owner::ModelOwner,
     runtime::Participation,
     safety::{
@@ -64,7 +64,7 @@ pub struct ObserverOptions {
 pub struct ObserverConfig {
     /// Verified operator-supplied run plan binding `run_id`, `split`, `corpus_id`,
     /// `initial_weights_sha256`, hyperparameters, and `RoundLimits`.
-    pub plan: RunPlanV1,
+    pub plan: RunPlan,
     /// Location of the pinned model configuration, tokenizer, and base weights.
     pub model_dir: PathBuf,
     /// Optional initial full checkpoint to use instead of base weights.
@@ -125,12 +125,22 @@ impl ObserverConfig {
     /// Validates every configuration invariant against `model` before allocating tensors or sockets.
     pub fn validate<M: ModelSpec>(&self, model: &M) -> Result<RunIdentity> {
         let identity = verify_plan(model, self.plan.clone())?;
+        ensure!(
+            self.sentinel == self.plan.policy.sentinel,
+            "observer SENTINEL disagrees with run policy"
+        );
         let allow_relay = self.internet || self.relay.is_some() || self.serve_relay.is_some();
         match &self.participation {
             Participation::Solo => {
                 anyhow::bail!("observer cannot run in Solo mode; use Create(1) or Join(invite)")
             }
-            Participation::Create(size) => {
+            Participation::Create(size, setup) => {
+                self.plan.verify_invite(&setup.invite_key)?;
+                ensure!(
+                    setup.incarnation == self.plan.incarnation
+                        && setup.policy.digest()? == self.plan.policy_digest,
+                    "observer run setup mismatch"
+                );
                 check_size(*size)?;
                 ensure!(
                     self.bootstrap_from_observer.is_none(),
@@ -138,6 +148,7 @@ impl ObserverConfig {
                 );
             }
             Participation::Join(invite) => {
+                self.plan.verify_invite(&invite.key)?;
                 invite.validate_scope(allow_relay)?;
             }
         }
@@ -189,7 +200,7 @@ impl ObserverConfig {
             ensure!(
                 matches!(
                     self.participation,
-                    Participation::Create(1) | Participation::Join(_)
+                    Participation::Create(1, _) | Participation::Join(_)
                 ),
                 "persistent org_state_dir requires Create(1) or Join(invite)"
             );
@@ -307,10 +318,10 @@ impl ObserverConfig {
             }
             let pinned_observer = self.bootstrap_from_observer.as_ref().map(|b| b.peer);
             let net = match &self.participation {
-                Participation::Create(_) => {
+                Participation::Create(_,setup) => {
                     Transport::open_observer(
                         crate::net::StateOrigin::Create,
-                        None,
+                        Some(setup.invite()),
                         opts,
                         options.org_state_dir.as_deref(),
                         &forbidden,
@@ -402,7 +413,7 @@ impl ObserverConfig {
             };
 
             // Emit one reusable invite (via stage 0) after all subscriptions are live.
-            if matches!(self.participation, Participation::Create(_)) {
+            if matches!(self.participation, Participation::Create(..)) {
                 report(Progress::Invite {
                     ticket: joined[0].invite(),
                     peers: 1,
@@ -436,7 +447,7 @@ impl ObserverConfig {
                 .collect();
             let codec = WireCodec::ExpSplitZstd(identity.plan.inputs.wire_precision);
             let (mut coordinator, mut stage_changes) =
-                MultiStageCoordinator::new(pairs, owner.clone(), codec, identity.plan.limits)?;
+                MultiStageCoordinator::new(pairs, owner.clone(), codec, identity.plan.policy.limits)?;
             owner.set_controls(coordinator.controls()).await?;
 
             // Set up frozen checkpoint catalog + boundary serving if enabled.
@@ -959,7 +970,7 @@ impl ObserverConfig {
 
             // 2. Drain active follower rounds within grace, then EXPLICITLY abort and reap
             //    any stragglers BEFORE barrier + final save so zero model writers remain (P0.5)!
-            let grace = Duration::from_millis(identity.plan.limits.round_ms.min(30_000));
+            let grace = Duration::from_millis(identity.plan.policy.limits.round_ms.min(30_000));
             match timeout(grace, coordinator.drain(&report)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => epilogue_errs.push(format!("follower drain: {e:#}")),

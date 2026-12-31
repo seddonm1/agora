@@ -11,8 +11,6 @@ use std::{fs::File, io::Read, path::Path};
 pub const FAMILY: &str = "olmicro";
 /// Mathematical ABI version for OLMicro.
 pub const MATH_ABI: u32 = 1;
-/// Phase 1 legacy `RunDescriptorV2` training tag preserved for single-stage OLMicro runs.
-pub const LEGACY_V2_TAG: &[u8] = b"OLMicro-v1/fp32/AdamW-default/clip1";
 /// Vocabulary size including padding to a multiple of 128.
 pub const VOCAB: i64 = 100_352;
 /// End-of-document token in the published tokenizer.

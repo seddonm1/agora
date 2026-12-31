@@ -1,14 +1,15 @@
 //! Private bounded worker protocol and all-child supervisor.
 use super::{LocalRoleSpec, catalog::ModelId, output};
+use agora_server::core::server::custody::TrainerStart;
 use agora_server::{
     core::{
-        ObserverConfig, Participation, PipelineOptions, PipelineRole, Progress, RunPlanV1,
+        ObserverConfig, Participation, PipelineOptions, PipelineRole, Progress, RunPlan,
         TrainOptions, TrainingConfig, TrainingSafetyOptions,
         server::runtime::{Gate, LocalWorker, Startup, compute_local_cohort_digest},
     },
     models::spec::Digest,
     net::{
-        Invite, Transport,
+        Invite,
         protocol::{AveragingMode, GroupId, PeerId, RunId},
     },
 };
@@ -37,8 +38,8 @@ enum ParentMsg {
     Init {
         model: ModelId,
         cfg: Box<TrainingConfig>,
+        custody: Option<TrainerStart>,
         safety: Box<TrainingSafetyOptions>,
-        key: [u8; 32],
         index: usize,
         count: usize,
     },
@@ -46,8 +47,9 @@ enum ParentMsg {
         model: ModelId,
         role: LocalRoleSpec,
         cfg: Box<TrainingConfig>,
+        custody: Option<TrainerStart>,
         safety: Box<TrainingSafetyOptions>,
-        plan: Box<RunPlanV1>,
+        plan: Box<RunPlan>,
         microbatches: u16,
         max_inflight: u16,
         max_leases: u16,
@@ -114,19 +116,20 @@ fn send(msg: WorkerMsg) -> Result<()> {
 pub(super) async fn worker() -> Result<()> {
     let mut input = tokio::io::stdin();
     let first_msg: ParentMsg = read(&mut input).await?;
-    let (model, cfg, safety, key, index, count) = match first_msg {
+    let (model, cfg, custody, safety, index, count) = match first_msg {
         ParentMsg::Init {
             model,
             cfg,
+            custody,
             safety,
-            key,
             index,
             count,
-        } => (model, cfg, *safety, key, index, count),
+        } => (model, cfg, custody, *safety, index, count),
         ParentMsg::InitMixed {
             model,
             role,
             cfg,
+            custody,
             safety,
             plan,
             microbatches,
@@ -145,6 +148,7 @@ pub(super) async fn worker() -> Result<()> {
                 model,
                 role,
                 *cfg,
+                custody,
                 *safety,
                 *plan,
                 microbatches,
@@ -168,7 +172,7 @@ pub(super) async fn worker() -> Result<()> {
             && !cfg.internet
             && cfg.relay.is_none()
             && cfg.serve_relay.is_none()
-            && matches!(cfg.participation, Participation::Create(n) if n == count),
+            && matches!(cfg.participation, Participation::Create(n,_) if n == count),
         "invalid worker initialization"
     );
     model.validate(&cfg)?;
@@ -186,7 +190,8 @@ pub(super) async fn worker() -> Result<()> {
         }
     }
     let start = Instant::now();
-    let transport = Transport::bind_local_with_sentinel(key, cfg.sentinel).await?;
+    let plan = model.build_plan(&cfg)?;
+    let transport = cfg.bind_local_trainer(&plan, index, custody).await?;
     send(WorkerMsg::Bound(
         transport.address(),
         start.elapsed().as_millis() as u64,
@@ -337,13 +342,12 @@ pub(super) async fn launch(
     let mut readers = JoinSet::new();
     let (tx, mut rx) = mpsc::channel(2 * count);
     let mut phase = "bind";
-    // Independently derive expected `(run_id, pipeline_digest, layouts)` in the parent
-    // BEFORE accepting worker `Started` events (deferred until after `bind` so local bind
-    // fault tests fail during `local bind` as expected when data dir is empty).
+    // Keep a parent-side identity for checking each worker's independently compiled layouts.
     let mut expected_identity: Option<WorkerIdentity> = None;
 
     let result = async {
-        let key = iroh::SecretKey::generate().to_bytes();
+        let plan = model.build_plan(&cfg)?;
+        let starts = cfg.run_setup(None)?.provision(&plan, &cfg.out)?;
         for i in 0..count {
             let mut child = Command::new(env::current_exe()?)
                 .args(["train", "--worker"])
@@ -386,8 +390,8 @@ pub(super) async fn launch(
                 workers[i].write(&ParentMsg::Init {
                     model,
                     cfg: Box::new(cfg.clone()),
+                    custody:starts.get(i).cloned(),
                     safety: Box::new(safety.clone()),
-                    key,
                     index: i,
                     count,
                 }),
@@ -654,8 +658,9 @@ async fn run_mixed_worker(
     model: ModelId,
     role: LocalRoleSpec,
     mut cfg: TrainingConfig,
+    custody: Option<TrainerStart>,
     safety: TrainingSafetyOptions,
-    plan: RunPlanV1,
+    plan: RunPlan,
     microbatches: u16,
     max_inflight: u16,
     max_leases: u16,
@@ -674,9 +679,18 @@ async fn run_mixed_worker(
     let is_seed = join_ticket.is_none();
     let participation = match join_ticket {
         Some(t) => Participation::Join(Invite::parse(&t)?),
-        None => Participation::Create(1),
+        None => Participation::Create(1, Box::new(cfg.run_setup(None)?)),
     };
     cfg.participation = participation.clone();
+    // Full workers use index zero inside the owner. Give each process its own private path.
+    let parent = std::path::absolute(&cfg.out)?;
+    let root = parent.parent().context("missing local output parent")?;
+    std::fs::create_dir_all(root)?;
+    let dir = root
+        .canonicalize()?
+        .join(parent.file_name().context("missing output name")?)
+        .with_added_extension(format!("trainer-{_index}"));
+    let custody = custody.or(Some(TrainerStart::Init(dir)));
     let stop = CancellationToken::new();
     let attempt_gate = matches!(role, LocalRoleSpec::Stage(0))
         .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
@@ -749,7 +763,11 @@ async fn run_mixed_worker(
             model
                 .run_mixed_full_with_safety(
                     cfg,
-                    TrainOptions::default(),
+                    TrainOptions {
+                        custody,
+                        plan: Some(plan),
+                        ..Default::default()
+                    },
                     safety,
                     stop.clone(),
                     start_gate.expect("Full role always has start_gate"),
@@ -777,7 +795,10 @@ async fn run_mixed_worker(
             model
                 .run_pipeline_with_safety(
                     cfg,
-                    TrainOptions::default(),
+                    TrainOptions {
+                        custody,
+                        ..Default::default()
+                    },
                     opts,
                     safety,
                     stop.clone(),
@@ -806,7 +827,10 @@ async fn run_mixed_worker(
             model
                 .run_pipeline_with_safety(
                     cfg,
-                    TrainOptions::default(),
+                    TrainOptions {
+                        custody,
+                        ..Default::default()
+                    },
                     opts,
                     safety,
                     stop.clone(),
@@ -845,9 +869,7 @@ pub(super) async fn launch_mixed(
         cfg.leave_at.is_none(),
         "--local-roles does not support leave_at"
     );
-    let plan = model.build_plan(&cfg)?;
-    let (expected_run, expected_pipeline, layouts) = model.expected_identity(&cfg)?;
-    let stage_count = layouts.len() as u16;
+    let stage_count = model.stage_count(&cfg)?;
     ensure!(
         stage_count >= 2,
         "--local-roles requires at least 2 pipeline stages"
@@ -889,6 +911,14 @@ pub(super) async fn launch_mixed(
             }
         }
     }
+    let plan = model.build_plan(&cfg)?;
+    let (expected_run, expected_pipeline, layouts) = model.expected_identity(&cfg)?;
+    ensure!(
+        layouts.len() as u16 == stage_count,
+        "compiled layout count {} != stage count {stage_count}",
+        layouts.len()
+    );
+    let starts = cfg.run_setup(None)?.provision(&plan, &cfg.out)?;
 
     // Order startup: prefer all-stage roles (Observer -> Full -> Fallback) as seed so every
     // stage 0..S gossip topic is immediately hosted by the seed, followed by Stage(k>0) workers
@@ -1435,6 +1465,7 @@ pub(super) async fn launch_mixed(
             model,
             role: roles[seed_idx],
             cfg: Box::new(seed_cfg),
+            custody:starts.get(seed_idx).cloned(),
             safety: Box::new(safety.clone()),
             plan: Box::new(plan.clone()),
             microbatches: pipeline.microbatches,
@@ -1492,6 +1523,7 @@ pub(super) async fn launch_mixed(
                 model,
                 role: roles[idx],
                 cfg: Box::new(w_cfg),
+                custody:starts.get(idx).cloned(),
                 safety: Box::new(safety.clone()),
                 plan: Box::new(plan.clone()),
                 microbatches: pipeline.microbatches,

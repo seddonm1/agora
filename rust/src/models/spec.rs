@@ -110,6 +110,7 @@ pub enum LoadScope {
 
 /// How a model's sequential blocks are partitioned across pipeline stages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Split {
     /// Evenly distribute blocks across `stages` contiguous stages (`>= 1`).
     Balanced {
@@ -177,7 +178,7 @@ pub struct ModelMetadata {
 }
 
 impl ModelMetadata {
-    /// Canonical BLAKE3 model digest `D` bound into `RunDescriptorV3` and stage checkpoints.
+    /// Canonical BLAKE3 model digest `D` bound into `RunDescriptor` and stage checkpoints.
     pub fn digest(&self) -> Digest {
         let mut h = blake3::Hasher::new();
         h.update(b"agora-model-v1");
@@ -431,14 +432,6 @@ pub trait ModelSpec: PipelineSpec + Send + Sync + Sized + 'static {
         prefix: &str,
     ) -> Result<PathBuf> {
         checkpoint::save_atomic(self, pipeline, scope, stores, dir, prefix)
-    }
-
-    /// Optional Phase 1 `RunDescriptorV2` legacy training tag for backward compatibility.
-    ///
-    /// Returns `None` for multi-stage plans and newly added model families, which
-    /// use `RunDescriptorV3`.
-    fn legacy_v2_tag(&self, _pipeline: &Pipeline) -> Option<&'static [u8]> {
-        None
     }
 
     /// Helper for loading a verified tokenizer JSON file directly from disk.

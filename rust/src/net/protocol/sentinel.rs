@@ -38,6 +38,7 @@ pub enum SentinelMode {
 
 /// Tuning parameters for [`SentinelGate`] and [`BanTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SentinelConfig {
     /// Whether SENTINEL is off, monitoring only, or actively enforcing.
     pub mode: SentinelMode,
@@ -62,7 +63,7 @@ pub struct SentinelConfig {
     /// Anomalous rounds from one peer in the same direction before broadcasting an accusation.
     pub strikes_to_accuse: u32,
     /// Number of distinct accusing peers required to ban a client (`0` disables bans).
-    pub ban_quorum: usize,
+    pub ban_quorum: u16,
 }
 
 impl Default for SentinelConfig {
@@ -134,7 +135,7 @@ impl SentinelConfig {
             "sentinel strikes_to_accuse must be >= 1"
         );
         ensure!(
-            self.ban_quorum <= MAX_PEERS,
+            usize::from(self.ban_quorum) <= MAX_PEERS,
             "sentinel ban_quorum must be <= {MAX_PEERS}"
         );
         Ok(())

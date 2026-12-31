@@ -1,13 +1,14 @@
 # Rust Agora TODO & Research Backlog
 
-## 0. Earned Trust, GossipSub v1.1 Peer Scoring & BitTorrent SPARTA Resilience (`agora/sparta/3`) 🚧 In Progress
-- **Design:** [ADR 012](arch/012-earned-trust-reputation-and-resilience.md) (reviewed by Astra Max & Carbon, all 46 review findings reconciled; long-term economic settlement deferred to ADR 013).
+## 0. Earned Trust, GossipSub v1.1 Peer Scoring & BitTorrent SPARTA Resilience 🚧 In Progress
+- **Design:** [ADR 012](arch/012-earned-trust-reputation-and-resilience.md) (reviewed by Astra Max & Carbon, all 46 review findings reconciled; single canonical protocol upgraded in place with no parallel legacy versions; long-term economic settlement deferred to ADR 013).
 - **Waves:**
-  - **Wave 1:** Pure Sans-I/O GossipSub v1.1 local peer scoring & BitTorrent choking (`PeerScoreTable`), structural chunk-share caps, distinct `SlotIndex`/`GlobalChunkIndex` + keyed `BLAKE3` permutation, baseline-only `SentinelGate` calibration, and newcomer aggregation weight capping.
-  - **Wave 2:** Canonical 326-byte SIMD `BLAKE3` + Ed25519 `ChunkCommitment v1`, single per-round `SnapshotMerkleRoot`, and permanent `Proof3` equivocation revocations.
-  - **Wave 3:** Long-lived overlapping `AuthorityView` grants, modulo-ring single-namespace `iroh-docs` `/3` families, and ACI-verified bounded `ReputationWindow` / `WorkLedgerV3`.
-  - **Wave 4:** Parallel multi-chunk Probationary trials, reusable witness corroboration, qualified voting, and diagnostic `r = 2` audits.
-  - **Wave 5:** Executable Endgame backup failover state machine, `2-of-3` anchor resilience, Observer `WaitFinalized` integration, and full `/3` DST + live loopback matrix.
+  - **Wave 1 (Done — `6d38064`, `e2bbdba`):** Pure Sans-I/O GossipSub v1.1 local peer scoring & BitTorrent choking (`PeerScoreTable`), phased unified election (`ElectionAttemptV3`), structural equal allocation & `GroupPlanV3`, distinct `SlotIndex`/`GlobalChunkIndex` + keyed `BLAKE3` permutation, settlement-bound baseline-only `SentinelGate` calibration, `ScreenedAccumulatorV3` 25% newcomer cap, and scored Partial pipeline routing (all 26 Astra Max review findings remediated).
+  - **Wave 0 (Done):** In-place upgrade of single canonical `RunPlan` + `RunDescriptor` (binding `org`, `incarnation`, `alpn = agora/sparta/3`, `policy_digest`), operator/trainer persistent custody dirs & `writer_generation` crash fencing (`core/server/custody.rs`), pure Sans-I/O `ScoreClock` + `AuthorityView`/`Checkpoint`/`AuthorityStore` (`net/protocol/authority.rs`), and removal of legacy `agora/sparta/2` & temporary scoring toggle.
+  - **Wave 2 (Next):** Canonical 326-byte SIMD `BLAKE3` + Ed25519 `ChunkCommitment v1`, single per-round `SnapshotMerkleRoot`, durable `fsync` signing journal, and permanent `Proof3` equivocation revocations.
+  - **Wave 3:** Single-namespace 2-bank `iroh-docs` families (`<= 73,730` rows), pre-insert admission hook, ACI projection, signed heads, GC & crash/restart repair.
+  - **Wave 4:** Parallel multi-chunk Probationary trials, reusable witness corroboration, deterministic numerical verification, `ReputationWindow` promotion, and qualified voting.
+  - **Wave 5:** Full in-place transport integration (replacing old matchmaking/collection/accumulator paths), Standby routes, Endgame backup failover state machine, `DelayedCorrection`/`finish3`, Observer `WaitFinalized`, `HealingFloor3`, and full DST + live loopback matrix.
 
 ## 1. Gradient Spikes, Data Provenance & CRDT Coordination ✅ Done
 - **Reference:** [Scaling Marin's Open LLM Pre-Training — Closing Q&A](https://openathena.ai/blog/scaling-marins-open-llm-pre-training/#closing-qa)

@@ -1052,7 +1052,30 @@ impl Transport {
         Ok(())
     }
 
-    async fn bind(opts: TransportOptions, invite: Invite) -> Result<Self> {
+    pub(crate) async fn bind(opts: TransportOptions, invite: Invite) -> Result<Self> {
+        Self::bind_with_signer(opts, invite, None).await
+    }
+
+    /// Binds endpoint and document author to the exclusive trainer key. The dispatcher
+    /// retains the lock until every outstanding SPARTA reservation is gone.
+    pub(crate) async fn bind_trainer(
+        opts: TransportOptions,
+        invite: Invite,
+        mut signer: crate::core::server::custody::TrainerCustodyDir,
+    ) -> Result<Self> {
+        ensure!(
+            signer.binding().org == crate::core::server::descriptor::organization(&invite.key),
+            "wrong signer namespace"
+        );
+        signer.mark_ownership_started()?;
+        Self::bind_with_signer(opts, invite, Some(signer)).await
+    }
+
+    async fn bind_with_signer(
+        opts: TransportOptions,
+        invite: Invite,
+        signer: Option<crate::core::server::custody::TrainerCustodyDir>,
+    ) -> Result<Self> {
         let TransportOptions {
             internet,
             relay,
@@ -1089,6 +1112,9 @@ impl Transport {
         if let Some(url) = effective_relay {
             builder = builder.relay_mode(RelayMode::custom([url]));
         }
+        if let Some(custody) = &signer {
+            builder = builder.secret_key(custody.endpoint_key());
+        }
         let lookup = MemoryLookup::from_endpoint_info(invite.seeds.clone());
         let config = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(256 * 1024))
@@ -1120,7 +1146,9 @@ impl Transport {
             .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
             .await?;
         budget::verify_workspace()?;
-        let dispatcher = Arc::new(SpartaDispatcher::default());
+        let mut dispatcher = SpartaDispatcher::default();
+        dispatcher.custody = signer.map(|s| Arc::new(Mutex::new(s)));
+        let dispatcher = Arc::new(dispatcher);
         let inbound_conns = Arc::new(Mutex::new(HashMap::new()));
         let boundary_conns = Arc::new(Mutex::new(HashMap::new()));
         let boundary_service = Arc::new(Mutex::new(None));
@@ -1187,7 +1215,10 @@ impl Transport {
             u64::from_le_bytes(iroh::SecretKey::generate().to_bytes()[..8].try_into()?);
         let seeds = Mutex::new(invite.seeds.iter().map(|a| (a.id, a.clone())).collect());
         let local_id = *router.endpoint().id().as_bytes();
-        let org = Mutex::new(OrgState::new(local_id, sentinel_cfg.ban_quorum));
+        let org = Mutex::new(OrgState::new(
+            local_id,
+            usize::from(sentinel_cfg.ban_quorum),
+        ));
         let (org_writes_tx, org_writes_rx) = mpsc::channel(512);
         let (org_sync_tx, org_sync_rx) = watch::channel(0u64);
         let (dir_tx, _) = watch::channel(0u64);
@@ -1303,7 +1334,9 @@ impl Transport {
     ) -> Result<Self> {
         let Some(dir) = state_dir else {
             return match origin {
-                org_store::StateOrigin::Create => Self::create_with_options(opts).await,
+                org_store::StateOrigin::Create => {
+                    Self::bind(opts, join_invite.context("missing plan namespace")?).await
+                }
                 org_store::StateOrigin::Join => {
                     let invite =
                         join_invite.context("Join participation requires an invite ticket")?;
@@ -1480,6 +1513,7 @@ impl Transport {
             (org_store::StateOrigin::Join, None) => {
                 anyhow::bail!("Join origin requires an operator-supplied invite");
             }
+            (org_store::StateOrigin::Create, Some(inv)) if inv.seeds.is_empty() => Vec::new(),
             (org_store::StateOrigin::Create, Some(_)) => {
                 anyhow::bail!("Create origin cannot supply a join invite");
             }
@@ -1768,7 +1802,7 @@ impl Transport {
 
             let incarnation =
                 u64::from_le_bytes(SecretKey::generate().to_bytes()[..8].try_into()?);
-            let mut org_state = OrgState::new(local_id, sentinel_cfg.ban_quorum);
+            let mut org_state = OrgState::new(local_id, usize::from(sentinel_cfg.ban_quorum));
             org_state.pinned_observer = pinned_observer;
             org_state.observers.set_pinned_peer(pinned_observer);
             let mut caches = org_doc::OrgDriverCaches::new(local_id, incarnation);
@@ -2891,6 +2925,13 @@ impl Transport {
             .get(&stage)
             .copied()
             .unwrap_or_default();
+        if let Some(custody) = &self.inner.dispatcher.custody {
+            let guard = custody.lock().unwrap();
+            ensure!(guard.binding().run_id == run_id, "wrong signer run");
+            if let Some(s) = guard.selector_floor(stage_id) {
+                initial.closed_round = initial.closed_round.max(s.round);
+            }
+        }
         initial.stage_round = initial.stage_round.max(applied);
         initial.closed_round = initial
             .closed_round
@@ -2942,7 +2983,7 @@ impl Transport {
                         }
                         let seeds: Vec<_> = inner.stage_seed_ids(stage).into_iter().collect();
                         let result = async {
-                            let topic = inner.gossip.subscribe(inner.invite.stage_topic(stage_id), seeds).await?;
+                            let topic = inner.gossip.subscribe(inner.invite.stage_topic(run_id,stage_id), seeds).await?;
                             health_tx.send_replace(StageHealth::Live);
                             rev_task.send_modify(|v| *v = v.wrapping_add(1));
                             gossip::announce(&inner, topic, stage, generation, &mut local, &tx, &rev_task).await

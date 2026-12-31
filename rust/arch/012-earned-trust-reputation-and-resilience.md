@@ -1,6 +1,6 @@
 # ADR 012 — Earned trust and operational resilience for SPARTA
 
-**Proposed for review · 2026-12-29 · SPARTA `agora/sparta/3` only**
+**Accepted · Single canonical SPARTA protocol (updated in place; pre-release, no parallel legacy versions)**
 
 This decision changes matchmaking and reduction in
 [ADR 001](001-consensus-free-sparta.md), trust and voting in
@@ -96,56 +96,56 @@ separate from floating-point diagnostics. Use an explicit dependency for
 strict Ed25519 verification if the endpoint API cannot provide it. Never
 rely on a transitive `ed25519-dalek` or implicit serialization of `Evidence`.
 
-## 3. Compatibility, identifiers and identity ownership
+## 3. Identifiers, plan schema and identity ownership
 
-### 3.1 Clean cutover
+### 3.1 Single canonical protocol (in-place upgrade)
 
-Keep `crate::net::SPARTA_ALPN = b"agora/sparta/2"`, the exact
-[RunDescriptorV2 and RunDescriptorV3 algorithms](../src/core/server/descriptor.rs),
-`RunPlanV1`, legacy codecs, domain strings and fixtures byte-for-byte.
-Both hash the existing ALPN. Introduce `SPARTA_ALPN_V3 = b"agora/sparta/3"`,
-`ExchangeFlow::VerifiedV3`, a separate strict `RunPlanV2` decoder (1 MiB
-maximum, reject unknown fields), and `RunDescriptorV4`. Explicitly select
-the plan version before parsing. Recompute the digest on every participant.
+Because Agora has not shipped, do **not** maintain parallel legacy versions
+(`RunPlanV1`/`RunPlanV2`, `RunDescriptorV2`/`V3`/`V4`, dual `agora/sparta/2`
+and `agora/sparta/3` wire flows, or legacy fallback codecs). Evolve the single
+canonical [`RunDescriptor`](../src/core/server/descriptor.rs), `RunPlan`
+(strict JSON decoder: 1 MiB maximum, reject unknown fields), and
+`crate::net::SPARTA_ALPN` **in place**, updating existing test fixtures directly
+as each wave lands. Recompute the run digest on every participant.
 
-For new domains `H(tag, bytes) = BLAKE3-256(ASCII(tag) || 00 || bytes)`. Use
+For protocol domains `H(tag, bytes) = BLAKE3-256(ASCII(tag) || 00 || bytes)`. Use
 the SIMD-capable [blake3 dependency](../Cargo.toml) for canonical tensors too.
-Preserve existing digests, including `initial_weights_sha256`, and use Iroh's
-native blob hash for content addressing. Unless a layout says otherwise, use
-unsigned little-endian fixed-width integers, raw fixed arrays, one-byte enum
-tags, `0/1` presence tags for options, and a `u32` count before each list or
-variable byte string. Concatenate fields in stated order. Sort maps by raw key
-bytes, reject duplicates, unknown tags, nonminimal forms, trailing data,
-overflow and excessive counts before allocating. No native struct layout, JSON
-text, floats or map iteration order in new signed encodings. Encode any
-required floating configuration as validated finite IEEE bits. Ed25519 signs
-the indicated bytes directly. Verify strictly against the specified 32-byte
-public key. Signatures are 64 bytes.
+Preserve `initial_weights_sha256` and use Iroh's native blob hash for content
+addressing. Unless a layout says otherwise, use unsigned little-endian
+fixed-width integers, raw fixed arrays, one-byte enum tags, `0/1` presence tags
+for options, and a `u32` count before each list or variable byte string.
+Concatenate fields in stated order. Sort maps by raw key bytes, reject
+duplicates, unknown tags, nonminimal forms, trailing data, overflow and
+excessive counts before allocating. No native struct layout, JSON text, floats
+or map iteration order in signed encodings. Encode any required floating
+configuration as validated finite IEEE bits. Ed25519 signs the indicated bytes
+directly. Verify strictly against the specified 32-byte public key. Signatures
+are 64 bytes.
 
 ```
 layouts = stage_count:u16 || concat(i:u16 || layout[i][32] for i in 0..stage_count)
 org     = *derive_namespace_secret(invite.key).id().as_bytes()
 alpn    = le32(14) || ASCII("agora/sparta/3")
-run_id  = H("agora-run-v4", legacy_digest || model_digest || pipeline_digest ||
+run_id  = H("agora-run-v4", inputs_digest || model_digest || pipeline_digest ||
             layouts || org || incarnation || alpn || policy_digest)
 ```
 
 Use the [existing namespace derivation](../src/net/transport/org_store.rs)
 including the exact `blake3::derive_key("agora-v4 org-doc-namespace", invite_key)`
 and the public namespace ID, never the secret, invite string or its hash.
-Export this 32-byte ID in the trusted plan. A participant with an invite
+Export this 32-byte ID in the trusted `RunPlan`. A participant with an invite
 must recompute and compare. Use a fresh invite and independent 32-byte
 incarnation nonce per run. Require `1..=16` stages, ascending contiguous
 zero-based indices, exactly `2+34*stage_count` bytes, no second length.
-Recompute `pipeline.stage_layouts(inputs.partition_seed)` even on the
-single-stage legacy path. The first three digests are the 32-byte results
-of `digest_from_inputs`, `ModelMetadata::digest` and `Pipeline::digest`.
-RunPlanV2 carries the corresponding V1 inputs, split, digests and limits,
-version 2, new run ID, org, incarnation and policy. Use lower-case hex
+Always recompute `pipeline.stage_layouts(inputs.partition_seed)` (including for
+single-stage runs). The first three digests are the 32-byte results of
+`digest_from_inputs`, `ModelMetadata::digest` and `Pipeline::digest`.
+`RunPlan` carries the run inputs, split, digests, limits, `run_id`, `org`,
+`incarnation` and policy directly in one canonical schema. Use lower-case hex
 for all 32-byte values in plan JSON.
 
-V4 framing fixture with opaque digest inputs. Take invite key bytes
-`00,01,...,1f`. Use 32 repetitions of hex `01,02,03` for the first
+Canonical `run_id` framing fixture with opaque digest inputs. Take invite key
+bytes `00,01,...,1f`. Use 32 repetitions of hex `01,02,03` for the first
 three digests, `04,05` for the two layout digests in order and `06,07`
 for incarnation and policy digest. The layout block occupies 70 bytes.
 
@@ -172,17 +172,16 @@ quarantine_quorum:u8
 Small appends its counted pair of sorted pins after each seed list.
 Require one or both pins in the seed list. Bind the experimental cohort
 as its seed list. Validate the [SENTINEL fields](../src/net/protocol/sentinel.rs)
-and standard `RoundLimits::new` exactly as for V1 (`1,000..=86,400,000`
-ms). Version 1 fixes the remaining constants and algorithms in §§4–13.
-Changing any requires a new policy version. Local budgets, observations,
+and standard `RoundLimits::new` (`1,000..=86,400,000` ms). Policy encoding fixes
+the remaining constants and algorithms in §§4–13. Local budgets, observations,
 opt-ins and changing views stay outside the digest.
-Bind the new run into progress topics, contacts, pipeline, boundary, bootstrap
+Bind `run_id` into progress topics, contacts, pipeline, boundary, bootstrap
 and checkpoint checks. Pipeline and boundary retain their own ALPNs.
-A `/3` reset, missing feature or incompatible plan closes that attempt.
-Never invoke the [legacy join fallback](../src/net/transport/streams.rs).
-Use separate endpoints and document roots for concurrent legacy runs.
-Do not import old receipt, accusation, quarantine or directory state as `/3`
-authority. Provision any initial exclusions explicitly at genesis.
+An incompatible plan, ALPN mismatch, or policy change closes the attempt before
+admission. Remove the old unverified join fallback in
+[streams.rs](../src/net/transport/streams.rs) rather than carrying parallel
+flows. Do not import old unverified receipt, accusation, quarantine or directory
+state as authority. Provision any initial exclusions explicitly at genesis.
 
 ### 3.2 Stable trainers and crash fencing
 
@@ -1131,9 +1130,9 @@ fair service and two matching trials are necessary.
 
 ## 10. Qualified voting
 
-Version `BanVote3` and `QuarantineVote3` independently of the legacy
-[BanTable](../src/net/protocol/sentinel.rs) and
-[81-byte quarantine payload](../src/net/protocol/quarantine.rs). Each signs the
+Replace the pre-ADR-012 [BanTable](../src/net/protocol/sentinel.rs) and
+[81-byte quarantine payload](../src/net/protocol/quarantine.rs) in place with
+signed `BanVote` and `QuarantineVote` records (no parallel legacy vote codecs). Each signs the
 tagged hash (`ban-vote3` or `quarantine-vote3`) of version 1, `org, run_id, e,
 V, stage, voter, publication_slot:u8`, subject and a tagged incident. Verify
 the document author, slot, signature, source stage membership and incident
@@ -1854,19 +1853,21 @@ accusation from a recovering model.
 
 ## 14. Implementation and acceptance gates
 
-Each wave is a prerequisite for enabling the next. Keep `/3` disabled for
-production until all gates pass. The following tests are release requirements
-for the future `/3` implementation. The last column uses the original review's
-numbering. The additional gates below use Carbon's numbering.
+Because Agora is pre-release, waves upgrade the single canonical `RunPlan`,
+`RunDescriptor`, SPARTA protocol, pipeline routing, and `iroh-docs` store
+**in place** — removing superseded pre-release codepaths and updating test
+fixtures directly rather than maintaining parallel versioned paths. The
+following tests are release requirements. The last column uses the original
+review's numbering. The additional gates below use Carbon's numbering.
 
-| Wave | Deliverable | Exit gate |
-|---:|---|---|
-| 0 | Threat model, operator and trainer custody, `RunPlanV2`, V4, clocks, seals, modes and withdrawal | Legacy fixtures identical, no downgrade, fork and stale-writer fencing, explicit degraded behavior |
-| 1 | Pure local score, unified election, integer allocation, permutation, weighted admission and Partial routing | Different local scores cannot invalidate a structurally valid agreement. Coefficient and coordinate properties hold |
-| 2 | Canonical contributions and results, signing journal, independent proof verifier and durable local veto | Golden signatures, encoding parity and role separation. No unsafe second signature |
-| 3 | Versioned families, normalized projection, pre-insert admission, single namespace, signed snapshots and permanent vetoes | Live, restarted and late joiners install equivalent sealed state under reordered deliveries and crashes |
-| 4 | Witness selection, stage reputation, qualified voting and diagnostic trials | Honest promotion under §9 assumptions across all supported sizes. No irreversible audit verdict |
-| 5 | Standby routes, Endgame, selection, owner, Observer and recovery integration | Deadline and budget safety, one terminal lease outcome, no stale publication and full recovery provenance |
+| Wave | Deliverable | Exit gate | Status |
+|---:|---|---|---|
+| 1 | Pure local score, unified election, integer allocation, permutation, weighted admission and Partial routing | Different local scores cannot invalidate a structurally valid agreement. Coefficient and coordinate properties hold | **Done** (`6d38064`, `e2bbdba`) |
+| 0 | Threat model, operator and trainer custody, single canonical `RunPlan` + `RunDescriptor` (in-place upgrade), clocks, seals, modes and withdrawal; remove temporary legacy score toggle | Canonical framing golden matches, unknown plan fields and mismatched policies/ALPNs rejected before admission, fork and stale-writer fencing, explicit degraded behavior | Next |
+| 2 | Canonical contributions and results, signing journal, independent proof verifier and durable local veto | Golden signatures, encoding parity and role separation. No unsafe second signature | Pending |
+| 3 | Single-namespace 2-bank `iroh-docs` families, normalized ACI projection, pre-insert admission, signed snapshots and permanent vetoes | Live, restarted and late joiners install equivalent sealed state under reordered deliveries and crashes | Pending |
+| 4 | Witness selection, stage reputation, qualified voting and diagnostic trials | Honest promotion under §9 assumptions across all supported sizes. No irreversible audit verdict | Pending |
+| 5 | Standby routes, Endgame, selection, owner, Observer and recovery integration (replacing old matchmaking/collection/accumulator paths in place) | Deadline and budget safety, one terminal lease outcome, no stale publication and full recovery provenance | Pending |
 
 ### Adversarial verification matrix
 
@@ -1876,7 +1877,7 @@ Fault injection must exercise both success and refusal paths.
 
 | Wave / harness | Scenario | Required observation | Review findings |
 |---|---|---|---|
-| 0 · fixtures and loopback | Legacy V2/V3 plans, `/2` reset, unknown V2-plan fields, mixed ALPNs and policy changes | Old byte digests preserved, incompatible new runs rejected before admission | P1-10 |
+| 0 · fixtures and loopback | Canonical `RunPlan` + `RunDescriptor` framing golden, unknown plan fields, ALPN mismatch and policy changes | Golden digest matches, incompatible plans/policies/ALPNs rejected before admission | P1-10 |
 | 0 · schema | Inspect plan, checkpoint and diagnostic surfaces for lifetime, service and scarcity balances | No billing fields, settlement prefixes or economic claims. Preserve the distinction between stage work and unique driver throughput | P0-14, P1-09 |
 | 0 · persistent | Clone writer, restart between reserve, sign, journal flush and send, rotate key | Single writer, identical replay or refusal, no selector reuse or inherited authority | P1-10 |
 | 0 · DST | Zero, one, two and three anchors, one trainer plus Observer, seed departure, all earned peers decay | Only declared modes start. No circular witnesses or fallback after establishment | P0-04 |
@@ -1919,7 +1920,7 @@ Fault injection must exercise both success and refusal paths.
 | P1-5 | Simultaneous 256-way traffic, eight audits, detached standby, delayed Backup and multi-block Follow. Check per-class permits, all lane peaks, wakeups and cleanup. |
 | P1-6 | Corrupt journal, ephemeral disk replacement, swapped layouts and wrong namespace. Never sign twice or resume a partial image on genesis weights. |
 | P2-1 | Overfill a row with ineligible and eligible voters, lose quorum after sealing, exhaust shared disk. Enforce the 32-key cap, local precedence and durable exclusions. |
-| P2-2 | Compare BLAKE3 and Ed25519 fixtures on raw, compressed and follower paths. Preserve legacy descriptor and checkpoint hashes. |
+| P2-2 | Compare BLAKE3 and Ed25519 fixtures on raw, compressed and follower paths. Preserve canonical run descriptor and checkpoint hashes. |
 
 Report bounded counters for view lag and forks, refused elections,
 local score classes, omitted evidence, trial queue age, cap hits, backup

@@ -3,7 +3,7 @@
 //! - [`Transport`] owns the process-wide Iroh endpoint, router, gossip engine,
 //!   and shared `MemoryLookup`.
 //! - [`StageSession`] drives per-stage `StageProgress` gossip, ephemeral 1-round
-//!   matchmaking, and fault-tolerant chunked AllReduce over `agora/sparta/2`.
+//!   matchmaking, and fault-tolerant chunked AllReduce over `agora/sparta/3`.
 //! - [`protocol`] exposes the pure Sans-I/O state machines for virtual-clock testing.
 //! - [`io`] defines the transport-agnostic [`io::PeerNet`], [`io::SendHalf`], and
 //!   [`io::RecvHalf`] traits shared by Iroh and [`sim`].
@@ -31,10 +31,16 @@ pub use transport::{
 };
 pub(crate) use transport::{
     FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall,
-    org_store::{StateOrigin, validate_state_dir_path as transport_validate_state_dir},
+    org_store::{
+        StateOrigin, derive_namespace_secret,
+        validate_state_dir_path as transport_validate_state_dir,
+    },
     pipeline as transport_pipeline, transport_backoff_sleep, transport_boundary_build,
     transport_fetch_error_kind,
 };
 
 #[cfg(feature = "test-hooks")]
 pub use transport::test_hooks;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use transport::org_store::unix_impl::signer_files;

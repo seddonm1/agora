@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     bootstrap::InstallFence,
-    descriptor::{RunIdentity, RunInputs, RunPlanV1, build_run_identity, verify_plan},
+    descriptor::{RunIdentity, RunInputs, RunPlan, build_run_identity, verify_plan},
     observer::ObserverConfig,
     recovery::{RecoveryAction, RecoveryConfig, RecoveryController, WorkerHealth},
     runtime::{Participation, TrainingConfig},
@@ -457,7 +457,7 @@ pub(crate) struct PreparedPartial {
 pub(crate) struct PartialStartConfig {
     pub training: TrainingConfig,
     pub stage_id: StageId,
-    pub plan: Option<RunPlanV1>,
+    pub plan: Option<RunPlan>,
     pub pristine_bootstrap: bool,
     pub worker_limits: WorkerLimits,
     pub safety: TrainingSafetyOptions,
@@ -1226,7 +1226,7 @@ impl<M: ModelSpec> OwnerState<M> {
         model: M,
         c: &TrainingConfig,
         index: usize,
-        plan: Option<RunPlanV1>,
+        plan: Option<RunPlan>,
         fallback_cfg: Option<(u64, WorkerLimits)>,
         safety: &TrainingSafetyOptions,
         health_tx: watch::Sender<Option<String>>,
@@ -1264,9 +1264,9 @@ impl<M: ModelSpec> OwnerState<M> {
             RunInputs::from_training(c)?,
             *corpus.id.as_bytes(),
             initial_sha,
-            c.timeout,
+            &c.run_setup(plan.as_ref())?,
         )?);
-        // P0-1: Verify any imported RunPlanV1 against locally built identity before binding!
+        // P0-1: Verify any imported RunPlan against locally built identity before binding!
         if let Some(imported) = plan {
             let verified_plan = verify_plan(&model, imported)?;
             ensure!(
@@ -1277,7 +1277,7 @@ impl<M: ModelSpec> OwnerState<M> {
                         == verified_plan.plan.initial_weights_sha256
                     && identity.plan.inputs == verified_plan.plan.inputs
                     && identity.layouts == verified_plan.layouts
-                    && identity.plan.limits == verified_plan.plan.limits,
+                    && identity.plan.policy.limits == verified_plan.plan.policy.limits,
                 "local Full/fallback trainer configuration disagrees with imported --run-plan"
             );
         }
@@ -1416,11 +1416,12 @@ impl<M: ModelSpec> OwnerState<M> {
         if cfg.pristine_bootstrap {
             ensure!(
                 cfg.plan.is_some(),
-                "partial startup bootstrap from observer requires a verified RunPlanV1"
+                "partial startup bootstrap from observer requires a verified RunPlan"
             );
         }
 
         let (identity, corpus, inspect_ms) = if let Some(plan) = cfg.plan.clone() {
+            c.run_setup(Some(&plan))?;
             let identity = Arc::new(verify_plan(&model, plan)?);
             let s = identity.pipeline.stage_count();
             ensure!(s >= 2, "partial trainer requires stage_count >= 2");
@@ -1437,7 +1438,7 @@ impl<M: ModelSpec> OwnerState<M> {
             );
             let expected_limits = crate::net::protocol::matchmaking::RoundLimits::new(c.timeout)?;
             ensure!(
-                expected_limits == identity.plan.limits,
+                expected_limits == identity.plan.policy.limits,
                 "configured timeout/limits disagree with verified run plan"
             );
             let expected_inputs = RunInputs::from_training(c)?;
@@ -1476,7 +1477,7 @@ impl<M: ModelSpec> OwnerState<M> {
                 RunInputs::from_training(c)?,
                 *corpus.id.as_bytes(),
                 initial_sha,
-                c.timeout,
+                &c.run_setup(None)?,
             )?);
             ensure!(
                 identity.pipeline.stage_count() >= 2,
@@ -5703,7 +5704,7 @@ impl ModelOwner {
         model: M,
         config: TrainingConfig,
         index: usize,
-        plan: Option<RunPlanV1>,
+        plan: Option<RunPlan>,
         fallback_cfg: Option<(u64, WorkerLimits)>,
         safety: TrainingSafetyOptions,
     ) -> Result<(TrainerOwner, PreparedTrainer, std::thread::JoinHandle<()>)> {

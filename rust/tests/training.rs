@@ -399,12 +399,12 @@ fn retirement_drains_before_report() -> Result<()> {
     Ok(())
 }
 
-/// Fast CI multi-stage (`pipeline_stages: 2`) local pair test using `ToyCausalLm`
-/// (zero 275M weight download required) plus offline `agora-server plan` verification.
+/// Scenario: Generate an offline plan and train a local two-stage Toy pair.
+/// Guarantees: The plan verifies and both stages participate in local exchanges.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn toy_two_stage_local_pair_and_offline_plan() -> Result<()> {
-    use agora_server::{core::RunPlanV1, models::toy::ToyCausalLm};
+    use agora_server::{core::RunPlan, models::toy::ToyCausalLm};
 
     let dir = tempfile::tempdir()?;
     let model_dir = dir.path().join("toy-model");
@@ -451,7 +451,7 @@ fn toy_two_stage_local_pair_and_offline_plan() -> Result<()> {
         ),
     )?;
 
-    // 1. Offline `agora-server plan` generates a valid RunPlanV1 without networking.
+    // 1. Offline `agora-server plan` generates a valid RunPlan without networking.
     let plan_out = watchdog::run(
         Command::new(BINARY)
             .args(["plan", "--config"])
@@ -467,7 +467,7 @@ fn toy_two_stage_local_pair_and_offline_plan() -> Result<()> {
         "plan failed: {}",
         String::from_utf8_lossy(&plan_out.stderr)
     );
-    let plan = RunPlanV1::from_json_bytes(&fs::read(&plan_path)?)?;
+    let plan = RunPlan::from_json_bytes(&fs::read(&plan_path)?)?;
     assert_eq!(plan.split, Split::Balanced { stages: 2 });
     let verified = agora_server::core::server::descriptor::verify_plan(&toy, plan)?;
     assert_eq!(verified.pipeline.stage_count(), 2);
@@ -611,7 +611,10 @@ fn toy_mixed_partial_local() -> Result<()> {
     Ok(())
 }
 
-/// Phase 3 CLI validation negative tests (conflicting role flags, uncovered stage, Solo + stage).
+/// Scenario: Invoke `agora-server train` with conflicting role flags, an uncovered pipeline stage,
+/// Solo + stage selectors, or mismatched `--local-roles` counts.
+/// Guarantees: Each invalid CLI invocation fails with the expected validation error and does not
+/// provision operator or trainer custody directories on disk.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn partial_cli_validation_failures() -> Result<()> {
@@ -619,11 +622,13 @@ fn partial_cli_validation_failures() -> Result<()> {
     let model_dir = dir.path().join("toy-model");
     let (_toy, _assets) = agora_server::models::toy::ToyCausalLm::create_fixture(&model_dir)?;
     let cfg = dir.path().join("two.json");
+    let out = dir.path().join("rejected-out");
     fs::write(
         &cfg,
         format!(
-            r#"{{"model":"toy","model_dir":"{}","pipeline_stages":2,"steps":2,"sync_every":1,"batch":2,"context":4,"device":"cpu"}}"#,
-            model_dir.display()
+            r#"{{"model":"toy","model_dir":"{}","out":"{}","pipeline_stages":2,"steps":2,"sync_every":1,"batch":2,"context":4,"device":"cpu"}}"#,
+            model_dir.display(),
+            out.display(),
         ),
     )?;
     let bad_invocations: &[(&[&str], &str)] = &[
@@ -675,6 +680,12 @@ fn partial_cli_validation_failures() -> Result<()> {
             args,
             stderr
         );
+        assert!(
+            !out.with_added_extension("operator").exists()
+                && !out.with_added_extension("trainer-0").exists(),
+            "rejected CLI invocation {:?} must not provision custody directories",
+            args
+        );
     }
     Ok(())
 }
@@ -688,7 +699,7 @@ fn partial_cli_validation_failures() -> Result<()> {
 #[test]
 fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
     use agora_server::{
-        core::server::descriptor::{RunPlanV1, verify_plan},
+        core::server::descriptor::{RunPlan, verify_plan},
         models::{
             checkpoint::{self, CheckpointSource, StageStoreRef},
             pipeline::PipelineSpec,
@@ -789,7 +800,7 @@ fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
         "plan --weights failed:\n{}",
         String::from_utf8_lossy(&plan_out.stderr)
     );
-    let plan = RunPlanV1::from_json_bytes(&fs::read(&plan_path)?)?;
+    let plan = RunPlan::from_json_bytes(&fs::read(&plan_path)?)?;
     assert_eq!(plan.initial_weights_sha256, alt_sha);
     let _verified = verify_plan(&toy, plan)?;
 
@@ -883,8 +894,14 @@ fn toy_cli_weights_plan_and_mixed_roles() -> Result<()> {
             ghost: false,
         },
     );
-    let dummy_invite =
-        agora_server::net::Invite::create().ticket(dummy_seed, &dummy_table, Duration::ZERO);
+    let invite_key: [u8; 32] = fs::read(plan_path.with_added_extension("invite-key"))?
+        .try_into()
+        .unwrap();
+    let dummy_invite = agora_server::net::Invite {
+        key: invite_key,
+        seeds: Vec::new(),
+    }
+    .ticket(dummy_seed, &dummy_table, Duration::ZERO);
 
     for (label, extra_args) in [
         ("partial_stage1", vec!["--stage", "1"]),

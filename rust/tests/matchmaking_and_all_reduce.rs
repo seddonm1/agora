@@ -4,8 +4,8 @@ use agora_server::{
         AveragingMode as Mode,
         all_reduce::{BufferCost, Evidence, ReduceStreamHeader, SenderState},
         matchmaking::{
-            AdmissionOutcome, ExchangeFlow, JoinGroupReq, MAX_GROUP_OBSERVERS, Matchmaker,
-            MatchmakingReply, RoundLimits, allocate_chunks,
+            AdmissionOutcome, JoinGroupReq, MAX_GROUP_OBSERVERS, Matchmaker, MatchmakingReply,
+            RoundLimits, allocate_chunks,
         },
         progress::{Event, LocalProgress, ProgressTable, StageProgress, TTL},
         scheduling::{Remotes, RoundKey, StageSchedule},
@@ -32,7 +32,7 @@ fn request(id: u8) -> JoinGroupReq {
             chunk_elems: 4,
             max_members: 256,
             round_ms: 5000,
-            sender_ms: 750,
+            sender_ms: 1000,
         },
     }
 }
@@ -187,6 +187,8 @@ fn membership_effects_and_idle_backoff() -> Result<()> {
     Ok(())
 }
 
+/// Scenario: Ordinary and observer joins exercise one wire protocol with mutated fields.
+/// Guarantees: Only compatible plans and correctly bound stream openings are accepted.
 #[test]
 fn validate_every_binding() -> Result<()> {
     let req = request(1);
@@ -201,36 +203,27 @@ fn validate_every_binding() -> Result<()> {
     obs_leader.mode = Mode::Observer;
     assert!(Matchmaker::new(obs_leader).is_err());
 
-    // Observer rejected on legacy add_request (capable=false), admitted on capable=true up to 4.
-    let mut observer = request(3);
-    observer.mode = Mode::Observer;
-    observer.bandwidth_mbps = 1000.0;
-    assert!(
-        mm.add_request_with_caps(observer.clone(), [3; 32], false)
-            .is_err()
-    );
-
-    mm.add_request_with_caps(request(2), [2; 32], true)?;
+    mm.add_request(request(2), [2; 32])?;
     assert!(mm.add_request(request(2), [2; 32]).is_err());
     for obs_id in 3..(3 + MAX_GROUP_OBSERVERS as u8) {
         let mut o = request(obs_id);
         o.mode = Mode::Observer;
         o.bandwidth_mbps = 1000.0;
-        let adm = mm.add_request_with_caps(o, [obs_id; 32], true)?;
+        let adm = mm.admit(o, [obs_id; 32])?;
         assert_eq!(adm, AdmissionOutcome::Admitted);
     }
     // 5th Observer overflows cleanly without rejecting or displacing ordinary peers.
     let mut obs5 = request(20);
     obs5.mode = Mode::Observer;
-    let adm5 = mm.add_request_with_caps(obs5, [20; 32], true)?;
+    let adm5 = mm.admit(obs5, [20; 32])?;
     assert_eq!(adm5, AdmissionOutcome::ObserverCapacityFull);
 
     let live_observers: BTreeSet<[u8; 32]> = (3..(3 + MAX_GROUP_OBSERVERS as u8))
         .map(|id| [id; 32])
         .collect();
     let sealed = mm.seal_with_live([4; 16], &live_observers)?;
-    let MatchmakingReply::Formed2C(g) = sealed.reply else {
-        panic!("expected Formed2C for capable peers + observers")
+    let MatchmakingReply::Formed(g) = sealed.reply else {
+        panic!("expected Formed for ordinary peers + observers")
     };
     assert!(g.has_observers());
     assert_eq!(g.ordinary_peer_count(), 2);
@@ -242,26 +235,19 @@ fn validate_every_binding() -> Result<()> {
             .is_some_and(|(_, m)| *m == Mode::Normal)
     }));
 
-    // Validate under Paced flow succeeds; Legacy flow rejects Observers!
-    g.validate_for_flow(&req, [1; 32], [1; 32], req.limits, ExchangeFlow::Paced)?;
-    assert!(
-        g.validate_for_flow(&req, [1; 32], [1; 32], req.limits, ExchangeFlow::Legacy)
-            .is_err()
-    );
-
-    // Build a legacy-only 2-Normal group and challenge every single binding field.
-    let mut mm_leg = Matchmaker::new(req.clone())?;
-    mm_leg.add_request_with_caps(request(2), [2; 32], false)?;
-    let MatchmakingReply::Formed(g_leg) = mm_leg.seal([4; 16])? else {
-        panic!("expected Formed for legacy peer")
+    g.validate_for(&req, [1; 32], [1; 32], req.limits)?;
+    let mut ordinary = Matchmaker::new(req.clone())?;
+    ordinary.add_request(request(2), [2; 32])?;
+    let MatchmakingReply::Formed(pair) = ordinary.seal([4; 16])? else {
+        panic!("expected pair")
     };
     let validate = |g: &agora_server::net::protocol::matchmaking::GroupInfo| {
         g.validate_for(&req, [1; 32], [1; 32], req.limits)
     };
-    validate(&g_leg)?;
-    assert_eq!(g_leg.elem_range(2), 8..9);
+    validate(&pair)?;
+    assert_eq!(pair.elem_range(2), 8..9);
     for i in 0..14 {
-        let mut b = g_leg.clone();
+        let mut b = pair.clone();
         match i {
             0 => b.run_id = [0; 32],
             1 => b.stage_id = 1,
@@ -281,32 +267,28 @@ fn validate_every_binding() -> Result<()> {
         assert!(validate(&b).is_err(), "failed to reject mutation {i}");
     }
 
-    // Legacy ordinary header vs Paced follow header validation.
+    // Ordinary and observer headers use the same agreement digest.
     let mut header = ReduceStreamHeader {
-        key: g_leg.key(),
-        digest: g_leg.digest()?,
+        key: pair.key(),
+        digest: pair.digest()?,
         sender: [2; 32],
         reducer: [1; 32],
         weight: 1,
     };
-    header.validate(&g_leg, [2; 32], [1; 32])?;
+    header.validate(&pair, [2; 32], [1; 32])?;
     header.digest[0] ^= 1;
-    assert!(header.validate(&g_leg, [2; 32], [1; 32]).is_err());
+    assert!(header.validate(&pair, [2; 32], [1; 32]).is_err());
 
     // Observer cannot open an ordinary reduce stream, and follow requires Paced digest + weight 0.
     let reducer_id = g.chunk_ranges[0].reducer;
     let obs_reduce = ReduceStreamHeader {
         key: g.key(),
-        digest: g.digest_for(ExchangeFlow::Paced)?,
+        digest: g.digest()?,
         sender: [3; 32],
         reducer: reducer_id,
         weight: 0,
     };
-    assert!(
-        obs_reduce
-            .validate_for(&g, ExchangeFlow::Paced, [3; 32], reducer_id)
-            .is_err()
-    );
+    assert!(obs_reduce.validate(&g, [3; 32], reducer_id).is_err());
     obs_reduce.validate_follow(&g, [3; 32], reducer_id)?;
     let mut bad_follow_weight = obs_reduce.clone();
     bad_follow_weight.weight = 1;
@@ -351,6 +333,8 @@ fn integer_allocation_rotates() -> Result<()> {
     Ok(())
 }
 
+/// Scenario: A reducer grants each chunk after acquiring capacity.
+/// Guarantees: Remote timeouts only run after the grant and expire at the deadline.
 #[test]
 fn sender_deadlines_follow_replies() -> Result<()> {
     let mut state = SenderState::AwaitOpen(Duration::from_millis(750));
@@ -358,6 +342,7 @@ fn sender_deadlines_follow_replies() -> Result<()> {
     assert!(silent.poll_timeouts(Duration::from_millis(750)));
     assert!(!silent.fail_sender());
     state.on_open(7)?;
+    state.on_grant_sent(7, TTL)?;
     state.begin_read(7)?;
     state.validating(7)?;
     assert!(!state.poll_timeouts(TTL));
@@ -365,7 +350,8 @@ fn sender_deadlines_follow_replies() -> Result<()> {
     assert!(state.begin_read(7).is_err());
     assert!(!state.poll_timeouts(TTL));
     state = SenderState::Replying(7, TTL);
-    state.on_write_done(7, 10, TTL + TTL)?;
+    state.on_write_done(7, 10)?;
+    state.on_grant_sent(8, TTL + TTL)?;
     assert!(!state.poll_timeouts(TTL));
     assert!(state.begin_read(7).is_err());
     state.begin_read(8)?;
@@ -373,7 +359,7 @@ fn sender_deadlines_follow_replies() -> Result<()> {
 
     // Paced grant flow: AwaitOpen -> AwaitGrant (does not time out sender) -> Reading on grant.
     let mut paced = SenderState::AwaitOpen(Duration::from_millis(750));
-    paced.on_open_paced(0)?;
+    paced.on_open(0)?;
     assert!(!paced.poll_timeouts(Duration::from_secs(60)));
     paced.on_grant_sent(0, Duration::from_secs(2))?;
     assert!(!paced.poll_timeouts(Duration::from_secs(1)));

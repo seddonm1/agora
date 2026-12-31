@@ -122,8 +122,11 @@ impl Invite {
     }
 
     /// Derives the deterministic gossip topic for pipeline stage `stage_id`.
-    pub fn stage_topic(&self, stage_id: u16) -> TopicId {
-        let context = format!("agora-v4 stage {stage_id}");
+    pub fn stage_topic(&self, run_id: RunId, stage_id: u16) -> TopicId {
+        let context = format!(
+            "agora-v4 run {} stage {stage_id}",
+            blake3::Hash::from_bytes(run_id)
+        );
         TopicId::from_bytes(blake3::derive_key(&context, &self.key))
     }
 }

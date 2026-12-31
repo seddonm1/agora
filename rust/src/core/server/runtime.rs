@@ -13,7 +13,7 @@ use crate::{
         averaging::{coordinator::MultiStageCoordinator, state_averager_sparta::StageBinding},
         server::{
             bootstrap::{BootstrapFromObserver, run_startup_bootstrap},
-            descriptor::{RunInputs, RunPlanV1},
+            descriptor::{RunInputs, RunPlan, RunSetup},
             healing::{
                 QuarantineFilterState, RecoveryTarget, SoloKnownGoodHistory,
                 emit_step_rejected_events, run_clustered_tier3_healing, verify_solo_candidate,
@@ -55,7 +55,7 @@ pub enum Participation {
     /// Train locally without opening a network endpoint.
     Solo,
     /// Create a new private gossip group; optionally wait briefly for `peers` total trainers.
-    Create(usize),
+    Create(usize, Box<RunSetup>),
     /// Join an existing group using a reusable `agora4` invite ticket.
     Join(crate::net::Invite),
 }
@@ -63,7 +63,12 @@ pub enum Participation {
 /// Optional direct-run extensions (run-plan export and startup Observer bootstrap).
 #[derive(Clone, Debug, Default)]
 pub struct TrainOptions {
-    /// Optional path to write the verified [`RunPlanV1`] JSON before publishing an invite.
+    /// Private trainer directory and restart fence. By default initialization is create-only
+    /// in a sibling of the output directory, one per worker.
+    pub custody: Option<super::custody::TrainerStart>,
+    /// Trusted plan supplied to a joining Full trainer.
+    pub plan: Option<RunPlan>,
+    /// Optional path to write the verified [`RunPlan`] JSON before publishing an invite.
     pub write_run_plan: Option<PathBuf>,
     /// Optional explicit trusted Observer pin for startup catch-up bootstrap (direct `Join` only).
     pub bootstrap_from_observer: Option<BootstrapFromObserver>,
@@ -122,6 +127,123 @@ pub struct TrainingConfig {
 }
 
 impl TrainingConfig {
+    /// Resolves private run parameters and checks local restrictions before admission.
+    pub fn run_setup(&self, plan: Option<&RunPlan>) -> Result<RunSetup> {
+        let setup = match &self.participation {
+            Participation::Solo => {
+                RunSetup::experimental(&self.split, self.timeout, self.sentinel)?
+            }
+            Participation::Create(_, origin) => (**origin).clone(),
+            Participation::Join(invite) => RunSetup::from_plan(
+                plan.context("joining a run requires its verified --run-plan")?,
+                invite.key,
+            )?,
+        };
+        if let Some(plan) = plan {
+            plan.verify_invite(&setup.invite_key)?;
+            ensure!(
+                setup.incarnation == plan.incarnation
+                    && setup.policy.digest()? == plan.policy_digest,
+                "creator parameters disagree with plan"
+            );
+        }
+        ensure!(
+            crate::net::protocol::matchmaking::RoundLimits::new(self.timeout)?
+                == setup.policy.limits
+                && self.sentinel == setup.policy.sentinel,
+            "configured limits or SENTINEL disagree with run policy"
+        );
+        Ok(setup)
+    }
+
+    /// Opens a local subprocess transport with the same durable fencing as a direct trainer.
+    pub async fn bind_local_trainer(
+        &self,
+        plan: &RunPlan,
+        index: usize,
+        custody: Option<super::custody::TrainerStart>,
+    ) -> Result<Transport> {
+        ensure!(
+            matches!(self.participation,Participation::Create(n,_) if index<n),
+            "invalid worker index"
+        );
+        self.bind_cluster(
+            plan,
+            index,
+            &mut TrainOptions {
+                custody,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn bind_cluster(
+        &self,
+        plan: &RunPlan,
+        index: usize,
+        options: &mut TrainOptions,
+    ) -> Result<Transport> {
+        use super::custody::TrainerStart;
+        let invite = match &self.participation {
+            Participation::Solo => anyhow::bail!("Solo cannot bind a trainer"),
+            Participation::Create(_, setup) => setup.invite(),
+            Participation::Join(invite) => invite.clone(),
+        };
+        plan.verify_invite(&invite.key)?;
+        if options.custody.is_none()
+            && let Participation::Create(_, setup) = &self.participation
+        {
+            options.custody = setup.provision(plan, &self.out)?.into_iter().nth(index);
+        }
+        let start = if let Some(start) = options.custody.take() {
+            start
+        } else {
+            let out = std::path::absolute(&self.out)?;
+            let parent = out.parent().context("output directory requires a parent")?;
+            fs::create_dir_all(parent)?;
+            let name = out.file_name().context("missing output name")?;
+            let path = parent
+                .canonicalize()?
+                .join(name)
+                .with_added_extension(format!("trainer-{index}"));
+            TrainerStart::Init(path)
+        };
+        let binding = crate::net::protocol::authority::Binding::from_plan(plan);
+        let signer = tokio::task::spawn_blocking(move || start.open(binding)).await??;
+        if signer.requires_clustered_recovery() {
+            let boot = options.bootstrap_from_observer.as_mut().context(
+                "clustered restart requires a pinned Tier 3 Observer image, remaining withdrawn",
+            )?;
+            let floors = boot
+                .min_stage_rounds
+                .get_or_insert_with(|| vec![0; plan.policy.stages.len()]);
+            ensure!(
+                floors.len() == plan.policy.stages.len(),
+                "recovery floor count mismatch"
+            );
+            for (i, floor) in floors.iter_mut().enumerate() {
+                if let Some(s) = signer.selector_floor(i as u16) {
+                    *floor = (*floor).max(s.round);
+                }
+            }
+        }
+        let relay = self
+            .relay
+            .as_deref()
+            .map(str::parse::<crate::net::RelayUrl>)
+            .transpose()
+            .context("invalid relay URL")?;
+        let opts = crate::net::TransportOptions {
+            internet: self.internet,
+            relay,
+            serve_relay: self.serve_relay,
+            sentinel: self.sentinel,
+            bandwidth_mbps: self.bandwidth_mbps,
+        };
+        Transport::bind_trainer(opts, invite, signer).await
+    }
+
     /// Checks settings against `model` before allocating tensors or opening a socket.
     ///
     /// # Errors
@@ -138,7 +260,7 @@ impl TrainingConfig {
                 !allow_relay && self.leave_at.is_none(),
                 "solo training cannot use group or relay settings"
             ),
-            Participation::Create(size) => {
+            Participation::Create(size, _) => {
                 check_size(*size)?;
             }
             Participation::Join(invite) => {
@@ -323,7 +445,7 @@ impl TrainingConfig {
         self,
         model: M,
         mut local: Option<LocalWorker>,
-        opts: TrainOptions,
+        mut opts: TrainOptions,
         safety: TrainingSafetyOptions,
         stop: CancellationToken,
         skip_discovery_wait: bool,
@@ -355,7 +477,7 @@ impl TrainingConfig {
                 !self.internet && self.relay.is_none() && self.serve_relay.is_none(),
                 "local worker cannot enable internet or relay options"
             );
-            let Participation::Create(n) = self.participation else {
+            let Participation::Create(n, _) = self.participation else {
                 anyhow::bail!("run_local requires Participation::Create(n)");
             };
             ensure!(
@@ -383,7 +505,7 @@ impl TrainingConfig {
                 model,
                 self.clone(),
                 index,
-                None,
+                opts.plan.clone(),
                 None,
                 safety.clone(),
             )
@@ -412,27 +534,8 @@ impl TrainingConfig {
                 );
                 worker.transport.install_local_seeds(&roster)?;
                 cohort = Some(ids);
-            } else {
-                let relay = self
-                    .relay
-                    .as_deref()
-                    .map(str::parse::<crate::net::RelayUrl>)
-                    .transpose()
-                    .context("invalid relay URL")?;
-                let topts = crate::net::TransportOptions {
-                    internet: self.internet,
-                    relay,
-                    serve_relay: self.serve_relay,
-                    sentinel: self.sentinel,
-                    bandwidth_mbps: self.bandwidth_mbps,
-                };
-                network = match &self.participation {
-                    Participation::Solo => None,
-                    Participation::Create(_) => Some(Transport::create_with_options(topts).await?),
-                    Participation::Join(invite) => {
-                        Some(Transport::join_with_options(invite.clone(), topts).await?)
-                    }
-                };
+            } else if !matches!(self.participation, Participation::Solo) {
+                network=Some(self.bind_cluster(&identity.plan,index,&mut opts).await?);
             }
 
             // Optional startup checkpoint bootstrap from a trusted Observer BEFORE joining stages.
@@ -504,10 +607,10 @@ impl TrainingConfig {
                 };
 
                 let peers = match self.participation {
-                    Participation::Create(n) => n,
+                    Participation::Create(n,_) => n,
                     _ => 2,
                 };
-                if local.is_none() && matches!(self.participation, Participation::Create(_)) {
+                if local.is_none() && matches!(self.participation, Participation::Create(..)) {
                     report(Progress::Invite {
                         ticket: stage_sessions[0].invite(),
                         peers,
@@ -517,7 +620,12 @@ impl TrainingConfig {
                     let wait = if local.is_some() {
                         self.startup_timeout
                     } else {
-                        self.timeout.min(Duration::from_secs(30))
+                        // Peer discovery consumes the remaining local startup budget.
+                        // The agreed SPARTA deadline cannot be shortened by a late joiner.
+                        startup_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(self.timeout)
+                            .min(Duration::from_secs(30))
                     };
                     wait_for_peers_all_stages(&stage_sessions, peers - 1, wait, &stop).await;
                 }
@@ -603,7 +711,7 @@ impl TrainingConfig {
                 pairs,
                 shared_owner.clone(),
                 WireCodec::ExpSplitZstd(self.wire_precision),
-                identity.plan.limits,
+                identity.plan.policy.limits,
             )?;
             let controls = coordinator_init.controls();
             let mut coordinator = Some(coordinator_init);
@@ -1552,7 +1660,7 @@ impl TrainingConfig {
                                                             WireCodec::ExpSplitZstd(
                                                                 self.wire_precision,
                                                             ),
-                                                            identity.plan.limits,
+                                                            identity.plan.policy.limits,
                                                         )?;
                                                     coordinator = Some(new_coord);
                                                     stage_changes = new_changes;
@@ -1858,8 +1966,8 @@ pub fn compute_local_cohort_digest(
     Ok(*h.finalize().as_bytes())
 }
 
-/// Atomically writes a verified [`RunPlanV1`] JSON file via a same-directory no-clobber temporary.
-pub fn write_run_plan_atomic(plan: &RunPlanV1, path: &Path) -> Result<()> {
+/// Atomically writes a verified [`RunPlan`] JSON file via a same-directory no-clobber temporary.
+pub fn write_run_plan_atomic(plan: &RunPlan, path: &Path) -> Result<()> {
     let bytes = plan.to_json_bytes()?;
     let parent = path
         .parent()

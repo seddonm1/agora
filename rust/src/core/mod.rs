@@ -17,7 +17,9 @@ pub use progress::{
 };
 pub use server::{
     bootstrap::BootstrapFromObserver,
-    descriptor::{RunIdentity, RunInputs, RunPlanV1},
+    descriptor::{
+        RunDescriptor, RunIdentity, RunInputs, RunMode, RunPlan, RunPolicy, RunSetup, StagePolicy,
+    },
     observer::{ObserverConfig, ObserverOptions},
     partial::{PipelineOptions, PipelineRole},
     recovery::{
@@ -49,18 +51,4 @@ pub mod optimization {
     pub mod optimizer_sparta_async_nstep;
     pub mod spike_guard;
 }
-pub mod server {
-    //! Each participant runs a peer trainer or CPU Full Observer runtime.
-    pub mod bootstrap;
-    pub mod descriptor;
-    pub mod device;
-    pub(crate) mod healing;
-    pub mod observer;
-    pub(crate) mod owner;
-    pub mod partial;
-    pub mod recovery;
-    pub mod runtime;
-    pub mod safety;
-    pub(crate) mod snapshot;
-    pub(crate) mod stage_worker;
-}
+pub mod server;

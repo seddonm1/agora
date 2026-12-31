@@ -762,7 +762,7 @@ fn parse_manifest_object(raw: &[u8], label: &str) -> Result<StateManifestV1> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod unix_impl {
+pub(crate) mod unix_impl {
     use super::*;
     use std::{
         ffi::{CString, OsStr},
@@ -1593,6 +1593,64 @@ mod unix_impl {
         Ok(())
     }
 
+    /// Reuse the observer path walk and lock checks for single-writer signing journals.
+    pub(crate) fn signer_files(dir: &Path, init: bool) -> Result<(File, File, File, File)> {
+        validate_state_dir_path(dir, &[])?;
+        let (fd, dev, _) = walk_verified_dir(dir, init)?;
+        check_local_filesystem(&fd, dir)?;
+        ensure!(
+            fstat_fd(fd.as_raw_fd())?.st_mode & 0o7777 == 0o700,
+            "custody requires 0700"
+        );
+        let entries = list_top_level_names(&fd)?;
+        ensure!(
+            if init {
+                entries.is_empty()
+            } else {
+                entries.len() == 3
+                    && [LOCK_NAME, "key", "journal"]
+                        .iter()
+                        .all(|n| entries.iter().any(|s| s == n))
+            },
+            "missing or ambiguous signing state"
+        );
+        let lock = acquire_exclusive_lock(&fd, dir, dev)?;
+        ensure!(
+            fstat_fd(lock.as_raw_fd())?.st_mode & 0o7777 == 0o600,
+            "LOCK requires 0600"
+        );
+        let open = |name: &str| -> Result<File> {
+            let c = CString::new(name)?;
+            let flags = libc::O_RDWR
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | if init {
+                    libc::O_CREAT | libc::O_EXCL
+                } else {
+                    0
+                };
+            // SAFETY: fd remains open, and c is a NUL-terminated single component.
+            let raw =
+                unsafe { libc::openat(fd.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
+            if raw < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: successful openat transfers one owned descriptor.
+            let file = unsafe { File::from_raw_fd(raw) };
+            let st = fstat_fd(raw)?;
+            check_private_file_stat(&st, &dir.join(name), dev)?;
+            ensure!(
+                st.st_mode & 0o7777 == 0o600,
+                "private signer files require 0600"
+            );
+            Ok(file)
+        };
+        let key = open("key")?;
+        let journal = open("journal")?;
+        Ok((fd.into(), lock, key, journal))
+    }
+
     pub(super) fn open_guarded(
         dir: &Path,
         origin: StateOrigin,
@@ -1616,13 +1674,7 @@ mod unix_impl {
             let ep_secret = SecretKey::generate().to_bytes();
             let peer_id = *SecretKey::from_bytes(&ep_secret).public().as_bytes();
             let invite_key = match origin {
-                StateOrigin::Create => {
-                    ensure!(
-                        join_invite_key.is_none(),
-                        "Create origin must not supply a join invite key"
-                    );
-                    Invite::create().key
-                }
+                StateOrigin::Create => join_invite_key.unwrap_or_else(|| Invite::create().key),
                 StateOrigin::Join => join_invite_key
                     .context("Join origin requires an operator-supplied invite key")?,
             };
@@ -1724,17 +1776,18 @@ mod unix_impl {
 
             let invite_key: [u8; 32] = match origin {
                 StateOrigin::Create => {
-                    ensure!(
-                        join_invite_key.is_none(),
-                        "Create origin must not supply a join invite key"
-                    );
                     let seed_raw = read_regular_file_at(&dir_fd, SEED_KEY_NAME, 64, root_dev)?;
                     ensure!(
                         seed_raw.len() == 32,
                         "seed.key length {} != 32 bytes",
                         seed_raw.len()
                     );
-                    seed_raw.try_into().unwrap()
+                    let seed: [u8; 32] = seed_raw.try_into().unwrap();
+                    ensure!(
+                        join_invite_key.is_none_or(|key| key == seed),
+                        "creator namespace disagrees with persistent seed"
+                    );
+                    seed
                 }
                 StateOrigin::Join => {
                     let seed_c = CString::new(SEED_KEY_NAME)?;

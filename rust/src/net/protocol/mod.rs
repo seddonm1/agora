@@ -18,6 +18,7 @@
 //! - [`peer_score`]: Pure Sans-I/O GossipSub v1.1 local peer scoring and BitTorrent choking (ADR 012).
 
 pub mod all_reduce;
+pub mod authority;
 pub mod boundary;
 pub mod ledger;
 pub mod matchmaking;

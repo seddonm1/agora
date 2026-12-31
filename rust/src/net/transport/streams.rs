@@ -19,8 +19,8 @@ use crate::{
         all_reduce::{BufferCost, Evidence, ReduceStreamHeader, SenderState},
         ledger::{ReceiptAttestation, WorkReceipt},
         matchmaking::{
-            AdmissionOutcome, ExchangeFlow, GroupInfo, JoinGroupReq, Matchmaker,
-            MatchmakingReply as Reply, Reason,
+            AdmissionOutcome, GroupInfo, JoinGroupReq, Matchmaker, MatchmakingReply as Reply,
+            Reason,
         },
         scheduling::RoundKey,
         sentinel::{Accusation, FaultKind, GateDecision, SentinelGate, SentinelMode, SignalScore},
@@ -53,8 +53,8 @@ macro_rules! hook {
     }};
 }
 
-/// Version 2 uses explicit plan binding, admission and indexed frames.
-pub const SPARTA_ALPN: &[u8] = b"agora/sparta/2";
+/// Sole SPARTA application protocol for plan-bound exchanges.
+pub const SPARTA_ALPN: &[u8] = b"agora/sparta/3";
 
 /// Generation-qualified publication fence token issued by `ModelOwner` for one healthy epoch
 /// (odd epoch = open; closing or re-opening advances the epoch so stale in-flight dispatches
@@ -227,15 +227,11 @@ impl<S: SendHalf, R: RecvHalf> Stream<S, R> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Opening {
-    /// Phase 1 legacy join (Normal/Client only, `Formed`).
+    /// Request admission to the paced exchange.
     JoinGroup(JoinGroupReq),
-    /// Phase 1 legacy reduce stream (`Formed`).
-    ReduceOpen(ReduceStreamHeader),
-    /// Slice 2C capable join (`Formed2C` + `ReducePaced` + optional Observers).
-    JoinCapable(JoinGroupReq),
     /// Slice 2C optional Observer pull stream (`weight == 0`, no contribution upload).
     FollowOpen(ReduceStreamHeader),
-    /// Slice 2C paced per-chunk accumulator reduce stream (`Formed2C`).
+    /// Slice 2C paced per-chunk accumulator reduce stream (`Formed`).
     ReducePaced(ReduceStreamHeader),
 }
 
@@ -248,7 +244,6 @@ pub(super) enum Ack {
 
 struct Join {
     req: JoinGroupReq,
-    capable: bool,
     reply: oneshot::Sender<Arc<Vec<u8>>>,
 }
 
@@ -260,12 +255,12 @@ struct Incoming<S: SendHalf, R: RecvHalf> {
 struct Inbox<S: SendHalf, R: RecvHalf> {
     tx: mpsc::Sender<Incoming<S, R>>,
     group: Arc<GroupInfo>,
-    flow: ExchangeFlow,
     seen: HashSet<PeerId>,
 }
 
 /// Transport-agnostic SPARTA stream dispatcher, route registry, and byte budget.
 pub struct SpartaDispatcher<S: SendHalf, R: RecvHalf> {
+    pub(super) custody: Option<Arc<Mutex<crate::core::server::custody::TrainerCustodyDir>>>,
     matches: Mutex<HashMap<MatchKey, mpsc::Sender<Join>>>,
     reducers: Mutex<HashMap<RouteKey, Inbox<S, R>>>,
     followers: Mutex<HashMap<RouteKey, Arc<FollowRoute>>>,
@@ -299,6 +294,7 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
     /// Creates a dispatcher backed by the given [`ByteBudget`].
     pub(crate) fn with_budget(budget: ByteBudget) -> Self {
         Self {
+            custody: None,
             matches: Mutex::default(),
             reducers: Mutex::default(),
             followers: Mutex::default(),
@@ -394,12 +390,7 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
         let _ = self.dispatch(remote, stream).await;
     }
 
-    async fn reserve(
-        self: &Arc<Self>,
-        g: GroupInfo,
-        id: PeerId,
-        flow: ExchangeFlow,
-    ) -> Result<Reservation<S, R>> {
+    async fn reserve(self: &Arc<Self>, g: GroupInfo, id: PeerId) -> Result<Reservation<S, R>> {
         let clock = RoundClock::new(&g)?;
         hook!(id, Point::Plan);
         hook!(id, Point::Route);
@@ -411,6 +402,13 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
             "ineligible roster"
         );
         let group = Arc::new(g);
+        // The leader calls reserve before replying to waiters. Followers pass through
+        // the same barrier before exposing a route or freezing owner credit.
+        if let Some(custody) = self.custody.clone() {
+            let agreement = group.clone();
+            tokio::task::spawn_blocking(move || custody.lock().unwrap().seal_agreement(&agreement))
+                .await??;
+        }
         // Always retire any older follower route for this stage on every newer accepted round,
         // regardless of whether this peer is assigned reducer chunks or Observers (P0.6).
         {
@@ -436,12 +434,11 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
                 Inbox {
                     tx,
                     group: group.clone(),
-                    flow,
                     seen: HashSet::new(),
                 },
             );
             drop(routes);
-            let follow_route = if flow == ExchangeFlow::Paced && group.has_observers() {
+            let follow_route = if group.has_observers() {
                 let mut fmap = self.followers.lock().unwrap();
                 let route = Arc::new(FollowRoute::new(group.clone(), range, clock, &self.stop));
                 fmap.insert(key, route.clone());
@@ -455,7 +452,6 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
         };
         Ok(Reservation {
             group,
-            flow,
             clock,
             dispatcher: self.clone(),
             rx,
@@ -473,30 +469,14 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
                     return Ok(());
                 };
                 stream.replace_permit(permit);
-                self.handle_join(remote, stream, req, false).await
-            }
-            Opening::JoinCapable(req) => {
-                let Ok(permit) = self.match_inbound.clone().try_acquire_owned() else {
-                    return Ok(());
-                };
-                stream.replace_permit(permit);
-                self.handle_join(remote, stream, req, true).await
-            }
-            Opening::ReduceOpen(header) => {
-                let Ok(permit) = self.reduce_inbound.clone().try_acquire_owned() else {
-                    return Ok(());
-                };
-                stream.replace_permit(permit);
-                self.handle_reduce(remote, stream, header, ExchangeFlow::Legacy)
-                    .await
+                self.handle_join(remote, stream, req).await
             }
             Opening::ReducePaced(header) => {
                 let Ok(permit) = self.reduce_inbound.clone().try_acquire_owned() else {
                     return Ok(());
                 };
                 stream.replace_permit(permit);
-                self.handle_reduce(remote, stream, header, ExchangeFlow::Paced)
-                    .await
+                self.handle_reduce(remote, stream, header).await
             }
             Opening::FollowOpen(header) => {
                 timeout(Duration::from_secs(10), stream.rx.expect_eof()).await??;
@@ -563,7 +543,6 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
         remote: PeerId,
         mut stream: Stream<S, R>,
         req: JoinGroupReq,
-        capable: bool,
     ) -> Result<()> {
         timeout(Duration::from_secs(10), async {
             stream.rx.expect_eof().await?;
@@ -574,14 +553,7 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
                 Arc::new(postcard::to_allocvec(&Reply::Rejected(Reason::Banned))?)
             } else if req.peer_id != remote {
                 Arc::new(postcard::to_allocvec(&Reply::Rejected(Reason::Identity))?)
-            } else if route.is_some_and(|r| {
-                r.try_send(Join {
-                    req,
-                    capable,
-                    reply: tx,
-                })
-                .is_ok()
-            }) {
+            } else if route.is_some_and(|r| r.try_send(Join { req, reply: tx }).is_ok()) {
                 tokio::select! {
                     biased;
                     _ = stream.tx.stream().stopped() => bail!("join requester disconnected"),
@@ -600,7 +572,6 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
         remote: PeerId,
         mut stream: Stream<S, R>,
         header: ReduceStreamHeader,
-        opening_flow: ExchangeFlow,
     ) -> Result<()> {
         timeout(Duration::from_secs(10), async {
             let key = (header.key, header.reducer);
@@ -610,12 +581,7 @@ impl<S: SendHalf, R: RecvHalf> SpartaDispatcher<S, R> {
                 let mut routes = self.reducers.lock().unwrap();
                 match routes.get_mut(&key) {
                     None => Ack::Pending,
-                    Some(r)
-                        if r.flow != opening_flow
-                            || header
-                                .validate_for(&r.group, r.flow, remote, header.reducer)
-                                .is_err() =>
-                    {
+                    Some(r) if header.validate(&r.group, remote, header.reducer).is_err() => {
                         Ack::Rejected(Reason::Incompatible)
                     }
                     Some(r) => {
@@ -651,7 +617,6 @@ impl<S: SendHalf, R: RecvHalf> Drop for MatchRoute<S, R> {
 /// Scoped reducer reservation removed automatically on drop.
 pub(crate) struct Reservation<S: SendHalf, R: RecvHalf> {
     pub group: Arc<GroupInfo>,
-    pub flow: ExchangeFlow,
     pub clock: RoundClock,
     dispatcher: Arc<SpartaDispatcher<S, R>>,
     rx: Option<mpsc::Receiver<Incoming<S, R>>>,
@@ -661,6 +626,12 @@ pub(crate) struct Reservation<S: SendHalf, R: RecvHalf> {
 
 impl<S: SendHalf, R: RecvHalf> Drop for Reservation<S, R> {
     fn drop(&mut self) {
+        if let Some(custody) = &self.dispatcher.custody {
+            custody
+                .lock()
+                .unwrap()
+                .close_selector(self.group.stage_id, self.group.round);
+        }
         let key = (self.group.key(), self.id);
         self.dispatcher.reducers.lock().unwrap().remove(&key);
         // If follow route was never handed off to the post-production grace task (e.g. rollback),
@@ -803,84 +774,17 @@ async fn open_control_stream<N: SpartaNet>(
     Ok(Stream::new(pair, permit, d))
 }
 
-enum JoinWireError {
-    /// Stream reset/closed before a valid reply header arrived (eligible for legacy fallback).
-    ResetBeforeReply(anyhow::Error),
-    /// Malformed reply, trailing bytes, or ACK failure after reply arrival (never fall back).
-    Protocol(anyhow::Error),
-}
-
-async fn request_with<N: SpartaNet>(
-    net: &N,
-    opening: &Opening,
-    leader: PeerId,
-) -> std::result::Result<Reply, JoinWireError> {
-    let mut stream = open_control_stream(net, leader)
-        .await
-        .map_err(JoinWireError::ResetBeforeReply)?;
-    let encoded = postcard::to_allocvec(opening)
-        .map_err(anyhow::Error::from)
-        .map_err(JoinWireError::Protocol)?;
+async fn request<N: SpartaNet>(net: &N, req: &JoinGroupReq, leader: PeerId) -> Result<Reply> {
+    let mut stream = open_control_stream(net, leader).await?;
     stream
         .tx
-        .control(&encoded)
-        .await
-        .map_err(JoinWireError::ResetBeforeReply)?;
-    stream
-        .tx
-        .send_fin()
-        .map_err(JoinWireError::ResetBeforeReply)?;
-    let mut prefix = [0u8; 4];
-    stream
-        .rx
-        .stream()
-        .read_exact(&mut prefix)
-        .await
-        .map_err(JoinWireError::ResetBeforeReply)?;
-    let n = u32::from_le_bytes(prefix) as usize;
-    if !(1..=CONTROL).contains(&n) {
-        return Err(JoinWireError::Protocol(anyhow::anyhow!("bad reply length")));
-    }
-    let _lease = net
-        .dispatcher()
-        .budget
-        .reserve(Lane::Control, CONTROL)
-        .await
-        .map_err(JoinWireError::Protocol)?;
-    let mut bytes = vec![0u8; n];
-    stream
-        .rx
-        .stream()
-        .read_exact(&mut bytes)
-        .await
-        .map_err(JoinWireError::Protocol)?;
-    let reply: Reply = exact(&bytes).map_err(JoinWireError::Protocol)?;
-    let eof_ack = async {
-        stream.rx.expect_eof().await?;
-        stream.tx.await_ack().await
-    };
-    eof_ack.await.map_err(JoinWireError::Protocol)?;
+        .control(&postcard::to_allocvec(&Opening::JoinGroup(req.clone()))?)
+        .await?;
+    stream.tx.send_fin()?;
+    let reply = stream.rx.control(&net.dispatcher().budget).await?;
+    stream.rx.expect_eof().await?;
+    stream.tx.await_ack().await?;
     Ok(reply)
-}
-
-async fn request<N: SpartaNet>(
-    net: &N,
-    req: &JoinGroupReq,
-    leader: PeerId,
-) -> Result<(Reply, bool)> {
-    match request_with(net, &Opening::JoinCapable(req.clone()), leader).await {
-        Ok(reply) => Ok((reply, true)),
-        Err(JoinWireError::ResetBeforeReply(err))
-            if req.mode != AveragingMode::Observer && !net.is_banned(&leader) =>
-        {
-            // Single legacy Phase 1 fallback ONLY on reset before reply (P1.1).
-            match request_with(net, &Opening::JoinGroup(req.clone()), leader).await {
-                Ok(reply) => Ok((reply, false)),
-                Err(_) => Err(err),
-            }
-        }
-        Err(JoinWireError::ResetBeforeReply(err) | JoinWireError::Protocol(err)) => Err(err),
-    }
 }
 
 fn pick_leader<N: SpartaNet>(net: &N, r: u64, excluded: &HashSet<PeerId>) -> Option<PeerId> {
@@ -981,14 +885,8 @@ pub(crate) async fn elect<N: SpartaNet>(
                     }
                 };
                 match result {
-                    Ok(Ok((Reply::Formed(group), _))) => {
-                        if is_observer {
-                            return Ok(None);
-                        }
-                        if group
-                            .validate_for_flow(&req, id, local, req.limits, ExchangeFlow::Legacy)
-                            .is_err()
-                        {
+                    Ok(Ok(Reply::Formed(group))) => {
+                        if group.validate_for(&req, id, local, req.limits).is_err() {
                             excluded.insert(id);
                             break;
                         }
@@ -996,30 +894,15 @@ pub(crate) async fn elect<N: SpartaNet>(
                             excluded.insert(id);
                             break;
                         }
-                        return Ok(Some(d.reserve(group, local, ExchangeFlow::Legacy).await?));
+                        return Ok(Some(d.reserve(group, local).await?));
                     }
-                    Ok(Ok((Reply::Formed2C(group), used_capable))) => {
-                        if !used_capable
-                            || group
-                                .validate_for_flow(&req, id, local, req.limits, ExchangeFlow::Paced)
-                                .is_err()
-                        {
-                            excluded.insert(id);
-                            break;
-                        }
-                        if group.ordered_peers.iter().any(|(p, _)| net.is_banned(p)) {
-                            excluded.insert(id);
-                            break;
-                        }
-                        return Ok(Some(d.reserve(group, local, ExchangeFlow::Paced).await?));
-                    }
-                    Ok(Ok((Reply::NoReducers | Reply::SoloSkip, _))) => return Ok(None),
-                    Ok(Ok((Reply::Rejected(_), _))) => return Ok(None),
-                    Ok(Ok((Reply::Redirect(next), _))) if next < id => {
+                    Ok(Ok(Reply::NoReducers | Reply::SoloSkip)) => return Ok(None),
+                    Ok(Ok(Reply::Rejected(_))) => return Ok(None),
+                    Ok(Ok(Reply::Redirect(next))) if next < id => {
                         redirected = Some(next);
                         continue;
                     }
-                    Ok(Ok((Reply::Pending | Reply::Redirect(_), _))) => {
+                    Ok(Ok(Reply::Pending | Reply::Redirect(_))) => {
                         sleep_until(by.min(Instant::now() + delay)).await;
                         delay = (2 * delay).min(Duration::from_millis(200));
                         continue;
@@ -1065,8 +948,7 @@ pub(crate) async fn elect<N: SpartaNet>(
                 let reply_bytes = Arc::new(postcard::to_allocvec(&sealed.reply)?);
                 let skip_bytes = Arc::new(postcard::to_allocvec(&Reply::SoloSkip)?);
                 let reservation = match sealed.reply {
-                    Reply::Formed(g) => Some(d.reserve(g, local, ExchangeFlow::Legacy).await?),
-                    Reply::Formed2C(g) => Some(d.reserve(g, local, ExchangeFlow::Paced).await?),
+                    Reply::Formed(g) => Some(d.reserve(g, local).await?),
                     _ => None,
                 };
                 for excluded_obs in sealed.excluded_observers {
@@ -1096,7 +978,7 @@ pub(crate) async fn elect<N: SpartaNet>(
                         // Gossip lag: Observer not yet visible with matching signed mode in live table.
                         let _ = inbound.reply.send(Arc::new(postcard::to_allocvec(&Reply::Pending)?));
                     } else {
-                        match mm.add_request_with_caps(inbound.req, id, inbound.capable) {
+                        match mm.admit(inbound.req, id) {
                             Ok(AdmissionOutcome::Admitted) => {
                                 if req_mode == AveragingMode::Observer {
                                     observer_waiters.insert(id, inbound.reply);
@@ -1185,7 +1067,6 @@ type Slots = Arc<Mutex<Vec<Option<Slot>>>>;
 pub(super) struct Exchange<N: SpartaNet> {
     pub(super) net: N,
     pub(super) group: Arc<GroupInfo>,
-    pub(super) flow: ExchangeFlow,
     pub(super) clock: RoundClock,
     pub(super) local: PeerId,
     pub(super) weight: u64,
@@ -1537,15 +1418,12 @@ async fn connect_reducer<N: SpartaNet>(
     hook!(e.local, Point::Address);
     let header = ReduceStreamHeader {
         key: e.group.key(),
-        digest: e.group.digest_for(e.flow)?,
+        digest: e.group.digest()?,
         sender: e.local,
         reducer: id,
         weight: e.weight,
     };
-    let opening = match e.flow {
-        ExchangeFlow::Legacy => Opening::ReduceOpen(header),
-        ExchangeFlow::Paced => Opening::ReducePaced(header),
-    };
+    let opening = Opening::ReducePaced(header);
     let data = postcard::to_allocvec(&opening)?;
     let mut delay = Duration::from_millis(25);
     loop {
@@ -1559,10 +1437,7 @@ async fn connect_reducer<N: SpartaNet>(
             e.stats.lock().unwrap().control_bytes += data.len() as u64 + 4;
             // In paced flow, after opening is accepted the reducer may wait for local
             // accumulator capacity until the group's hard deadline before sending Ack::Ready.
-            let ack_by = match e.flow {
-                ExchangeFlow::Legacy => open_by,
-                ExchangeFlow::Paced => e.clock.deadline,
-            };
+            let ack_by = e.clock.deadline;
             match timeout_at(ack_by, stream.rx.control(e.budget())).await?? {
                 Ack::Ready => return Ok(stream),
                 Ack::Rejected(r) => bail!("reduction rejected: {r:?}"),
@@ -1576,10 +1451,7 @@ async fn connect_reducer<N: SpartaNet>(
 
 async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
     e.check_publish_fence()?;
-    let connect_by = match e.flow {
-        ExchangeFlow::Legacy => e.clock.initial(),
-        ExchangeFlow::Paced => e.clock.deadline,
-    };
+    let connect_by = e.clock.deadline;
     let mut stream = timeout_at(connect_by, connect_reducer(e, id)).await??;
     let range = e.group.chunks_for_reducer(&id).unwrap();
     let first = range.start;
@@ -1590,17 +1462,14 @@ async fn sender<N: SpartaNet>(e: &Exchange<N>, id: PeerId) -> Result<()> {
     for k in range {
         // In paced flow, chunks after `first` wait for an explicit per-chunk `Ack::Ready`
         // grant from the reducer (up to the hard deadline) before acquiring Write & uploading.
-        if e.flow == ExchangeFlow::Paced && k > first {
+        if k > first {
             match timeout_at(e.clock.deadline, stream.rx.control(e.budget())).await?? {
                 Ack::Ready => {}
                 Ack::Rejected(r) => bail!("paced chunk {k} rejected: {r:?}"),
                 Ack::Pending => bail!("unexpected Pending mid-stream at chunk {k}"),
             }
         }
-        let write_by = match e.flow {
-            ExchangeFlow::Legacy if k == first => e.clock.initial(),
-            _ => e.clock.by(e.clock.s),
-        };
+        let write_by = e.clock.by(e.clock.s);
         let write = async {
             let snapshot = e.snapshot.clone();
             let r = e.group.elem_range(k);
@@ -1695,64 +1564,6 @@ struct Submission<S: SendHalf, R: RecvHalf> {
 }
 type Response = Arc<Leased<Frame>>;
 
-async fn advance_legacy<N: SpartaNet>(
-    e: &Exchange<N>,
-    mut peer: Participant<N::Send, N::Recv>,
-    k: u32,
-    end: u32,
-    response: Option<Response>,
-) -> Result<Option<Submission<N::Send, N::Recv>>> {
-    let stream = &mut peer.incoming.stream;
-    if let Some(response) = response {
-        let by = e.clock.by(e.clock.s);
-        peer.state = SenderState::Replying(k - 1, by - e.clock.start);
-        timeout_at(by, async {
-            hook!(e.local, Point::Reply(k - 1));
-            write_data(e, &mut stream.tx, k - 1, &response.data).await
-        })
-        .await??;
-        drop(response);
-        peer.state
-            .on_write_done(k - 1, end, e.clock.by(e.clock.s) - e.clock.start)?;
-        if k == end {
-            stream.tx.send_fin()?;
-            hook!(e.local, Point::Ack);
-            timeout_at(by, stream.tx.await_ack()).await??;
-            return Ok(None);
-        }
-    } else {
-        peer.state.on_open(k)?;
-        timeout_at(e.clock.initial(), async {
-            hook!(e.local, Point::Ready);
-            let ready = postcard::to_allocvec(&Ack::Ready)?;
-            stream.tx.control(&ready).await?;
-            e.stats.lock().unwrap().control_bytes += ready.len() as u64 + 4;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-    }
-    peer.state.begin_read(k)?;
-    let by = e.clock.start + peer.state.next_deadline().unwrap();
-    let body = timeout_at(by, async {
-        let src = Source {
-            peer: peer.incoming.header.sender,
-            chunk: k,
-            reply: false,
-            by,
-        };
-        let frame = read_data(e, &mut stream.rx, src)
-            .await?
-            .context("missing contribution")?;
-        if k + 1 == end {
-            e.end_of_frames(src, &mut stream.rx).await?;
-        }
-        Ok::<_, anyhow::Error>(frame)
-    })
-    .await??;
-    peer.state.validating(k)?;
-    Ok(Some(Submission { peer, body }))
-}
-
 /// Paced per-chunk grant + contribution read: sends `Ack::Ready` only after the
 /// reducer holds the chunk's `Accumulator` lease, then reads chunk `k`.
 async fn grant_and_read_paced<N: SpartaNet>(
@@ -1813,7 +1624,7 @@ async fn write_reply_paced<N: SpartaNet>(
     })
     .await??;
     drop(response);
-    peer.state.on_write_done_paced(k, end)?;
+    peer.state.on_write_done(k, end)?;
     if k + 1 == end {
         stream.tx.send_fin()?;
         hook!(e.local, Point::Ack);
@@ -1863,7 +1674,7 @@ async fn reducer_paced<N: SpartaNet>(
             Some(inbound) = inbox.recv() => {
                 pending -= 1;
                 let mut state = SenderState::AwaitOpen(e.clock.s);
-                state.on_open_paced(first)?;
+                state.on_open(first)?;
                 active_peers.push(Participant { incoming: inbound, state });
             }
             _ = sleep_until(e.clock.initial()) => {
@@ -2111,198 +1922,6 @@ async fn reducer_paced<N: SpartaNet>(
     Ok(())
 }
 
-async fn reducer_legacy<N: SpartaNet>(
-    e: &Exchange<N>,
-    mut inbox: mpsc::Receiver<Incoming<N::Send, N::Recv>>,
-) -> Result<()> {
-    let range = e
-        .group
-        .chunks_for_reducer(&e.local)
-        .context("no local range")?;
-    let (first, end) = (range.start, range.end);
-    let mut pending = e.group.ordinary_peer_count().saturating_sub(1);
-    let mut operations = FuturesUnordered::new();
-    let codec = e.group.codec;
-    let mut previous: Option<Leased<Accumulator>> = None;
-    let mut receipt_chunks = 0u32;
-    let mut receipt_contributors: BTreeMap<PeerId, u64> = BTreeMap::new();
-    let rejected_before = e.stats.lock().unwrap().sentinel_rejected_senders;
-    for k in range {
-        let r = e.group.elem_range(k);
-        let n = r.len();
-        let cost = BufferCost::new(n, codec)?;
-        let snapshot = e.snapshot.clone();
-        let local = e.ordinal(e.local);
-        let w = e.weight;
-        let mut acc = if let Some(old) = previous.take() {
-            old
-        } else {
-            Leased {
-                lease: e
-                    .budget()
-                    .reserve(Lane::Accumulator, cost.accumulator)
-                    .await?,
-                data: Accumulator {
-                    sum: vec![0.; n],
-                    proof: Evidence::default(),
-                },
-            }
-        };
-        acc = e
-            .cpu(move || {
-                acc.data.proof = Evidence::default();
-                acc.data.proof.add(local, w)?;
-                acc.data.sum.truncate(n);
-                for (dst, &x) in acc.data.sum.iter_mut().zip(&snapshot.values()[r]) {
-                    *dst = f64::from(codec.precision().quantize_f32(x)?) * w as f64;
-                }
-                Ok(acc)
-            })
-            .await?;
-        let mut submitted = Vec::new();
-        let mut queued = std::collections::VecDeque::<Submission<N::Send, N::Recv>>::new();
-        let mut idle = Some(acc);
-        let mut validating = FuturesUnordered::new();
-        while pending > 0 || !operations.is_empty() || !queued.is_empty() || !validating.is_empty()
-        {
-            if idle.is_some()
-                && let Some(Submission { peer, body }) = queued.pop_front()
-            {
-                let acc = idle.take().unwrap();
-                let sender_id = peer.incoming.header.sender;
-                let j = e.ordinal(sender_id);
-                let weight = peer.incoming.header.weight;
-                let src = Source {
-                    peer: sender_id,
-                    chunk: k,
-                    reply: false,
-                    by: e.clock.deadline,
-                };
-                validating.push(async move {
-                    let result = e.decode(src, body, weight).await;
-                    (acc, peer, j, weight, result)
-                });
-            }
-            tokio::select! {
-                biased;
-                Some(job) = validating.next(), if !validating.is_empty() => {
-                    let (mut acc, mut peer, j, weight, decoded) = job;
-                    let accepted = match decoded {
-                        Ok(Some(values)) => acc.data.add(j, weight, &values.data).is_ok(),
-                        Err(err) if err.downcast_ref::<tokio::task::JoinError>().is_some() => return Err(err),
-                        _ => false,
-                    };
-                    idle = Some(acc);
-                    if accepted {
-                        peer.state.accept_chunk(k)?;
-                        hook!(e.local, Point::Commit(k));
-                        submitted.push(peer);
-                    } else {
-                        e.stats.lock().unwrap().retired_senders += 1;
-                    }
-                }
-                Some(result) = operations.next(), if !operations.is_empty() => {
-                    match result {
-                        Ok(Some(submission)) => queued.push_back(submission),
-                        Err(_) => e.stats.lock().unwrap().retired_senders += 1,
-                        Ok(None) => {}
-                    }
-                }
-                Some(inbound) = inbox.recv(), if pending > 0 => {
-                    pending -= 1;
-                    let peer = Participant { incoming: inbound, state: SenderState::AwaitOpen(e.clock.s) };
-                    operations.push(advance_legacy(e, peer, first, end, None));
-                }
-                _ = sleep_until(e.clock.initial()), if pending > 0 => {
-                    e.stats.lock().unwrap().retired_senders += pending;
-                    pending = 0;
-                }
-            }
-        }
-        let acc = idle.context("lost reducer accumulator")?;
-        let lease = e.budget().reserve(Lane::Broadcast, cost.wire).await?;
-        let (next, slot, response) = e
-            .cpu(move || {
-                let proof = acc.data.proof;
-                let mut slot = Slot::ZeroDenominator;
-                let mut bytes = vec![];
-                let mut evidence = None;
-                if proof.weight_sum > 0 {
-                    let values = acc
-                        .data
-                        .sum
-                        .iter()
-                        .map(|&v| {
-                            codec
-                                .precision()
-                                .quantize_f32((v / proof.weight_sum as f64) as f32)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    codec::encode_into(&values, codec, &mut bytes)?;
-                    evidence = Some(proof);
-                    slot = Slot::Mean { values, evidence };
-                }
-                let response = Arc::new(Leased {
-                    lease,
-                    data: Frame { bytes, evidence },
-                });
-                Ok((acc, slot, response))
-            })
-            .await?;
-        previous = Some(next);
-        if Instant::now() >= e.clock.deadline {
-            break;
-        }
-        e.record(k, slot)?;
-        if let Some(proof) = response.data.evidence
-            && proof.weight_sum > 0
-        {
-            receipt_chunks = receipt_chunks.saturating_add(1);
-            if e.weight > 0 && proof.contains(local) {
-                receipt_contributors.insert(e.local, e.weight);
-            }
-            for peer in &submitted {
-                let sender_id = peer.incoming.header.sender;
-                let w = peer.incoming.header.weight;
-                if w > 0 && proof.contains(e.ordinal(sender_id)) {
-                    receipt_contributors.insert(sender_id, w);
-                }
-            }
-        }
-        for peer in submitted {
-            operations.push(advance_legacy(e, peer, k + 1, end, Some(response.clone())));
-        }
-    }
-    drop(previous);
-    while let Some(result) = operations.next().await {
-        if result.is_err() {
-            e.stats.lock().unwrap().retired_senders += 1;
-        }
-    }
-    if receipt_chunks > 0 && !receipt_contributors.is_empty() && e.net.is_active() {
-        let key = e.group.key();
-        let rejected_senders = e
-            .stats
-            .lock()
-            .unwrap()
-            .sentinel_rejected_senders
-            .saturating_sub(rejected_before) as u32;
-        e.net.record_work_receipt(WorkReceipt {
-            issuer: e.local,
-            run_id: key.run_id,
-            stage_id: key.stage_id,
-            round: key.round,
-            group_id: key.group_id,
-            chunk_start: first,
-            chunk_end: end,
-            accepted_chunks: receipt_chunks,
-            rejected_senders,
-            contributors: receipt_contributors.into_iter().collect(),
-        });
-    }
-    Ok(())
-}
-
 /// Output of one partitioned AllReduce execution.
 pub(crate) type Output = (Vec<Option<Vec<f32>>>, Vec<Option<Evidence>>, TransferStats);
 
@@ -2336,7 +1955,6 @@ pub(crate) async fn execute<N: SpartaNet>(
     let e = Exchange {
         net: net.clone(),
         group: r.group.clone(),
-        flow: r.flow,
         clock: r.clock,
         local: r.id,
         weight,
@@ -2382,10 +2000,7 @@ pub(crate) async fn execute<N: SpartaNet>(
         };
         let local = async {
             if let Some(rx) = r.rx.take() {
-                match e.flow {
-                    ExchangeFlow::Legacy => reducer_legacy(&e, rx).await?,
-                    ExchangeFlow::Paced => reducer_paced(&e, rx).await?,
-                }
+                reducer_paced(&e, rx).await?;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -2464,8 +2079,8 @@ mod tests {
         tch::{Sparta, WireCodec, WirePrecision},
     };
 
-    /// Real frame parsing and decoding must agree on fault policy in both
-    /// directions. A transport reset alone is never evidence of bad data.
+    /// Scenario: A stream carries malformed headers or an invalid payload in either direction.
+    /// Guarantees: Enforcement follows the configured mode and resets alone are not bad data.
     #[tokio::test(start_paused = true)]
     async fn malformed_headers_and_payloads_follow_mode() -> Result<()> {
         let store = tch::nn::VarStore::new(tch::Device::Cpu);
@@ -2506,7 +2121,6 @@ mod tests {
                     let e = Exchange {
                         net: node.net(),
                         group: group.clone(),
-                        flow: ExchangeFlow::Legacy,
                         clock: RoundClock::new(&group)?,
                         local,
                         weight: 1,

@@ -107,9 +107,6 @@ pub(crate) struct PipelineConfig {
     pub timeout: Duration,
     /// `true` when operating on pre-commit guarded `agora/pipeline/2` (ADR 011 §8.5).
     pub guarded: bool,
-    /// `true` when ADR 012 §5 local peer scoring & 1-in-8 probing is enabled for this run.
-    /// Defaults to `false` so legacy `/1` and `/2` runs preserve exact ADR 008 routing/cooldowns (P0-1).
-    pub peer_scoring_enabled: bool,
 }
 
 impl PipelineConfig {
@@ -174,21 +171,12 @@ impl PipelineConfig {
             max_activation_bytes,
             timeout,
             guarded: false,
-            peer_scoring_enabled: false,
         })
     }
 
     /// Enables or disables guarded `agora/pipeline/2` pre-commit validation (ADR 011 §8.5).
     pub(crate) fn with_guarded(mut self, guarded: bool) -> Self {
         self.guarded = guarded;
-        self
-    }
-
-    /// Enables or disables ADR 012 §5 local peer scoring on this pipeline endpoint (decoupled from
-    /// `guarded` because pipeline ALPN and SPARTA run version are independent — P0-1).
-    #[allow(dead_code)]
-    pub(crate) fn with_peer_scoring(mut self, enabled: bool) -> Self {
-        self.peer_scoring_enabled = enabled;
         self
     }
 
@@ -287,11 +275,8 @@ impl PipelineSharedState {
     }
 
     /// Observes and immediately finalizes one standalone ADR 012 §5 `PipelineEdge` outcome
-    /// (gated on `enabled` so legacy `/1` and `/2` runs stay completely unaffected — P0-1).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_edge_score(
         &mut self,
-        enabled: bool,
         run_id: RunId,
         stage_id: StageId,
         peer: PeerId,
@@ -299,7 +284,7 @@ impl PipelineSharedState {
         outcome: ScoreOutcome,
         now: Duration,
     ) {
-        if !enabled || outcome == ScoreOutcome::NoChange {
+        if outcome == ScoreOutcome::NoChange {
             return;
         }
         let exch = edge_exchange_id(attempt);
@@ -1637,8 +1622,7 @@ async fn read_cut_tensor<R: RecvHalf>(
 /// fallback candidate when `allow_full` is true), filtering shape-incompatible capacities BEFORE
 /// truncating and deprioritizing the last failed route for alternate rotation (P1-24).
 ///
-/// When `cfg.peer_scoring_enabled` is `false`, uses the untouched legacy ADR 008 routing path
-/// (P0-1). Returns `(candidates, optional_probe_peer, min_slot_bytes)`.
+/// Returns candidate routes, the optional probe peer and the minimum slot size.
 #[allow(clippy::too_many_arguments)]
 fn select_edge_candidates(
     cfg: &PipelineConfig,
@@ -1675,33 +1659,10 @@ fn select_edge_candidates(
         .last_failed_route
         .get(&(cfg.run_id, target_stage))
         .copied();
-    if cfg.peer_scoring_enabled {
-        let active_calls = &shared.active_calls;
-        let cooldowns = &shared.cooldowns;
-        let scores = &mut shared.scores;
-        let plan = dir.route_candidates_scored_plan(
-            cfg.run_id,
-            cfg.pipeline.digest(),
-            cfg.pipeline.stage_count(),
-            cfg.limits,
-            target_stage,
-            self_peer,
-            &attempt_bytes,
-            now_unix_us,
-            None,
-            is_banned,
-            &excluded,
-            cooldowns,
-            now_mono,
-            |p| active_calls.get(p).copied().unwrap_or(0),
-            allow_full,
-            last_failed,
-            scores,
-        );
-        return Ok((plan.candidates, plan.probe_peer, min_slot));
-    }
-
-    let mut ranked = dir.route_candidates(
+    let active_calls = &shared.active_calls;
+    let cooldowns = &shared.cooldowns;
+    let scores = &mut shared.scores;
+    let plan = dir.route_candidates_scored_plan(
         cfg.run_id,
         cfg.pipeline.digest(),
         cfg.pipeline.stage_count(),
@@ -1713,45 +1674,14 @@ fn select_edge_candidates(
         None,
         is_banned,
         &excluded,
-        &shared.cooldowns,
+        cooldowns,
         now_mono,
-        |p| shared.active_calls.get(p).copied().unwrap_or(0),
+        |p| active_calls.get(p).copied().unwrap_or(0),
+        allow_full,
+        last_failed,
+        scores,
     );
-    // Rotate last failed peer to the back of its role class if alternatives exist (P1-24).
-    if let Some(prev_bad) = last_failed
-        && let Some(pos) = ranked.iter().position(|f| f.record.peer == prev_bad)
-    {
-        let role = ranked[pos].record.role;
-        let same_role_count = ranked.iter().filter(|f| f.record.role == role).count();
-        if same_role_count > 1 {
-            let item = ranked.remove(pos);
-            let insert_at = ranked
-                .iter()
-                .rposition(|f| f.record.role == role)
-                .map_or(ranked.len(), |i| i + 1);
-            ranked.insert(insert_at, item);
-        }
-    }
-    let mut picked = Vec::with_capacity(3);
-    let mut partials = 0usize;
-    let mut fulls = 0usize;
-    for f in ranked {
-        match f.record.role {
-            ContactRole::Partial(_) if partials < 2 => {
-                partials += 1;
-                picked.push(f);
-            }
-            ContactRole::Full if allow_full && fulls < 1 => {
-                fulls += 1;
-                picked.push(f);
-            }
-            _ => {}
-        }
-        if partials == 2 && (!allow_full || fulls == 1) {
-            break;
-        }
-    }
-    Ok((picked, None, min_slot))
+    Ok((plan.candidates, plan.probe_peer, min_slot))
 }
 
 /// Active child edge connection established during reservation (`Admitted` + `Ready` received).
@@ -1884,7 +1814,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                 now_pre,
             ) {
                 false
-            } else if cfg.peer_scoring_enabled {
+            } else {
                 match st.scores.classify(edge_key, now_pre) {
                     ScoreClass::Accept => true,
                     ScoreClass::Choked => {
@@ -1893,21 +1823,15 @@ async fn reserve_child_edge<N: PipelineNet>(
                     }
                     ScoreClass::Graylisted => false,
                 }
-            } else {
-                true
             }
         };
         if !pin_ok {
             continue;
         }
-        let score_pin = if cfg.peer_scoring_enabled {
-            let Some(sp) = ScorePinGuard::try_acquire(shared, edge_key, now_pre) else {
-                continue;
-            };
-            Some(sp)
-        } else {
-            None
+        let Some(sp) = ScorePinGuard::try_acquire(shared, edge_key, now_pre) else {
+            continue;
         };
+        let score_pin = Some(sp);
         // Acquire scratch pair BEFORE opening stream (P1-31).
         let Some((tx_lease, rx_lease)) = net
             .budget()
@@ -1920,7 +1844,7 @@ async fn reserve_child_edge<N: PipelineNet>(
         };
         let call_guard = ActiveCallGuard::new(shared.clone(), target_peer);
         // P1-13: Stamp `last_probed` ONLY once post-pin validation & scratch reservation succeed!
-        if cfg.peer_scoring_enabled {
+        {
             shared
                 .lock()
                 .unwrap()
@@ -1960,15 +1884,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                         pinned_fact.record.epoch,
                         now,
                     );
-                    st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
-                        cfg.run_id,
-                        to,
-                        target_peer,
-                        attempt,
-                        outcome,
-                        now,
-                    );
+                    st.commit_edge_score(cfg.run_id, to, target_peer, attempt, outcome, now);
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
                 last_err = err;
@@ -2051,15 +1967,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                     pinned_fact.record.epoch,
                     now,
                 );
-                st.commit_edge_score(
-                    cfg.peer_scoring_enabled,
-                    cfg.run_id,
-                    to,
-                    target_peer,
-                    attempt,
-                    outcome,
-                    now,
-                );
+                st.commit_edge_score(cfg.run_id, to, target_peer, attempt, outcome, now);
                 st.last_failed_route.insert((cfg.run_id, to), target_peer);
             }
             // P1-21: Partial Open write may have been received by the peer; never hedge!
@@ -2126,7 +2034,6 @@ async fn reserve_child_edge<N: PipelineNet>(
                         let now = net.now();
                         let mut st = shared.lock().unwrap();
                         st.commit_edge_score(
-                            cfg.peer_scoring_enabled,
                             cfg.run_id,
                             to,
                             target_peer,
@@ -2156,7 +2063,6 @@ async fn reserve_child_edge<N: PipelineNet>(
                         now,
                     );
                     st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         to,
                         target_peer,
@@ -2186,15 +2092,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                         pinned_fact.record.epoch,
                         now,
                     );
-                    st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
-                        cfg.run_id,
-                        to,
-                        target_peer,
-                        attempt,
-                        outcome,
-                        now,
-                    );
+                    st.commit_edge_score(cfg.run_id, to, target_peer, attempt, outcome, now);
                     st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 }
                 // P1-21: Child may have already admitted Open before timeout/disconnect -> NEVER hedge!
@@ -2231,15 +2129,7 @@ async fn reserve_child_edge<N: PipelineNet>(
                     pinned_fact.record.epoch,
                     now,
                 );
-                st.commit_edge_score(
-                    cfg.peer_scoring_enabled,
-                    cfg.run_id,
-                    to,
-                    target_peer,
-                    attempt,
-                    outcome,
-                    now,
-                );
+                st.commit_edge_score(cfg.run_id, to, target_peer, attempt, outcome, now);
                 st.last_failed_route.insert((cfg.run_id, to), target_peer);
                 return Err(ReserveEdgeError::TerminalAttempt(wire_err.into_error()));
             }
@@ -2263,7 +2153,6 @@ async fn reserve_child_edge<N: PipelineNet>(
                         let now = net.now();
                         let mut st = shared.lock().unwrap();
                         st.commit_edge_score(
-                            cfg.peer_scoring_enabled,
                             cfg.run_id,
                             to,
                             target_peer,
@@ -2322,7 +2211,6 @@ async fn reserve_child_edge<N: PipelineNet>(
                     let now = net.now();
                     let mut st = shared.lock().unwrap();
                     st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         to,
                         target_peer,
@@ -3214,7 +3102,6 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                 st.cooldowns
                     .record_success(cfg.run_id, local_end, child.peer, child.pin.epoch);
                 st.commit_edge_score(
-                    cfg.peer_scoring_enabled,
                     cfg.run_id,
                     local_end,
                     child.peer,
@@ -3277,15 +3164,7 @@ pub(crate) async fn drive_attempt<N: PipelineNet, H: PipelineOwnerPort>(
                     .insert((cfg.run_id, local_end), child.peer);
             }
             if let Some(outcome) = child_fault {
-                st.commit_edge_score(
-                    cfg.peer_scoring_enabled,
-                    cfg.run_id,
-                    local_end,
-                    child.peer,
-                    attempt,
-                    outcome,
-                    now,
-                );
+                st.commit_edge_score(cfg.run_id, local_end, child.peer, attempt, outcome, now);
             }
             drop(st);
             if commit_sent {
@@ -3386,8 +3265,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         Err(w) => {
             if matches!(w, WireError::Protocol(_)) {
                 guard.set_code(RESET_PROTOCOL);
-                if cfg.peer_scoring_enabled
-                    && let ContactRole::Partial(k) = cfg.role
+                if let ContactRole::Partial(k) = cfg.role
                     && k > 0
                 {
                     let now = net.now();
@@ -3427,8 +3305,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
             .await;
             let _ = guard.tx.as_mut().unwrap().finish();
             guard.set_code(RESET_PROTOCOL);
-            if cfg.peer_scoring_enabled
-                && let ContactRole::Partial(k) = cfg.role
+            if let ContactRole::Partial(k) = cfg.role
                 && k > 0
             {
                 let now = net.now();
@@ -3516,10 +3393,9 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         )
         .await;
         guard.set_code(RESET_PROTOCOL);
-        if cfg.peer_scoring_enabled {
+        {
             let now = net.now();
             shared.lock().unwrap().commit_edge_score(
-                true,
                 cfg.run_id,
                 body.from,
                 remote,
@@ -3605,12 +3481,10 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 RejectCode::Busy,
                 "quarantined: upstream sender under local SENTINEL quarantine",
             ))
-        } else if cfg.peer_scoring_enabled
-            && matches!(
-                st.scores.classify(inbound_score_key, now),
-                ScoreClass::Graylisted | ScoreClass::Choked
-            )
-        {
+        } else if matches!(
+            st.scores.classify(inbound_score_key, now),
+            ScoreClass::Graylisted | ScoreClass::Choked
+        ) {
             Some((
                 RejectCode::Busy,
                 "score_refused: upstream caller choked or graylisted on PipelineEdge",
@@ -3656,8 +3530,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
     let slot_reserved = {
         let now = net.now();
         let mut st = shared.lock().unwrap();
-        let score_ok = !cfg.peer_scoring_enabled
-            || st.scores.classify(inbound_score_key, now) == ScoreClass::Accept;
+        let score_ok = st.scores.classify(inbound_score_key, now) == ScoreClass::Accept;
         if !score_ok
             || st.incoming_admitted >= 1
             || st.active_callers.contains(&remote)
@@ -3692,11 +3565,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
         shared: shared.clone(),
         remote,
     };
-    let _inbound_score_pin = if cfg.peer_scoring_enabled {
-        ScorePinGuard::try_acquire(shared, inbound_score_key, net.now())
-    } else {
-        None
-    };
+    let _inbound_score_pin = ScorePinGuard::try_acquire(shared, inbound_score_key, net.now());
 
     // Helper: reserve child while continuously monitoring BOTH parent send half (`stopped()`)
     // AND idle parent receive half (cancel-safe lookahead: parent MUST stay silent before Ready, P1-27).
@@ -5415,7 +5284,6 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 let mut clean_peers = vec![(remote, body.from, CutDirection::Forward)];
                 // P0-11: Reward clean validated inbound service symmetrically!
                 st.commit_edge_score(
-                    cfg.peer_scoring_enabled,
                     cfg.run_id,
                     body.from,
                     remote,
@@ -5427,7 +5295,6 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                     st.cooldowns
                         .record_success(cfg.run_id, local_end, c.peer, c.pin.epoch);
                     st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
                         cfg.run_id,
                         local_end,
                         c.peer,
@@ -5483,15 +5350,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                 let now = net.now();
                 let mut st = shared.lock().unwrap();
                 if let Some(pf) = parent_fault {
-                    st.commit_edge_score(
-                        cfg.peer_scoring_enabled,
-                        cfg.run_id,
-                        body.from,
-                        remote,
-                        body.attempt,
-                        pf,
-                        now,
-                    );
+                    st.commit_edge_score(cfg.run_id, body.from, remote, body.attempt, pf, now);
                 }
                 if let Some(c) = &child {
                     if child_fault != Some(ScoreOutcome::SentinelRejection) {
@@ -5505,15 +5364,7 @@ pub(crate) async fn serve_edge<N: PipelineNet, H: PipelineOwnerPort>(
                         st.last_failed_route.insert((cfg.run_id, local_end), c.peer);
                     }
                     if let Some(cf) = child_fault {
-                        st.commit_edge_score(
-                            cfg.peer_scoring_enabled,
-                            cfg.run_id,
-                            local_end,
-                            c.peer,
-                            body.attempt,
-                            cf,
-                            now,
-                        );
+                        st.commit_edge_score(cfg.run_id, local_end, c.peer, body.attempt, cf, now);
                     }
                 }
             }
