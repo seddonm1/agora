@@ -1593,6 +1593,62 @@ pub(crate) mod unix_impl {
         Ok(())
     }
 
+    fn acquire_custody_lock(
+        dir_fd: &OwnedFd,
+        dir_path: &Path,
+        expected_dev: u64,
+        init: bool,
+    ) -> Result<File> {
+        let c_lock = CString::new(LOCK_NAME)?;
+        let lock_path = dir_path.join(LOCK_NAME);
+        let flags = libc::O_RDWR
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if init {
+                libc::O_CREAT | libc::O_EXCL
+            } else {
+                0
+            };
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_lock.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(anyhow::Error::from(std::io::Error::last_os_error())
+                .context(format!("opening custody lock '{}'", lock_path.display())));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let st_open = fstat_fd(file.as_raw_fd())?;
+        check_private_file_stat(&st_open, &lock_path, expected_dev)?;
+        ensure!(st_open.st_mode & 0o7777 == 0o600, "LOCK requires 0600");
+        if init {
+            sync_fd(dir_fd, dir_path)?;
+        }
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => anyhow::anyhow!(
+                "state directory '{}' is already locked by another running process",
+                dir_path.display()
+            ),
+            std::fs::TryLockError::Error(ioe) => anyhow::Error::from(ioe).context(format!(
+                "acquiring exclusive OS lock on '{}'",
+                lock_path.display()
+            )),
+        })?;
+        let st_dir = fstatat_nofollow(dir_fd.as_raw_fd(), &c_lock)
+            .with_context(|| format!("rechecking lock inode '{}'", lock_path.display()))?;
+        ensure!(
+            st_dir.st_dev == st_open.st_dev && st_dir.st_ino == st_open.st_ino,
+            "state lock '{}' was replaced while locking",
+            lock_path.display()
+        );
+        check_private_file_stat(&st_dir, &lock_path, expected_dev)?;
+        Ok(file)
+    }
+
     fn private_custody_files(
         dir: &Path,
         init: bool,
@@ -1605,21 +1661,19 @@ pub(crate) mod unix_impl {
             fstat_fd(fd.as_raw_fd())?.st_mode & 0o7777 == 0o700,
             "custody requires 0700"
         );
+        // Acquire exclusive LOCK BEFORE listing entries so concurrent Init/Open cannot race
+        // on directory contents and Open never spuriously recreates a missing LOCK.
+        let lock = acquire_custody_lock(&fd, dir, dev, init)?;
         let entries = list_top_level_names(&fd)?;
         ensure!(
             if init {
-                entries.is_empty()
+                entries.len() == 1 && entries[0] == LOCK_NAME
             } else {
                 entries.len() == file_names.len() + 1
                     && entries.iter().any(|s| s == LOCK_NAME)
                     && file_names.iter().all(|n| entries.iter().any(|s| s == n))
             },
             "missing or ambiguous signing state"
-        );
-        let lock = acquire_exclusive_lock(&fd, dir, dev)?;
-        ensure!(
-            fstat_fd(lock.as_raw_fd())?.st_mode & 0o7777 == 0o600,
-            "LOCK requires 0600"
         );
         let open = |name: &str| -> Result<File> {
             let c = CString::new(name)?;

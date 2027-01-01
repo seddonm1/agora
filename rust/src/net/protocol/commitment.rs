@@ -8,7 +8,7 @@
 
 use super::{
     AveragingMode, GroupId, MAX_PEERS, PeerId, RunId,
-    matchmaking::GlobalChunkIndex,
+    matchmaking::{GlobalChunkIndex, MAX_V3_CHUNK_ELEMS},
     sentinel::{
         AGGREGATION_SCALE_B, MAX_DECLARED_WEIGHT_W, MAX_TOTAL_AGGREGATION_WEIGHT,
         compute_aggregation_weights,
@@ -19,10 +19,7 @@ use crate::{
     models::spec::Digest,
     tch::{
         WireCodec, WirePrecision,
-        codec::{
-            MAX_CHUNK_ELEMS, canonical_scalar_bytes, decode_canonical_frame,
-            quantize_canonical_scalar_bytes,
-        },
+        codec::{canonical_scalar_bytes, decode_canonical_frame, quantize_canonical_scalar_bytes},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -154,7 +151,7 @@ impl MerkleBranch {
             k.0
         );
         ensure!(
-            (1..=MAX_CHUNK_ELEMS as u32).contains(&elements),
+            (1..=MAX_V3_CHUNK_ELEMS as u32).contains(&elements),
             "invalid element count {elements}"
         );
         ensure!(
@@ -228,7 +225,7 @@ impl SnapshotMerkleTree {
         let mut level0 = Vec::with_capacity(padded);
         for (idx, &(elements, ref digest)) in leaves.iter().enumerate() {
             ensure!(
-                (1..=MAX_CHUNK_ELEMS as u32).contains(&elements),
+                (1..=MAX_V3_CHUNK_ELEMS as u32).contains(&elements),
                 "chunk {idx} invalid element count {elements}"
             );
             level0.push(leaf_hash(idx as u32, elements, digest));
@@ -254,8 +251,10 @@ impl SnapshotMerkleTree {
     }
 
     /// Builds a [`SnapshotMerkleTree`] directly from canonical scalar byte slices
-    /// (`canonical_scalar_bytes.len() == 4 * elements`) in global chunk order `0..n`.
-    pub fn from_canonical_chunks(chunks: &[&[u8]]) -> Result<Self> {
+    /// (`canonical_scalar_bytes.len() == 4 * elements`) in global chunk order `0..n`,
+    /// validating every 4-byte LE IEEE binary32 scalar against `group_precision` (finite,
+    /// no `-0.0` bits, and quantized bitwise for `group_precision`).
+    pub fn from_canonical_chunks(chunks: &[&[u8]], group_precision: WirePrecision) -> Result<Self> {
         let mut leaves = Vec::with_capacity(chunks.len());
         for (idx, bytes) in chunks.iter().enumerate() {
             ensure!(
@@ -264,6 +263,23 @@ impl SnapshotMerkleTree {
                 bytes.len()
             );
             let elements = u32::try_from(bytes.len() / 4).context("chunk elements overflow u32")?;
+            ensure!(
+                (1..=MAX_V3_CHUNK_ELEMS as u32).contains(&elements),
+                "chunk {idx} invalid element count {elements}"
+            );
+            for raw in bytes.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(*raw);
+                ensure!(
+                    bits != 0x8000_0000,
+                    "chunk {idx} contains non-normalized -0.0 bits"
+                );
+                let val = f32::from_bits(bits);
+                let q = group_precision.quantize_f32(val)?;
+                ensure!(
+                    bits == q.to_bits(),
+                    "chunk {idx} contains non-canonical scalar 0x{bits:08x} for {group_precision:?}"
+                );
+            }
             leaves.push((elements, payload_hash(bytes)));
         }
         Self::from_leaf_payloads(&leaves)
@@ -795,6 +811,85 @@ impl DictionaryPinCache {
     }
 }
 
+/// Per-stream dictionary delta tracker enforcing ADR 012 §7.3's stream-local rules
+/// atop the shared agreement-scoped [`DictionaryPinCache`]:
+/// 1. Rejects duplicate dictionary entries within the same result stream.
+/// 2. Requires every positive bitmap index used on this stream to have been supplied
+///    by a delta on **this** stream before first use (eliminating cross-stream arrival
+///    order splits).
+#[derive(Clone, Debug, Default)]
+pub struct ResultStreamDictionary {
+    stream_seen: [u8; 32],
+}
+
+impl ResultStreamDictionary {
+    /// Creates an empty per-stream tracker for a newly opened result stream.
+    pub const fn new() -> Self {
+        Self {
+            stream_seen: [0u8; 32],
+        }
+    }
+
+    /// Returns `true` if roster index `index` has already been supplied on this stream.
+    pub const fn has_seen(&self, index: u8) -> bool {
+        (self.stream_seen[(index / 8) as usize] & (1 << (index % 8))) != 0
+    }
+
+    /// Atomically validates a wire-encoded dictionary delta for this stream against
+    /// `cache`, rejecting duplicates on this stream and cross-stream substitutions.
+    pub fn apply_delta_bytes(
+        &mut self,
+        cache: &mut DictionaryPinCache,
+        bytes: &[u8],
+    ) -> Result<usize> {
+        let entries = decode_dictionary_delta(bytes)?;
+        self.apply_entries(cache, &entries)
+    }
+
+    /// Atomically validates a slice of strictly ascending [`DictionaryEntry`] items for
+    /// this stream against `cache`, rejecting duplicates on this stream before mutating state.
+    pub fn apply_entries(
+        &mut self,
+        cache: &mut DictionaryPinCache,
+        entries: &[DictionaryEntry],
+    ) -> Result<usize> {
+        for entry in entries {
+            ensure!(
+                !self.has_seen(entry.index),
+                "duplicate dictionary entry for roster index {} on result stream",
+                entry.index
+            );
+        }
+        let newly_pinned = cache.apply_entries(entries)?;
+        for entry in entries {
+            self.stream_seen[(entry.index / 8) as usize] |= 1 << (entry.index % 8);
+        }
+        Ok(newly_pinned)
+    }
+
+    /// Reconstructs the ADR 012 §7.3 transcript after requiring that EVERY positive bit
+    /// in `bitmap` was supplied on **this** result stream before use.
+    pub fn reconstruct_input_digest(
+        &self,
+        cache: &DictionaryPinCache,
+        k: GlobalChunkIndex,
+        bitmap: &[u8; 32],
+        weight_sum: u128,
+        baselines: &BTreeSet<PeerId>,
+    ) -> Result<ReconstructedTranscript> {
+        for (byte_idx, (&bm, &seen)) in bitmap.iter().zip(&self.stream_seen).enumerate() {
+            let missing = bm & !seen;
+            if missing != 0 {
+                let bit = byte_idx * 8 + missing.trailing_zeros() as usize;
+                bail!(
+                    "positive bitmap references roster index {bit} not supplied in this result stream's dictionary deltas"
+                );
+            }
+        }
+        cache.reconstruct_input_digest(k, bitmap, weight_sum, baselines)
+    }
+}
+
 /// Role of the reducer signing a [`ChunkCommitment`] (ADR 012 §8.1).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1020,7 +1115,7 @@ impl ChunkCommitment {
             self.chunk_index.0
         );
         ensure!(
-            (1..=MAX_CHUNK_ELEMS as u32).contains(&self.elements),
+            (1..=MAX_V3_CHUNK_ELEMS as u32).contains(&self.elements),
             "scheduled element count {} out of bounds",
             self.elements
         );
@@ -1032,19 +1127,36 @@ impl ChunkCommitment {
                     .iter()
                     .map(|b| u128::from(b.count_ones()))
                     .sum();
-                ensure!(pos_count >= 1, "Mean commitment requires positive bitmap");
+                let min_base = if self.role == CommitmentRole::Backup {
+                    2u128
+                } else {
+                    1u128
+                };
+                ensure!(
+                    pos_count >= min_base,
+                    "{:?} Mean commitment requires at least {min_base} positive bit(s)",
+                    self.role
+                );
+                let scale = u128::from(AGGREGATION_SCALE_B);
+                let min_sum = min_base * scale + (pos_count - min_base);
                 let max_for_count = pos_count
-                    .saturating_mul(u128::from(AGGREGATION_SCALE_B))
+                    .saturating_mul(scale)
                     .saturating_mul(u128::from(MAX_DECLARED_WEIGHT_W));
                 ensure!(
-                    self.weight_sum >= pos_count
+                    self.weight_sum >= min_sum
                         && self.weight_sum < MAX_TOTAL_AGGREGATION_WEIGHT
-                        && self.weight_sum <= max_for_count,
-                    "Mean weight_sum {} inconsistent with {pos_count} positive bits",
-                    self.weight_sum
+                        && self.weight_sum <= max_for_count
+                        && (pos_count != min_base || self.weight_sum.is_multiple_of(scale)),
+                    "Mean weight_sum {} inconsistent with {:?} and {pos_count} positive bits",
+                    self.weight_sum,
+                    self.role
                 );
             }
             CommitmentKind::ZeroDenominator => {
+                ensure!(
+                    self.role != CommitmentRole::Backup,
+                    "Backup role cannot sign ZeroDenominator (ADR 012 §§7.2, 8.1, 12.3)"
+                );
                 ensure!(
                     self.positive_bitmap == [0u8; 32],
                     "ZeroDenominator must have all-zero positive_bitmap"
@@ -1523,28 +1635,71 @@ impl Proof3 {
     }
 }
 
-/// Bounded in-memory equivocation detector that pairs conflicting verified
+/// Bounded per-reducer equivocation detector that pairs conflicting verified
 /// [`SignedChunkCommitment`]s for the exact same [`ObligationKey`] into a [`VerifiedProof3`].
+///
+/// Isolates FIFO eviction per reducer public key so a noisy or malicious peer can never
+/// evict another reducer's active obligations (P1-6), and optionally restricts tracking
+/// to admitted members or active agreements.
 #[derive(Debug)]
 pub struct EquivocationDetector {
     org: Digest,
     run_id: RunId,
-    max_entries: usize,
+    max_reducers: usize,
+    max_entries_per_reducer: usize,
+    require_admitted: bool,
+    admitted: BTreeSet<PeerId>,
     seen: BTreeMap<ObligationKey, SignedChunkCommitment>,
-    order: VecDeque<ObligationKey>,
+    per_reducer: BTreeMap<PeerId, VecDeque<ObligationKey>>,
+    reducer_order: VecDeque<PeerId>,
 }
 
 impl EquivocationDetector {
-    /// Creates a bounded detector scoped to `(org, run_id)`.
-    pub fn new(org: Digest, run_id: RunId, max_entries: usize) -> Result<Self> {
-        ensure!(max_entries > 0, "max_entries must be > 0");
+    /// Creates a bounded per-reducer detector scoped to `(org, run_id)`.
+    pub fn new(
+        org: Digest,
+        run_id: RunId,
+        max_reducers: usize,
+        max_entries_per_reducer: usize,
+    ) -> Result<Self> {
+        ensure!(max_reducers > 0, "max_reducers must be > 0");
+        ensure!(
+            max_entries_per_reducer > 0,
+            "max_entries_per_reducer must be > 0"
+        );
         Ok(Self {
             org,
             run_id,
-            max_entries,
+            max_reducers,
+            max_entries_per_reducer,
+            require_admitted: false,
+            admitted: BTreeSet::new(),
             seen: BTreeMap::new(),
-            order: VecDeque::with_capacity(max_entries.min(4096)),
+            per_reducer: BTreeMap::new(),
+            reducer_order: VecDeque::new(),
         })
+    }
+
+    /// Enables or disables strict admitted-member filtering for tracked obligations.
+    pub fn set_require_admitted(&mut self, require: bool) {
+        self.require_admitted = require;
+    }
+
+    /// Registers an admitted member key eligible to hold detector slots.
+    pub fn admit_member(&mut self, peer: PeerId) {
+        self.admitted.insert(peer);
+    }
+
+    /// Evicts all cached obligations belonging to a retired `agreement_digest`.
+    pub fn evict_agreement(&mut self, agreement_digest: &Digest) {
+        self.seen
+            .retain(|k, _| k.agreement_digest != *agreement_digest);
+        for queue in self.per_reducer.values_mut() {
+            queue.retain(|k| k.agreement_digest != *agreement_digest);
+        }
+        self.per_reducer.retain(|_, q| !q.is_empty());
+        self.reducer_order
+            .retain(|p| self.per_reducer.contains_key(p));
     }
 
     /// Observes a [`SignedChunkCommitment`], verifying its signature and scope first.
@@ -1557,6 +1712,9 @@ impl EquivocationDetector {
             commitment.org == self.org && commitment.run_id == self.run_id,
             "statement scope disagrees with detector"
         );
+        if self.require_admitted && !self.admitted.contains(&commitment.reducer) {
+            bail!("unadmitted reducer cannot allocate EquivocationDetector slots");
+        }
         let key = commitment.obligation_key();
         if let Some(&prior) = self.seen.get(&key) {
             if prior.payload == signed.payload {
@@ -1565,17 +1723,31 @@ impl EquivocationDetector {
             let proof = Proof3::from_pair(prior, signed, &self.org, &self.run_id)?;
             return Ok(Some(proof));
         }
-        if self.seen.len() >= self.max_entries
-            && let Some(oldest) = self.order.pop_front()
+        let reducer = commitment.reducer;
+        if !self.per_reducer.contains_key(&reducer) {
+            if self.per_reducer.len() >= self.max_reducers
+                && let Some(evicted_reducer) = self.reducer_order.pop_front()
+                && let Some(evicted_keys) = self.per_reducer.remove(&evicted_reducer)
+            {
+                for k in evicted_keys {
+                    self.seen.remove(&k);
+                }
+            }
+            self.per_reducer.insert(reducer, VecDeque::new());
+            self.reducer_order.push_back(reducer);
+        }
+        let queue = self.per_reducer.get_mut(&reducer).expect("inserted above");
+        if queue.len() >= self.max_entries_per_reducer
+            && let Some(oldest) = queue.pop_front()
         {
             self.seen.remove(&oldest);
         }
         self.seen.insert(key, signed);
-        self.order.push_back(key);
+        queue.push_back(key);
         Ok(None)
     }
 
-    /// Returns the number of tracked obligation entries currently cached.
+    /// Returns the total number of tracked obligation entries currently cached.
     pub fn len(&self) -> usize {
         self.seen.len()
     }
@@ -2112,7 +2284,7 @@ mod tests {
         assert_eq!(verified_mz.target, peer);
 
         // 6. EquivocationDetector ignores replays & different roles, catches split claims.
-        let mut detector = EquivocationDetector::new(org, run_id, 16)?;
+        let mut detector = EquivocationDetector::new(org, run_id, 16, 16)?;
         assert!(detector.observe(s_primary)?.is_none());
         assert!(detector.observe(s_primary)?.is_none());
         let mut audit = base_mean;
@@ -2127,6 +2299,281 @@ mod tests {
             .observe(s_split)?
             .expect("split claim must trigger Proof3");
         assert_eq!(caught.proof_id, verified.proof_id);
+        Ok(())
+    }
+
+    /// Scenario: Exercise all Wave 2 review regressions (P1-1, P1-2, P1-6, P2-1, P2-4):
+    /// out-of-profile `elements > 524_288`, impossible `Mean` weight sums, `Backup + ZeroDenominator`,
+    /// under-quorum `Backup + Mean`, identical-payload distinct-sig `Proof3`, non-strict malleable
+    /// Ed25519 signature, `pad_hash` leaf substitution, swapped Merkle siblings, unnormalized
+    /// canonical bytes, full 256-Normal 26,884-byte delta, per-stream `ResultStreamDictionary`
+    /// duplicate & omitted-delta rejection, and per-reducer `EquivocationDetector` isolation.
+    /// Guarantees: Every malformed or adversarial input fails closed, 256 Normals fit in exact
+    /// 26,884 bytes, and a noisy peer cannot evict another reducer's active obligations.
+    #[test]
+    fn wave2_review_regressions_bounds_streams_malleability_and_isolation() -> Result<()> {
+        let key = golden_key();
+        let peer = *key.public().as_bytes();
+        let other_key = SecretKey::from_bytes(&[0x55; 32]);
+        let other_peer = *other_key.public().as_bytes();
+        let org = [0x11; 32];
+        let run_id = [0x22; 32];
+        let view = [0x33; 32];
+        let agreement = [0x44; 32];
+        let group = [0x55; 16];
+
+        // P1-1: elements > 524_288 and 0 rejected across ChunkCommitment, MerkleBranch, and Tree.
+        assert!(
+            SnapshotMerkleTree::from_leaf_payloads(&[(MAX_V3_CHUNK_ELEMS as u32 + 1, [0; 32])])
+                .is_err()
+        );
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0x01;
+        let mut c = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view_digest: view,
+            agreement_digest: agreement,
+            stage: 0,
+            round: 1,
+            group_id: group,
+            chunk_index: GlobalChunkIndex(0),
+            reducer: peer,
+            elements: MAX_V3_CHUNK_ELEMS as u32 + 1,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [0x66; 32],
+            mean_hash: [0x77; 32],
+        };
+        assert!(c.validate().is_err());
+        c.elements = 0;
+        assert!(c.validate().is_err());
+        c.elements = 3;
+        c.stage = 16;
+        assert!(c.validate().is_err());
+        c.stage = 0;
+        c.round = 0;
+        assert!(c.validate().is_err());
+        c.round = 1;
+
+        // P1-1: Impossible Mean weight_sum (< 1024 for 1 bit, or non-multiple of 1024 for 1 bit).
+        c.weight_sum = 1;
+        assert!(c.validate().is_err());
+        c.weight_sum = 1025;
+        assert!(c.validate().is_err());
+        c.weight_sum = 1024;
+        c.validate()?;
+
+        // P1-1: Backup + ZeroDenominator rejected, Backup + Mean requires >= 2 bits and valid sum.
+        assert!(
+            ChunkCommitment::zero_denominator(
+                CommitmentRole::Backup,
+                CommitmentPrecision::Fp24,
+                org,
+                run_id,
+                view,
+                agreement,
+                0,
+                1,
+                group,
+                GlobalChunkIndex(0),
+                peer,
+                3,
+            )
+            .is_err()
+        );
+        let mut b_mean = c;
+        b_mean.role = CommitmentRole::Backup;
+        assert!(b_mean.validate().is_err()); // only 1 bit
+        b_mean.positive_bitmap[0] = 0x03; // 2 bits
+        b_mean.weight_sum = 2049; // 2 bits => both baselines => must be multiple of 1024
+        assert!(b_mean.validate().is_err());
+        b_mean.weight_sum = 2048;
+        b_mean.validate()?;
+        b_mean.positive_bitmap[0] = 0x07; // 3 bits (2 baselines + 1 newcomer)
+        b_mean.weight_sum = 2048; // < 2048 + 1
+        assert!(b_mean.validate().is_err());
+        b_mean.weight_sum = 2049;
+        b_mean.validate()?;
+
+        // Corrupted ZeroDenominator fields rejected.
+        let mut z = ChunkCommitment::zero_denominator(
+            CommitmentRole::Primary,
+            CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view,
+            agreement,
+            0,
+            1,
+            group,
+            GlobalChunkIndex(0),
+            peer,
+            3,
+        )?;
+        z.mean_hash[0] = 1;
+        assert!(z.validate().is_err());
+        z.mean_hash[0] = 0;
+        z.input_digest[0] ^= 1;
+        assert!(z.validate().is_err());
+
+        // P2-4: Identical 326-byte payload + distinct signature bytes rejected in Proof3.
+        let s1 = SignedChunkCommitment::sign(&c, &key)?;
+        let mut s1_diff_sig = s1;
+        s1_diff_sig.signature[0] ^= 1;
+        assert!(Proof3::from_pair(s1, s1_diff_sig, &org, &run_id).is_err());
+        let forced = Proof3 {
+            first: s1,
+            second: s1_diff_sig,
+        };
+        assert!(forced.verify(&org, &run_id).is_err());
+
+        // P2-4: Malleable / non-canonical Ed25519 signature (S >= L: high bits set in scalar) rejected.
+        let mut bad_sig = s1;
+        // Adding curve order L (or setting top nibble 0xf0 of S) produces S >= L.
+        bad_sig.signature[63] |= 0xf0;
+        assert!(bad_sig.verify().is_err());
+
+        // P2-1 + P2-4: from_canonical_chunks rejects -0.0 bits & unquantized FP24; swapped branch fails.
+        let neg_zero_raw = (-0.0f32).to_le_bytes();
+        assert!(
+            SnapshotMerkleTree::from_canonical_chunks(&[&neg_zero_raw], WirePrecision::Fp24)
+                .is_err()
+        );
+        let non_fp24_raw = f32::from_bits(0x3f80_0001).to_le_bytes();
+        assert!(
+            SnapshotMerkleTree::from_canonical_chunks(&[&non_fp24_raw], WirePrecision::Fp24)
+                .is_err()
+        );
+        let valid_canon = canonical_scalar_bytes(&[1.0, -0.0, -2.0], WirePrecision::Fp24)?;
+        let t_canon =
+            SnapshotMerkleTree::from_canonical_chunks(&[&valid_canon], WirePrecision::Fp24)?;
+        assert_eq!(t_canon.height(), 0);
+
+        let t3 = SnapshotMerkleTree::from_f32_chunks(
+            &[&[1.0f32], &[2.0f32], &[3.0f32]],
+            WirePrecision::Fp24,
+        )?;
+        let mut swapped = t3.branch(GlobalChunkIndex(2))?;
+        swapped.siblings.swap(0, 1);
+        let p2 = payload_hash(&canonical_scalar_bytes(&[3.0], WirePrecision::Fp24)?);
+        assert!(
+            swapped
+                .verify(GlobalChunkIndex(2), 1, &p2, 3, &t3.root())
+                .is_err()
+        );
+        // Substituting pad_hash(3) as payload for real leaf 2 fails.
+        let b2 = t3.branch(GlobalChunkIndex(2))?;
+        assert!(
+            b2.verify(GlobalChunkIndex(2), 1, &pad_hash(3), 3, &t3.root())
+                .is_err()
+        );
+
+        // P1-2 + P2-4: Full 256 Normals exact 26,884-byte delta + ResultStreamDictionary rules.
+        let mut all_keys: Vec<SecretKey> = (0..MAX_PEERS)
+            .map(|i| {
+                let mut seed = [0u8; 32];
+                seed[0..4].copy_from_slice(&(i as u32 + 1000).to_le_bytes());
+                SecretKey::from_bytes(&seed)
+            })
+            .collect();
+        all_keys.sort_by_key(|k| *k.public().as_bytes());
+        let all_roster: Vec<(PeerId, AveragingMode)> = all_keys
+            .iter()
+            .map(|k| (*k.public().as_bytes(), AveragingMode::Normal))
+            .collect();
+        let all_entries: Vec<DictionaryEntry> = all_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let root = domain_hash("r256", &(i as u32).to_le_bytes());
+                let sr = SignedSnapshotRoot::sign(&agreement, k, 1, 2, root).unwrap();
+                DictionaryEntry::from_signed_root(i as u8, &sr)
+            })
+            .collect();
+        let full_delta = encode_dictionary_delta(&all_entries)?;
+        assert_eq!(full_delta.len(), MAX_DICTIONARY_DELTA_BYTES);
+
+        let mut shared_cache = DictionaryPinCache::new(agreement, all_roster.clone(), 100, 2)?;
+        let mut stream_a = ResultStreamDictionary::new();
+        let mut stream_b = ResultStreamDictionary::new();
+        // Stream A supplies all 256 entries.
+        assert_eq!(
+            stream_a.apply_delta_bytes(&mut shared_cache, &full_delta)?,
+            256
+        );
+        // Intra-stream duplicate on Stream A MUST be rejected!
+        let dup_one = encode_dictionary_delta(&[all_entries[0]])?;
+        assert!(
+            stream_a
+                .apply_delta_bytes(&mut shared_cache, &dup_one)
+                .is_err()
+        );
+
+        // Stream B has NOT supplied index 0 yet — even though Stream A pinned index 0 in
+        // `shared_cache`, Stream B MUST reject bitmap bit 0 until Stream B supplies it!
+        let mut baselines = BTreeSet::new();
+        baselines.insert(all_roster[0].0);
+        let mut bm0 = [0u8; 32];
+        bm0[0] = 0x01;
+        assert!(
+            stream_b
+                .reconstruct_input_digest(
+                    &shared_cache,
+                    GlobalChunkIndex(0),
+                    &bm0,
+                    1024,
+                    &baselines
+                )
+                .is_err()
+        );
+        // Once Stream B supplies index 0 itself (0 newly pinned globally, valid cache hit), it succeeds!
+        assert_eq!(stream_b.apply_delta_bytes(&mut shared_cache, &dup_one)?, 0);
+        stream_b.reconstruct_input_digest(
+            &shared_cache,
+            GlobalChunkIndex(0),
+            &bm0,
+            1024,
+            &baselines,
+        )?;
+
+        // P1-6: EquivocationDetector per-reducer quota prevents cross-peer eviction blinding.
+        let mut det = EquivocationDetector::new(org, run_id, 4, 2)?;
+        det.set_require_admitted(true);
+        det.admit_member(peer);
+        det.admit_member(other_peer);
+
+        // Unadmitted key rejected.
+        let unadm_key = SecretKey::from_bytes(&[0xaa; 32]);
+        let mut unadm_c = c;
+        unadm_c.reducer = *unadm_key.public().as_bytes();
+        assert!(
+            det.observe(SignedChunkCommitment::sign(&unadm_c, &unadm_key)?)
+                .is_err()
+        );
+
+        // Observe target peer's first statement.
+        assert!(det.observe(s1)?.is_none());
+        // Noisy `other_peer` floods 10 distinct chunks — its own queue caps at 2, NEVER evicting `peer`!
+        for k in 0..10u32 {
+            let mut flood = c;
+            flood.reducer = other_peer;
+            flood.chunk_index = GlobalChunkIndex(k);
+            assert!(
+                det.observe(SignedChunkCommitment::sign(&flood, &other_key)?)?
+                    .is_none()
+            );
+        }
+        // Target peer's conflicting statement is STILL caught!
+        let mut s2_c = c;
+        s2_c.mean_hash = [0x99; 32];
+        let s2 = SignedChunkCommitment::sign(&s2_c, &key)?;
+        assert!(det.observe(s2)?.is_some());
+        det.evict_agreement(&agreement);
+        assert!(det.is_empty());
         Ok(())
     }
 }

@@ -4786,17 +4786,33 @@ mod wave2 {
                 },
             );
         }
-        let genesis = AuthoritySnapshot::genesis(view, &policy, &op_key)?;
-        let sealed_genesis_digest = genesis.seal.checkpoint.digest();
+        let genesis = AuthoritySnapshot::genesis(view.clone(), &policy, &op_key)?;
+        // Advance to non-genesis sealed checkpoint C_1 carrying a prior sealed decision/score for p3!
+        let mut c1_state = genesis.state.clone();
+        let mut c1_buckets = [0u8; 16];
+        c1_buckets[0] = 16;
+        c1_state.scores.insert(
+            (0, p3),
+            agora_server::net::protocol::authority::ScoreState {
+                buckets: c1_buckets,
+                passes: 2,
+            },
+        );
+        let c1 = genesis.successor(view, &policy, &op_key, 1, vec![0x42], c1_state)?;
+        let sealed_c1_digest = c1.seal.checkpoint.digest();
         let mut auth = AuthorityStore::new(binding, policy.clone(), genesis.clone(), 0)?;
-        auth.observe_time(Some(1_000_000 + 5_000), Duration::from_secs(5))?;
+        auth.observe_time(
+            Some(1_000_000 + 3_600_000 + 300_000),
+            Duration::from_secs(3_900),
+        )?;
+        auth.install(c1.clone())?;
         let live_pair = [p1, p3];
         assert_eq!(
             auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
             StageReadiness::Ready
         );
         let roles_with_p3 = [(0, p1, Privilege::Reduce), (0, p3, Privilege::Reduce)];
-        let view_digest = genesis.seal.checkpoint.v_digest;
+        let view_digest = c1.seal.checkpoint.v_digest;
         assert!(auth.seek(&[view_digest], &roles_with_p3).is_ok());
 
         // Build sender Merkle snapshots + dictionary pin cache for a real agreement.
@@ -4839,7 +4855,7 @@ mod wave2 {
             cache.reconstruct_input_digest(GlobalChunkIndex(0), &bitmap, 30_720, &baselines)?;
 
         // EquivocationDetector verifies role and agreement separation before catching split claim.
-        let mut detector = EquivocationDetector::new(binding.org, binding.run_id, 64)?;
+        let mut detector = EquivocationDetector::new(binding.org, binding.run_id, 16, 64)?;
         let mean_a = canonical_scalar_bytes(&[1.0, -0.0, -2.0], WirePrecision::Fp24)?;
         let mean_b = canonical_scalar_bytes(&[1.0, 0.5, -2.0], WirePrecision::Fp24)?;
         let primary_a = ChunkCommitment {
@@ -4897,7 +4913,8 @@ mod wave2 {
             verified_proof.proof_id
         );
 
-        // Persist durably and enforce immediately on AuthorityStore.
+        // Persist durably and enforce immediately on AuthorityStore. Also test P0-3:
+        // permanent vote exclusion on p2 survives restart via sync_authority!
         let temp = tempfile::tempdir()?;
         let veto_dir = temp.path().canonicalize()?.join("veto");
         let mut store = LocalVetoStore::open_or_init(
@@ -4908,9 +4925,12 @@ mod wave2 {
         )?;
         let status = store.record_proof_and_enforce(&parsed, true, Some(&mut auth), None)?;
         assert!(matches!(status, VetoStatus::NewlyVetoed(_)));
+        assert!(store.record_vote_exclusion(p2)?);
 
-        // Old sealed checkpoint head remains intact while p3 is immediately disqualified!
-        assert_eq!(auth.head().seal.checkpoint.digest(), sealed_genesis_digest);
+        // Old sealed non-genesis checkpoint C_1 & its prior score decision remain intact
+        // while p3 is immediately disqualified!
+        assert_eq!(auth.head().seal.checkpoint.digest(), sealed_c1_digest);
+        assert_eq!(auth.head().state.scores[&(0, p3)].passes, 2);
         assert!(auth.seek(&[view_digest], &roles_with_p3).is_err());
         assert_eq!(
             auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
@@ -4922,9 +4942,14 @@ mod wave2 {
         );
         drop(store);
 
-        // Simulate restart: fresh AuthorityStore + reopened LocalVetoStore restores permanent veto!
+        // Simulate restart: fresh AuthorityStore + reopened LocalVetoStore restores permanent
+        // veto (p3) AND permanent vote exclusion (p2) (P0-3)!
         let mut restarted_auth = AuthorityStore::new(binding, policy, genesis, 0)?;
-        restarted_auth.observe_time(Some(1_000_000 + 6_000), Duration::from_secs(6))?;
+        restarted_auth.observe_time(
+            Some(1_000_000 + 3_600_000 + 305_000),
+            Duration::from_secs(3_905),
+        )?;
+        restarted_auth.install(c1)?;
         let reopened_store = LocalVetoStore::open_or_init(
             &veto_dir,
             binding,
@@ -4933,6 +4958,8 @@ mod wave2 {
         )?;
         reopened_store.sync_authority(&mut restarted_auth);
         assert!(restarted_auth.seek(&[view_digest], &roles_with_p3).is_err());
+        let roles_with_p2 = [(0, p1, Privilege::Reduce), (0, p2, Privilege::Reduce)];
+        assert!(restarted_auth.seek(&[view_digest], &roles_with_p2).is_err());
         assert_eq!(
             restarted_auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
             StageReadiness::DegradedSoloSkip

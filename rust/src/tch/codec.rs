@@ -404,6 +404,8 @@ pub fn decode_canonical_frame_into(
     values: &mut Vec<f32>,
     canonical: &mut Vec<u8>,
 ) -> Result<()> {
+    values.clear();
+    canonical.clear();
     ensure!(
         wire_codec.precision() == group_precision
             || (group_precision == WirePrecision::Fp24
@@ -412,8 +414,14 @@ pub fn decode_canonical_frame_into(
         wire_codec,
         group_precision
     );
-    decode_into(frame, n, wire_codec, values)?;
-    canonical_scalar_bytes_into(values, group_precision, canonical)
+    if let Err(err) = decode_into(frame, n, wire_codec, values)
+        .and_then(|()| canonical_scalar_bytes_into(values, group_precision, canonical))
+    {
+        values.clear();
+        canonical.clear();
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Convenience wrapper around [`decode_canonical_frame_into`] returning `(values, canonical_bytes)`.
