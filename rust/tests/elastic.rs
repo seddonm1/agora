@@ -4042,3 +4042,268 @@ async fn wave0_loopback_requires_canonical_sparta_alpn() -> Result<()> {
     client.close().await;
     server.shutdown().await
 }
+
+/// Scenario: Stream ADR 012 Wave 2 sender Merkle roots, dictionary deltas, 154-byte result
+/// metadata, `ZeroDenominator`, and scalar frames across Raw(Fp24), ExpSplitZstd(Fp24),
+/// Observer-transcoded Raw(Fp32) carrying FP24, and ExpSplitZstd(Fp32) over a live loopback
+/// Iroh QUIC connection, plus inject a non-canonical FP32-with-low-bits frame (Matrix `2 · codec
+/// and loopback`, Carbon P2-2).
+/// Guarantees: All valid raw, compressed, and follower encodings reconstruct identical semantic
+/// bytes and verify against the exact same signed `ChunkCommitment v1` (including signed zeros
+/// and `ZeroDenominator`), while non-canonical low bits fail verification closed.
+#[tokio::test]
+async fn wave2_loopback_canonical_codec_observer_parity_and_signed_commitments() -> Result<()> {
+    use agora_server::{
+        net::protocol::{
+            AveragingMode,
+            commitment::{
+                ChunkCommitment, CommitmentKind, CommitmentPrecision, CommitmentRole,
+                DictionaryEntry, DictionaryPinCache, MerkleBranch, RESULT_STREAM_METADATA_BYTES,
+                ResultStreamMetadata, SignedChunkCommitment, SignedSnapshotRoot,
+                SnapshotMerkleTree, encode_dictionary_delta, mean_hash, payload_hash,
+            },
+            matchmaking::GlobalChunkIndex,
+        },
+        tch::codec::{canonical_scalar_bytes, encode},
+    };
+    use iroh::SecretKey;
+    use std::collections::BTreeSet;
+
+    let alpn: &[u8] = b"agora/wave2-codec-test/3";
+    let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .alpns(vec![alpn.to_vec()])
+        .bind()
+        .await?;
+    let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+
+    let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let key = SecretKey::from_bytes(&seed);
+    let peer = *key.public().as_bytes();
+    let org = [0x11; 32];
+    let run_id = [0x22; 32];
+    let view = [0x33; 32];
+    let agreement = [0x44; 32];
+    let group_id = [0x55; 16];
+    let roster = vec![(peer, AveragingMode::Normal)];
+
+    // Build sender Merkle tree with chunks [1,2,3], [4,5,6], [1,-0,-2].
+    let c0 = [1.0f32, 2.0, 3.0];
+    let c1 = [4.0f32, 5.0, 6.0];
+    let c2 = [1.0f32, -0.0, -2.0];
+    let c2_pos_zero = [1.0f32, 0.0, -2.0];
+    let tree = SnapshotMerkleTree::from_f32_chunks(&[&c0, &c1, &c2], WirePrecision::Fp24)?;
+    let branch_bytes = tree.branch(GlobalChunkIndex(2))?.to_bytes()?;
+    let signed_root = SignedSnapshotRoot::sign(&agreement, &key, 2, 3, tree.root())?;
+    let delta_bytes =
+        encode_dictionary_delta(&[DictionaryEntry::from_signed_root(0, &signed_root)])?;
+
+    let mut baselines = BTreeSet::new();
+    baselines.insert(peer);
+    let mut tmp_cache = DictionaryPinCache::new(agreement, roster.clone(), 100, 3)?;
+    tmp_cache.apply_delta_bytes(&delta_bytes)?;
+    let mut bitmap = [0u8; 32];
+    bitmap[0] = 0x01;
+    let tr = tmp_cache.reconstruct_input_digest(GlobalChunkIndex(2), &bitmap, 2048, &baselines)?;
+
+    let c2_canon = canonical_scalar_bytes(&c2, WirePrecision::Fp24)?;
+    let mean_c = ChunkCommitment {
+        role: CommitmentRole::Primary,
+        kind: CommitmentKind::Mean,
+        precision: CommitmentPrecision::Fp24,
+        org,
+        run_id,
+        view_digest: view,
+        agreement_digest: agreement,
+        stage: 1,
+        round: 9,
+        group_id,
+        chunk_index: GlobalChunkIndex(2),
+        reducer: peer,
+        elements: 3,
+        positive_bitmap: bitmap,
+        weight_sum: 2048,
+        input_digest: tr.input_digest,
+        mean_hash: mean_hash(&c2_canon),
+    };
+    let signed_mean = SignedChunkCommitment::sign(&mean_c, &key)?;
+    let mean_meta =
+        ResultStreamMetadata::from_commitment(&mean_c, signed_mean.signature).to_bytes();
+
+    let zero_c = ChunkCommitment::zero_denominator(
+        CommitmentRole::Primary,
+        CommitmentPrecision::Fp24,
+        org,
+        run_id,
+        view,
+        agreement,
+        1,
+        9,
+        group_id,
+        GlobalChunkIndex(1),
+        peer,
+        3,
+    )?;
+    let signed_zero = SignedChunkCommitment::sign(&zero_c, &key)?;
+    let zero_meta =
+        ResultStreamMetadata::from_commitment(&zero_c, signed_zero.signature).to_bytes();
+
+    // Prepare 4 valid encodings + 1 non-canonical Observer Raw(Fp32) frame.
+    let valid_frames = [
+        (
+            WireCodec::Raw(WirePrecision::Fp24),
+            encode(&c2, WireCodec::Raw(WirePrecision::Fp24))?,
+        ),
+        (
+            WireCodec::ExpSplitZstd(WirePrecision::Fp24),
+            encode(&c2_pos_zero, WireCodec::ExpSplitZstd(WirePrecision::Fp24))?,
+        ),
+        (
+            WireCodec::Raw(WirePrecision::Fp32),
+            encode(&c2, WireCodec::Raw(WirePrecision::Fp32))?,
+        ),
+        (
+            WireCodec::ExpSplitZstd(WirePrecision::Fp32),
+            encode(&c2_pos_zero, WireCodec::ExpSplitZstd(WirePrecision::Fp32))?,
+        ),
+    ];
+    let bad_noncanonical_frame = encode(
+        &[1.0f32, f32::from_bits(0x8000_0001), -2.0],
+        WireCodec::Raw(WirePrecision::Fp32),
+    )?;
+
+    let server_addr = server.addr();
+    let srv_delta = delta_bytes.clone();
+    let srv_branch = branch_bytes.clone();
+    let srv_frames: Vec<Vec<u8>> = valid_frames.iter().map(|(_, f)| f.clone()).collect();
+    let srv_bad = bad_noncanonical_frame.clone();
+    let server_task = tokio::spawn(async move {
+        let incoming = server.accept().await.context("no incoming connection")?;
+        let conn = incoming.await?;
+        let (mut send, _recv) = conn.accept_bi().await?;
+        for blob in [
+            srv_delta.as_slice(),
+            srv_branch.as_slice(),
+            mean_meta.as_slice(),
+            zero_meta.as_slice(),
+            srv_frames[0].as_slice(),
+            srv_frames[1].as_slice(),
+            srv_frames[2].as_slice(),
+            srv_frames[3].as_slice(),
+            srv_bad.as_slice(),
+        ] {
+            send.write_all(&(blob.len() as u32).to_le_bytes()).await?;
+            send.write_all(blob).await?;
+        }
+        send.finish()?;
+        let _ = send.stopped().await;
+        server.close().await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    async fn read_blob(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        recv.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
+
+    let conn = timeout(WAIT, client.connect(server_addr, alpn)).await??;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.finish()?;
+
+    let rx_delta = read_blob(&mut recv).await?;
+    let rx_branch = read_blob(&mut recv).await?;
+    let rx_mean_meta = read_blob(&mut recv).await?;
+    let rx_zero_meta = read_blob(&mut recv).await?;
+    let mut rx_frames = Vec::new();
+    for _ in 0..4 {
+        rx_frames.push(read_blob(&mut recv).await?);
+    }
+    let rx_bad = read_blob(&mut recv).await?;
+
+    // Receiver validates dictionary delta, Merkle branch, Mean & ZeroDenominator commitments,
+    // and all 4 wire encodings across Raw / ExpSplitZstd / Observer Raw(Fp32).
+    let mut rx_cache = DictionaryPinCache::new(agreement, roster, 100, 3)?;
+    assert_eq!(rx_cache.apply_delta_bytes(&rx_delta)?, 1);
+    let pinned_root = rx_cache.get(0).unwrap().root;
+    let branch = MerkleBranch::from_bytes(&rx_branch, 3)?;
+    branch.verify(
+        GlobalChunkIndex(2),
+        3,
+        &payload_hash(&c2_canon),
+        3,
+        &pinned_root,
+    )?;
+
+    let rx_tr =
+        rx_cache.reconstruct_input_digest(GlobalChunkIndex(2), &bitmap, 2048, &baselines)?;
+    let parsed_mean_meta = ResultStreamMetadata::from_bytes(
+        &<[u8; RESULT_STREAM_METADATA_BYTES]>::try_from(rx_mean_meta.as_slice())?,
+    )?;
+    let (verified_mean_c, verified_mean_s) = parsed_mean_meta.rebuild_and_verify(
+        CommitmentPrecision::Fp24,
+        org,
+        run_id,
+        view,
+        agreement,
+        1,
+        9,
+        group_id,
+        peer,
+        rx_tr.input_digest,
+    )?;
+    assert_eq!(verified_mean_c, mean_c);
+    assert_eq!(verified_mean_s.to_bytes(), signed_mean.to_bytes());
+
+    let codecs = [
+        WireCodec::Raw(WirePrecision::Fp24),
+        WireCodec::ExpSplitZstd(WirePrecision::Fp24),
+        WireCodec::Raw(WirePrecision::Fp32),
+        WireCodec::ExpSplitZstd(WirePrecision::Fp32),
+    ];
+    for (codec, frame) in codecs.into_iter().zip(&rx_frames) {
+        let (c, vals) = verified_mean_s.verify_mean_frame(frame, codec)?;
+        assert_eq!(c, mean_c);
+        assert_eq!(
+            canonical_scalar_bytes(&vals, WirePrecision::Fp24)?,
+            c2_canon
+        );
+    }
+    // Non-canonical Observer Raw(Fp32) carrying unquantized FP24 low bits MUST be rejected!
+    assert!(
+        verified_mean_s
+            .verify_mean_frame(&rx_bad, WireCodec::Raw(WirePrecision::Fp32))
+            .is_err()
+    );
+
+    let parsed_zero_meta = ResultStreamMetadata::from_bytes(
+        &<[u8; RESULT_STREAM_METADATA_BYTES]>::try_from(rx_zero_meta.as_slice())?,
+    )?;
+    let (verified_zero_c, verified_zero_s) = parsed_zero_meta.rebuild_and_verify(
+        CommitmentPrecision::Fp24,
+        org,
+        run_id,
+        view,
+        agreement,
+        1,
+        9,
+        group_id,
+        peer,
+        agora_server::net::protocol::commitment::zero_denominator_input_digest(),
+    )?;
+    assert_eq!(verified_zero_c, zero_c);
+    assert_eq!(verified_zero_s.to_bytes(), signed_zero.to_bytes());
+
+    conn.close(0u32.into(), b"done");
+    client.close().await;
+    server_task.await??;
+    Ok(())
+}

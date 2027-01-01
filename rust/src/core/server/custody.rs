@@ -10,20 +10,28 @@ use crate::{
     models::spec::Digest,
     net::protocol::{
         PeerId,
-        authority::{AuthoritySnapshot, AuthorityView, Binding, SealedState},
+        authority::{AuthoritySnapshot, AuthorityStore, AuthorityView, Binding, SealedState},
+        commitment::{
+            ChunkCommitment, ObligationKey, PROOF3_LEN, Proof3, SignedChunkCommitment,
+            SignedSnapshotRoot, VerifiedProof3,
+        },
     },
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 const MAX_RECORD: usize = (1 << 20) + 128;
+/// Default maximum permanently vetoed proof targets per run (ADR 012 §11.2).
+pub const DEFAULT_MAX_VETO_TARGETS: usize = 8_192;
+/// Bounded in-memory hot proof cache size; durable vetoes remain independent (ADR 012 §8.2).
+pub const HOT_PROOF_CACHE_CAP: usize = 2_048;
 
 /// Trainer startup request. Fresh runs use create-only state, never open-or-create.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,7 +382,10 @@ impl Journal {
 pub struct TrainerCustodyDir {
     inner: Journal,
     recovery: bool,
+    fenced_local_key: bool,
     active: BTreeMap<u16, u64>,
+    snapshot_cells: BTreeMap<(u16, u64, Digest), SingleAssignmentCell<SignedSnapshotRoot>>,
+    commitment_cells: BTreeMap<ObligationKey, SingleAssignmentCell<SignedChunkCommitment>>,
 }
 impl TrainerCustodyDir {
     /// Initializes or reopens private state and advances the durable writer generation.
@@ -384,7 +395,10 @@ impl TrainerCustodyDir {
         Ok(Self {
             inner,
             recovery,
+            fenced_local_key: false,
             active: BTreeMap::new(),
+            snapshot_cells: BTreeMap::new(),
+            commitment_cells: BTreeMap::new(),
         })
     }
     pub(crate) fn binding(&self) -> Binding {
@@ -401,6 +415,7 @@ impl TrainerCustodyDir {
         ensure!(g.run_id == self.inner.binding.run_id, "wrong signer run");
         ensure!(
             !self.inner.failed
+                && !self.fenced_local_key
                 && self
                     .selector_floor(g.stage_id)
                     .is_none_or(|s| s.round < g.round),
@@ -426,6 +441,7 @@ impl TrainerCustodyDir {
     }
     /// Syncs a validated trusted UTC high-water mark.
     pub fn record_trusted_time(&mut self, ms: u64) -> Result<()> {
+        ensure!(!self.fenced_local_key, "local signing key is fenced");
         self.inner.append(Record::TrustedTime(ms))
     }
     /// Highest reserved selector, including a reservation interrupted before send.
@@ -440,6 +456,7 @@ impl TrainerCustodyDir {
         agreement_digest: Digest,
         agreement_bytes: &[u8],
     ) -> Result<()> {
+        ensure!(!self.fenced_local_key, "local signing key is fenced");
         ensure!(agreement_bytes.len() <= 1 << 20, "oversized agreement");
         self.inner.append(Record::Reserve(Selector {
             stage,
@@ -447,24 +464,149 @@ impl TrainerCustodyDir {
             agreement_digest,
             agreement_bytes: agreement_bytes.to_vec(),
         }))?;
+        // Retire cells from prior rounds on this stage so memory stays bounded.
+        self.snapshot_cells
+            .retain(|&(s, r, _), _| s != stage || r == round);
+        self.commitment_cells
+            .retain(|k, _| k.stage != stage || k.round == round);
         self.active.insert(stage, round);
         Ok(())
     }
     /// Checks the live writer and current in-process reservation. All restart floors are closed.
     pub fn is_active(&self, generation: u64, stage: u16, round: u64) -> bool {
         !self.inner.failed
+            && !self.fenced_local_key
             && self.writer_generation() == generation
             && self.active.get(&stage) == Some(&round)
     }
-    /// Retires a selector without erasing the durable floor.
+    /// Retires a selector without erasing the durable floor and closes all live signing cells
+    /// for `(stage, round)`.
     pub fn close_selector(&mut self, stage: u16, round: u64) {
         if self.active.get(&stage) == Some(&round) {
             self.active.remove(&stage);
         }
+        for (&(s, r, _), cell) in &mut self.snapshot_cells {
+            if s == stage && r == round {
+                cell.close();
+            }
+        }
+        for (k, cell) in &mut self.commitment_cells {
+            if k.stage == stage && k.round == round {
+                cell.close();
+            }
+        }
+    }
+    /// Immediately fences this local signing key (e.g., on verified self-equivocation `Proof3`),
+    /// aborting all further local signing and closing every live obligation cell (ADR 012 §8.2).
+    pub fn fence_local_key(&mut self) {
+        self.fenced_local_key = true;
+        self.active.clear();
+        for cell in self.snapshot_cells.values_mut() {
+            cell.close();
+        }
+        for cell in self.commitment_cells.values_mut() {
+            cell.close();
+        }
+    }
+    /// Returns `true` if this local signing key has been fenced.
+    pub const fn is_key_fenced(&self) -> bool {
+        self.fenced_local_key
+    }
+    /// Signs a sender `SnapshotMerkleRoot` once for an active durably reserved selector.
+    ///
+    /// Identical retries replay the exact original [`SignedSnapshotRoot`] without re-signing.
+    /// Conflicting declarations/roots, stale generations, closed selectors, or fenced keys fail closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_snapshot_root(
+        &mut self,
+        generation: u64,
+        stage: u16,
+        round: u64,
+        agreement_digest: Digest,
+        declared_weight: u64,
+        chunk_count: u32,
+        root: Digest,
+    ) -> Result<SignedSnapshotRoot> {
+        ensure!(
+            self.is_active(generation, stage, round),
+            "cannot sign snapshot root for inactive, closed, or fenced selector"
+        );
+        let floor = self
+            .selector_floor(stage)
+            .context("missing durable selector floor")?;
+        ensure!(
+            floor.round == round && floor.agreement_digest == agreement_digest,
+            "snapshot root does not match durable selector agreement"
+        );
+        let key = (stage, round, agreement_digest);
+        if let Some(cell) = self.snapshot_cells.get(&key) {
+            let existing = *cell.replay()?;
+            ensure!(
+                existing.declared_weight == declared_weight
+                    && existing.chunk_count == chunk_count
+                    && existing.root == root,
+                "conflicting snapshot root obligation for active selector"
+            );
+            return Ok(existing);
+        }
+        let signed = SignedSnapshotRoot::sign(
+            &agreement_digest,
+            &self.inner.key,
+            declared_weight,
+            chunk_count,
+            root,
+        )?;
+        let cell = self.snapshot_cells.entry(key).or_default();
+        Ok(*cell.install(signed)?)
+    }
+    /// Signs a canonical 326-byte [`ChunkCommitment`] once for an active durably reserved selector.
+    ///
+    /// Enforces exact binding (`org`, `run_id`, `reducer == self.public_key()`, matching durable
+    /// `(stage, round, agreement_digest)`), replays identical bytes on retry, and refuses any
+    /// conflicting second claim for the same [`ObligationKey`] (ADR 012 §§3.2, 8.1–8.2).
+    pub fn sign_chunk_commitment(
+        &mut self,
+        generation: u64,
+        commitment: &ChunkCommitment,
+    ) -> Result<SignedChunkCommitment> {
+        ensure!(
+            self.is_active(generation, commitment.stage, commitment.round),
+            "cannot sign ChunkCommitment for inactive, closed, or fenced selector"
+        );
+        ensure!(
+            commitment.org == self.inner.binding.org
+                && commitment.run_id == self.inner.binding.run_id
+                && commitment.reducer == self.public_key(),
+            "ChunkCommitment binding or reducer key disagrees with local custody"
+        );
+        let floor = self
+            .selector_floor(commitment.stage)
+            .context("missing durable selector floor")?;
+        ensure!(
+            floor.round == commitment.round
+                && floor.agreement_digest == commitment.agreement_digest,
+            "ChunkCommitment does not match durable selector agreement"
+        );
+        let payload = commitment.encode_bytes()?;
+        let ob_key = commitment.obligation_key();
+        if let Some(cell) = self.commitment_cells.get(&ob_key) {
+            let existing = *cell.replay()?;
+            ensure!(
+                existing.payload == payload,
+                "conflicting ChunkCommitment obligation; refusing unsafe second signature"
+            );
+            return Ok(existing);
+        }
+        let signed = SignedChunkCommitment::sign(commitment, &self.inner.key)?;
+        let cell = self.commitment_cells.entry(ob_key).or_default();
+        Ok(*cell.install(signed)?)
     }
     /// Must complete before first ownership, including an uncertain scatter.
     pub fn mark_ownership_started(&mut self) -> Result<()> {
-        ensure!(!self.inner.failed, "signer disabled");
+        ensure!(
+            !self.inner.failed && !self.fenced_local_key,
+            "signer disabled"
+        );
         if !self.inner.state.ownership {
             self.inner.append(Record::StartedOwnership)?
         }
@@ -473,6 +615,500 @@ impl TrainerCustodyDir {
     /// True if ownership had already started at process entry. Withdraw until Tier 3 succeeds.
     pub fn requires_clustered_recovery(&self) -> bool {
         self.recovery
+    }
+}
+
+/// Initialization mode for [`LocalVetoStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VetoStoreMode {
+    /// Create a brand-new empty private `0700` directory.
+    Init,
+    /// Reopen an existing verified veto store, failing closed on missing or rolled-back state.
+    Open,
+}
+
+/// Outcome of recording a verified [`Proof3`] into [`LocalVetoStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VetoStatus {
+    /// Target was newly durably vetoed and queued in the `fraud3/` publication outbox.
+    NewlyVetoed(Box<VerifiedProof3>),
+    /// Target was already permanently vetoed; no additional slot was allocated.
+    AlreadyVetoed {
+        /// Permanently vetoed target public key.
+        target: PeerId,
+        /// Proof ID of the first durably stored proof for this target.
+        existing_proof_id: Digest,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum VetoRecord {
+    AdmitMember(PeerId),
+    Proof {
+        target: PeerId,
+        proof_id: Digest,
+        proof_bytes: Vec<u8>,
+    },
+    CheckpointPublished {
+        target: PeerId,
+        proof_id: Digest,
+        checkpoint_seq: u64,
+    },
+    VoteExclusion(PeerId),
+    RetirementFence(PeerId),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VetoTargetMeta {
+    proof_id: Digest,
+    journal_offset: u64,
+    published_checkpoint: Option<u64>,
+}
+
+/// Durable local monotone veto store and `fraud3/` publication outbox (ADR 012 §8.2).
+///
+/// Keeps one verified 781-byte [`Proof3`] per admitted target independently of its
+/// bounded [`HOT_PROOF_CACHE_CAP`] (2,048-entry) in-memory proof cache, preserves permanent
+/// vote exclusions and retirement fences across restarts, reserves target capacity before
+/// admission, and poisons a fail-closed `dirty_fence` on any persistence error or capacity
+/// exhaustion.
+pub struct LocalVetoStore {
+    binding: Binding,
+    lock: File,
+    journal: File,
+    tip: Digest,
+    max_targets: usize,
+    dirty_fence: bool,
+    known_members: BTreeSet<PeerId>,
+    vetoed_targets: BTreeMap<PeerId, VetoTargetMeta>,
+    vote_exclusions: BTreeSet<PeerId>,
+    retirement_fences: BTreeSet<PeerId>,
+    hot_proofs: BTreeMap<PeerId, Proof3>,
+    hot_order: VecDeque<PeerId>,
+}
+
+impl LocalVetoStore {
+    fn initial_tip(binding: Binding) -> Digest {
+        let mut h = blake3::Hasher::new();
+        h.update(b"agora-veto-v1\0");
+        h.update(&binding.org);
+        h.update(&binding.run_id);
+        h.update(&binding.policy_digest);
+        *h.finalize().as_bytes()
+    }
+
+    /// Initializes or reopens a private `0700`/`0600` durable veto store bound to `binding`.
+    pub fn open_or_init(
+        dir: &Path,
+        binding: Binding,
+        mode: VetoStoreMode,
+        max_targets: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=DEFAULT_MAX_VETO_TARGETS).contains(&max_targets),
+            "max_targets {max_targets} out of bounds 1..={DEFAULT_MAX_VETO_TARGETS}"
+        );
+        let init = mode == VetoStoreMode::Init;
+        let (dir_file, mut lock, mut journal) = crate::net::veto_files(dir, init)?;
+        let mut tip = Self::initial_tip(binding);
+        let mut known_members = BTreeSet::new();
+        let mut vetoed_targets: BTreeMap<PeerId, VetoTargetMeta> = BTreeMap::new();
+        let mut vote_exclusions = BTreeSet::new();
+        let mut retirement_fences = BTreeSet::new();
+        let mut hot_proofs: BTreeMap<PeerId, Proof3> = BTreeMap::new();
+        let mut hot_order: VecDeque<PeerId> = VecDeque::new();
+
+        if init {
+            lock.seek(SeekFrom::Start(0))?;
+            lock.write_all(&tip)?;
+            lock.sync_data()?;
+            dir_file.sync_all()?;
+        } else {
+            ensure!(
+                lock.metadata()?.len() == 32,
+                "invalid veto store LOCK tip length"
+            );
+            let end = journal.metadata()?.len();
+            journal.seek(SeekFrom::Start(0))?;
+            while journal.stream_position()? < end {
+                let offset = journal.stream_position()?;
+                let mut len = [0u8; 4];
+                journal.read_exact(&mut len)?;
+                let n = u32::from_le_bytes(len) as usize;
+                ensure!((1..=MAX_RECORD).contains(&n), "invalid veto record length");
+                let mut bytes = vec![0u8; n];
+                journal.read_exact(&mut bytes)?;
+                let mut checksum = [0u8; 32];
+                journal.read_exact(&mut checksum)?;
+                tip = *blake3::keyed_hash(&tip, &bytes).as_bytes();
+                ensure!(tip == checksum, "corrupt veto store journal or run binding");
+                let record: VetoRecord = postcard::from_bytes(&bytes)?;
+                ensure!(
+                    postcard::to_allocvec(&record)? == bytes,
+                    "noncanonical veto store record"
+                );
+                match record {
+                    VetoRecord::AdmitMember(peer) => {
+                        known_members.insert(peer);
+                    }
+                    VetoRecord::Proof {
+                        target,
+                        proof_id,
+                        proof_bytes,
+                    } => {
+                        ensure!(
+                            proof_bytes.len() == PROOF3_LEN,
+                            "invalid persisted Proof3 length"
+                        );
+                        let proof = Proof3::from_bytes(&proof_bytes)?;
+                        let verified = proof.verify(&binding.org, &binding.run_id)?;
+                        ensure!(
+                            verified.target == target && verified.proof_id == proof_id,
+                            "persisted Proof3 metadata mismatch"
+                        );
+                        known_members.insert(target);
+                        if !vetoed_targets.contains_key(&target) {
+                            ensure!(
+                                vetoed_targets.len() < max_targets,
+                                "persisted veto targets exceed configured capacity {max_targets}"
+                            );
+                            vetoed_targets.insert(
+                                target,
+                                VetoTargetMeta {
+                                    proof_id,
+                                    journal_offset: offset,
+                                    published_checkpoint: None,
+                                },
+                            );
+                            Self::cache_hot_proof(&mut hot_proofs, &mut hot_order, target, proof);
+                        }
+                    }
+                    VetoRecord::CheckpointPublished {
+                        target,
+                        proof_id: _,
+                        checkpoint_seq,
+                    } => {
+                        let meta = vetoed_targets
+                            .get_mut(&target)
+                            .context("checkpoint publication for unvetoed target")?;
+                        meta.published_checkpoint = Some(
+                            meta.published_checkpoint
+                                .map_or(checkpoint_seq, |old| old.max(checkpoint_seq)),
+                        );
+                    }
+                    VetoRecord::VoteExclusion(peer) => {
+                        vote_exclusions.insert(peer);
+                    }
+                    VetoRecord::RetirementFence(peer) => {
+                        retirement_fences.insert(peer);
+                    }
+                }
+            }
+            let mut pinned = [0u8; 32];
+            lock.seek(SeekFrom::Start(0))?;
+            lock.read_exact(&mut pinned)?;
+            ensure!(
+                pinned == tip,
+                "missing or rolled-back local veto store state"
+            );
+            journal.seek(SeekFrom::End(0))?;
+        }
+
+        Ok(Self {
+            binding,
+            lock,
+            journal,
+            tip,
+            max_targets,
+            dirty_fence: false,
+            known_members,
+            vetoed_targets,
+            vote_exclusions,
+            retirement_fences,
+            hot_proofs,
+            hot_order,
+        })
+    }
+
+    fn cache_hot_proof(
+        hot_proofs: &mut BTreeMap<PeerId, Proof3>,
+        hot_order: &mut VecDeque<PeerId>,
+        target: PeerId,
+        proof: Proof3,
+    ) {
+        if hot_proofs.contains_key(&target) {
+            return;
+        }
+        while hot_proofs.len() >= HOT_PROOF_CACHE_CAP {
+            if let Some(evicted) = hot_order.pop_front() {
+                hot_proofs.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        hot_proofs.insert(target, proof);
+        hot_order.push_back(target);
+    }
+
+    fn append_raw(&mut self, record: &VetoRecord) -> Result<u64> {
+        ensure!(
+            !self.dirty_fence,
+            "local veto store is dirty-fenced; reconcile before resuming admission"
+        );
+        let body = postcard::to_allocvec(record)?;
+        ensure!(body.len() <= MAX_RECORD, "oversized veto record");
+        let tip = *blake3::keyed_hash(&self.tip, &body).as_bytes();
+        let mut bytes = Vec::with_capacity(body.len() + 36);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes.extend_from_slice(&tip);
+        // Poison dirty_fence BEFORE any fallible disk write; cleared only after full sync.
+        self.dirty_fence = true;
+        let offset = self.journal.seek(SeekFrom::End(0))?;
+        self.journal.write_all(&bytes)?;
+        self.journal.sync_all()?;
+        self.lock.seek(SeekFrom::Start(0))?;
+        self.lock.write_all(&tip)?;
+        self.lock.sync_data()?;
+        self.tip = tip;
+        self.dirty_fence = false;
+        Ok(offset)
+    }
+
+    /// Durably records an admitted (current or historical) run member so late proofs
+    /// against historical members remain verifiable across departure and restart.
+    pub fn admit_member(&mut self, peer: PeerId) -> Result<bool> {
+        ensure!(!self.dirty_fence, "local veto store is dirty-fenced");
+        if self.known_members.contains(&peer) {
+            return Ok(false);
+        }
+        self.append_raw(&VetoRecord::AdmitMember(peer))?;
+        self.known_members.insert(peer);
+        Ok(true)
+    }
+
+    /// Returns `true` if `peer` is a known current or historical member.
+    pub fn is_known_member(&self, peer: &PeerId) -> bool {
+        self.known_members.contains(peer)
+    }
+
+    /// Verifies and durably records a [`Proof3`] into the local monotone veto set and
+    /// `fraud3/` publication outbox before returning (ADR 012 §8.2).
+    ///
+    /// Rejects unknown keys (`!admitted_now && !is_known_member`), deduplicates repeat proofs
+    /// for an already-vetoed target without allocating a new slot, and sets `dirty_fence` on
+    /// capacity exhaustion or persistence failure.
+    pub fn record_proof(&mut self, proof: &Proof3, admitted_now: bool) -> Result<VetoStatus> {
+        ensure!(
+            !self.dirty_fence,
+            "local veto store is dirty-fenced; reconcile before resuming admission"
+        );
+        let verified = proof.verify(&self.binding.org, &self.binding.run_id)?;
+        ensure!(
+            admitted_now || self.known_members.contains(&verified.target),
+            "unknown key cannot allocate a permanent veto slot"
+        );
+        if let Some(existing) = self.vetoed_targets.get(&verified.target) {
+            return Ok(VetoStatus::AlreadyVetoed {
+                target: verified.target,
+                existing_proof_id: existing.proof_id,
+            });
+        }
+        if self.vetoed_targets.len() >= self.max_targets {
+            self.dirty_fence = true;
+            bail!(
+                "local veto store target capacity ({}) exhausted; stop and restore or expand storage",
+                self.max_targets
+            );
+        }
+        let record = VetoRecord::Proof {
+            target: verified.target,
+            proof_id: verified.proof_id,
+            proof_bytes: proof.to_bytes().to_vec(),
+        };
+        let offset = self.append_raw(&record)?;
+        self.known_members.insert(verified.target);
+        self.vetoed_targets.insert(
+            verified.target,
+            VetoTargetMeta {
+                proof_id: verified.proof_id,
+                journal_offset: offset,
+                published_checkpoint: None,
+            },
+        );
+        Self::cache_hot_proof(
+            &mut self.hot_proofs,
+            &mut self.hot_order,
+            verified.target,
+            *proof,
+        );
+        Ok(VetoStatus::NewlyVetoed(Box::new(verified)))
+    }
+
+    /// Verifies, durably persists, and immediately enforces a [`Proof3`] against the live
+    /// [`AuthorityStore`] and local [`TrainerCustodyDir`] (aborting local signing if self).
+    pub fn record_proof_and_enforce(
+        &mut self,
+        proof: &Proof3,
+        admitted_now: bool,
+        authority: Option<&mut AuthorityStore>,
+        trainer: Option<&mut TrainerCustodyDir>,
+    ) -> Result<VetoStatus> {
+        let status = self.record_proof(proof, admitted_now)?;
+        let target = match &status {
+            VetoStatus::NewlyVetoed(v) => v.target,
+            VetoStatus::AlreadyVetoed { target, .. } => *target,
+        };
+        if let Some(auth) = authority {
+            auth.install_local_veto(target);
+        }
+        if let Some(custody) = trainer
+            && custody.public_key() == target
+        {
+            custody.fence_local_key();
+        }
+        Ok(status)
+    }
+
+    /// Installs every permanently vetoed target into `authority` (e.g., on restart).
+    pub fn sync_authority(&self, authority: &mut AuthorityStore) {
+        for &target in self.vetoed_targets.keys() {
+            authority.install_local_veto(target);
+        }
+    }
+
+    /// Retires `target` from the `fraud3/` retry outbox once a verified signed checkpoint
+    /// includes a valid proof for `target`, without ever discarding the permanent local veto.
+    pub fn mark_checkpoint_published(
+        &mut self,
+        target: PeerId,
+        proof_id: Digest,
+        checkpoint_seq: u64,
+    ) -> Result<()> {
+        ensure!(!self.dirty_fence, "local veto store is dirty-fenced");
+        ensure!(
+            self.vetoed_targets.contains_key(&target),
+            "cannot mark checkpoint publication for unvetoed target"
+        );
+        self.append_raw(&VetoRecord::CheckpointPublished {
+            target,
+            proof_id,
+            checkpoint_seq,
+        })?;
+        if let Some(meta) = self.vetoed_targets.get_mut(&target) {
+            meta.published_checkpoint = Some(
+                meta.published_checkpoint
+                    .map_or(checkpoint_seq, |old| old.max(checkpoint_seq)),
+            );
+        }
+        Ok(())
+    }
+
+    /// Durably records a permanent vote exclusion alongside proof targets.
+    pub fn record_vote_exclusion(&mut self, target: PeerId) -> Result<bool> {
+        ensure!(!self.dirty_fence, "local veto store is dirty-fenced");
+        if self.vote_exclusions.contains(&target) {
+            return Ok(false);
+        }
+        self.append_raw(&VetoRecord::VoteExclusion(target))?;
+        self.vote_exclusions.insert(target);
+        Ok(true)
+    }
+
+    /// Durably records a permanent retirement fence alongside proof targets.
+    pub fn record_retirement_fence(&mut self, target: PeerId) -> Result<bool> {
+        ensure!(!self.dirty_fence, "local veto store is dirty-fenced");
+        if self.retirement_fences.contains(&target) {
+            return Ok(false);
+        }
+        self.append_raw(&VetoRecord::RetirementFence(target))?;
+        self.retirement_fences.insert(target);
+        Ok(true)
+    }
+
+    /// Returns `true` if `peer` is permanently vetoed (independent of hot-cache eviction).
+    pub fn is_vetoed(&self, peer: &PeerId) -> bool {
+        self.vetoed_targets.contains_key(peer)
+    }
+
+    /// Returns `true` if `peer` is permanently excluded from voting (explicitly or via `Proof3`).
+    pub fn is_vote_excluded(&self, peer: &PeerId) -> bool {
+        self.vote_exclusions.contains(peer) || self.vetoed_targets.contains_key(peer)
+    }
+
+    /// Returns `true` if `peer` is permanently retired (explicitly or via `Proof3`).
+    pub fn is_retired(&self, peer: &PeerId) -> bool {
+        self.retirement_fences.contains(peer) || self.vetoed_targets.contains_key(peer)
+    }
+
+    /// Returns `true` if the store has tripped its fail-closed dirty fence.
+    pub const fn is_dirty_fenced(&self) -> bool {
+        self.dirty_fence
+    }
+
+    /// Total number of permanently vetoed targets stored durably.
+    pub fn vetoed_count(&self) -> usize {
+        self.vetoed_targets.len()
+    }
+
+    /// Current number of proofs resident in the bounded 2,048-entry hot cache.
+    pub fn hot_cache_len(&self) -> usize {
+        self.hot_proofs.len()
+    }
+
+    /// Returns all `(target, proof_id)` entries still pending `fraud3/` checkpoint inclusion.
+    pub fn pending_outbox(&self) -> Vec<(PeerId, Digest)> {
+        self.vetoed_targets
+            .iter()
+            .filter_map(|(&target, meta)| {
+                meta.published_checkpoint
+                    .is_none()
+                    .then_some((target, meta.proof_id))
+            })
+            .collect()
+    }
+
+    /// Retrieves the verified 781-byte [`Proof3`] for `target`, serving from the 2,048-entry
+    /// hot cache on hit or transparently reading & re-verifying from durable storage on miss.
+    pub fn proof_for(&mut self, target: &PeerId) -> Result<Option<Proof3>> {
+        if let Some(&proof) = self.hot_proofs.get(target) {
+            return Ok(Some(proof));
+        }
+        let Some(&meta) = self.vetoed_targets.get(target) else {
+            return Ok(None);
+        };
+        let read_res = (|| -> Result<Proof3> {
+            self.journal.seek(SeekFrom::Start(meta.journal_offset))?;
+            let mut len = [0u8; 4];
+            self.journal.read_exact(&mut len)?;
+            let n = u32::from_le_bytes(len) as usize;
+            ensure!((1..=MAX_RECORD).contains(&n), "invalid veto record length");
+            let mut bytes = vec![0u8; n];
+            self.journal.read_exact(&mut bytes)?;
+            let record: VetoRecord = postcard::from_bytes(&bytes)?;
+            let VetoRecord::Proof {
+                target: rec_target,
+                proof_id,
+                proof_bytes,
+            } = record
+            else {
+                bail!("expected Proof record at offset {}", meta.journal_offset);
+            };
+            let proof = Proof3::from_bytes(&proof_bytes)?;
+            let verified = proof.verify(&self.binding.org, &self.binding.run_id)?;
+            ensure!(
+                rec_target == *target
+                    && verified.target == *target
+                    && proof_id == meta.proof_id
+                    && verified.proof_id == meta.proof_id,
+                "stored Proof3 verification mismatch on cold reload"
+            );
+            Ok(proof)
+        })();
+        let _ = self.journal.seek(SeekFrom::End(0));
+        let proof = read_res?;
+        Self::cache_hot_proof(&mut self.hot_proofs, &mut self.hot_order, *target, proof);
+        Ok(Some(proof))
     }
 }
 
@@ -758,6 +1394,312 @@ mod tests {
         let next = j.seal_next(&h, successor, &p, 1, vec![], h.state.clone())?;
         assert_eq!(j.sequence(), Some((1, 2)));
         next.verify(&p, b)?;
+        Ok(())
+    }
+
+    fn make_commitment(
+        b: Binding,
+        reducer: PeerId,
+        agreement: Digest,
+        stage: u16,
+        round: u64,
+        role: crate::net::protocol::commitment::CommitmentRole,
+        mean_byte: u8,
+    ) -> ChunkCommitment {
+        use crate::net::protocol::{
+            commitment::{CommitmentKind, CommitmentPrecision},
+            matchmaking::GlobalChunkIndex,
+        };
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0x01;
+        ChunkCommitment {
+            role,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org: b.org,
+            run_id: b.run_id,
+            view_digest: [0x33; 32],
+            agreement_digest: agreement,
+            stage,
+            round,
+            group_id: [0x55; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [0x66; 32],
+            mean_hash: [mean_byte; 32],
+        }
+    }
+
+    fn make_proof_for_key(b: Binding, key: &SecretKey, round: u64) -> Result<Proof3> {
+        use crate::net::protocol::commitment::CommitmentRole;
+        let peer = *key.public().as_bytes();
+        let c1 = make_commitment(b, peer, [0x44; 32], 0, round, CommitmentRole::Primary, 0x11);
+        let c2 = make_commitment(b, peer, [0x44; 32], 0, round, CommitmentRole::Primary, 0x22);
+        let s1 = SignedChunkCommitment::sign(&c1, key)?;
+        let s2 = SignedChunkCommitment::sign(&c2, key)?;
+        Ok(Proof3::from_pair(s1, s2, &b.org, &b.run_id)?.proof)
+    }
+
+    /// Scenario: Exercise single-obligation signing on `TrainerCustodyDir` across active
+    /// reservations, identical retries, conflicting second claims, role separation, selector
+    /// close, process restart, and verified self-equivocation fencing (ADR 012 §§3.2, 8.1–8.2).
+    /// Guarantees: No unsafe second signature can be produced for the same obligation, retries
+    /// replay identical bytes, independent roles stay separate, restart closes prior selectors,
+    /// and a verified self-Proof3 immediately fences local signing.
+    #[test]
+    fn safe_single_obligation_signing_replays_blocks_conflicts_and_fences_restart() -> Result<()> {
+        use crate::net::protocol::commitment::{CommitmentPrecision, CommitmentRole};
+        use crate::net::protocol::matchmaking::GlobalChunkIndex;
+
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?.join("trainer");
+        let veto_dir = temp.path().canonicalize()?.join("veto");
+        let b = binding();
+        let agreement = [0x44; 32];
+
+        let mut signer = TrainerCustodyDir::open_or_init(&dir, b, CustodyMode::Init)?;
+        let key_pub = signer.public_key();
+        let gen1 = signer.writer_generation();
+
+        // Cannot sign before durable selector reservation.
+        let primary_c = make_commitment(b, key_pub, agreement, 0, 5, CommitmentRole::Primary, 0xaa);
+        assert!(signer.sign_chunk_commitment(gen1, &primary_c).is_err());
+        assert!(
+            signer
+                .sign_snapshot_root(gen1, 0, 5, agreement, 10, 4, [0x77; 32])
+                .is_err()
+        );
+
+        // Reserve selector durably, then sign snapshot root and chunk commitment.
+        signer.reserve_selector(0, 5, agreement, b"signed-agreement")?;
+        let root1 = signer.sign_snapshot_root(gen1, 0, 5, agreement, 10, 4, [0x77; 32])?;
+        // Identical retry replays exact signed root.
+        let root1_replay = signer.sign_snapshot_root(gen1, 0, 5, agreement, 10, 4, [0x77; 32])?;
+        assert_eq!(root1, root1_replay);
+        // Conflicting root or weight is refused.
+        assert!(
+            signer
+                .sign_snapshot_root(gen1, 0, 5, agreement, 10, 4, [0x78; 32])
+                .is_err()
+        );
+        assert!(
+            signer
+                .sign_snapshot_root(gen1, 0, 5, agreement, 11, 4, [0x77; 32])
+                .is_err()
+        );
+
+        // Sign Primary chunk commitment; identical retry replays exact bytes.
+        let sig_primary = signer.sign_chunk_commitment(gen1, &primary_c)?;
+        let sig_primary_replay = signer.sign_chunk_commitment(gen1, &primary_c)?;
+        assert_eq!(sig_primary.to_bytes(), sig_primary_replay.to_bytes());
+
+        // Conflicting Mean or ZeroDenominator on SAME ObligationKey MUST fail closed!
+        let conflict_mean =
+            make_commitment(b, key_pub, agreement, 0, 5, CommitmentRole::Primary, 0xbb);
+        assert!(signer.sign_chunk_commitment(gen1, &conflict_mean).is_err());
+        let conflict_zero = ChunkCommitment::zero_denominator(
+            CommitmentRole::Primary,
+            CommitmentPrecision::Fp24,
+            b.org,
+            b.run_id,
+            [0x33; 32],
+            agreement,
+            0,
+            5,
+            [0x55; 16],
+            GlobalChunkIndex(0),
+            key_pub,
+            3,
+        )?;
+        assert!(signer.sign_chunk_commitment(gen1, &conflict_zero).is_err());
+
+        // Different role (Audit) on same chunk is a separate obligation and cannot form Proof3.
+        let audit_c = make_commitment(b, key_pub, agreement, 0, 5, CommitmentRole::Audit, 0xcc);
+        let sig_audit = signer.sign_chunk_commitment(gen1, &audit_c)?;
+        assert!(Proof3::from_pair(sig_primary, sig_audit, &b.org, &b.run_id).is_err());
+
+        // Closing selector permanently prevents further signing on round 5.
+        signer.close_selector(0, 5);
+        assert!(signer.sign_chunk_commitment(gen1, &primary_c).is_err());
+        drop(signer);
+
+        // Restart closes round 5 floor and fences stale generation.
+        let mut signer = TrainerCustodyDir::open_or_init(&dir, b, reopen(key_pub))?;
+        let gen2 = signer.writer_generation();
+        assert_eq!(gen2, gen1 + 1);
+        assert!(signer.sign_chunk_commitment(gen1, &primary_c).is_err());
+        assert!(signer.sign_chunk_commitment(gen2, &primary_c).is_err());
+        assert!(signer.reserve_selector(0, 5, agreement, b"again").is_err());
+
+        // Reserve round 6, then verify a self-Proof3 immediately fences local signing!
+        signer.reserve_selector(0, 6, agreement, b"round-6")?;
+        let self_secret = signer.endpoint_key();
+        let self_proof = make_proof_for_key(b, &self_secret, 6)?;
+        let mut veto = LocalVetoStore::open_or_init(&veto_dir, b, VetoStoreMode::Init, 16)?;
+        let status = veto.record_proof_and_enforce(&self_proof, true, None, Some(&mut signer))?;
+        assert!(matches!(status, VetoStatus::NewlyVetoed(_)));
+        assert!(signer.is_key_fenced());
+        let r6_c = make_commitment(b, key_pub, agreement, 0, 6, CommitmentRole::Primary, 0xdd);
+        assert!(signer.sign_chunk_commitment(gen2, &r6_c).is_err());
+        assert!(
+            signer
+                .reserve_selector(0, 7, agreement, b"round-7")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Scenario: Record 2,049 distinct `Proof3` targets (exceeding the 2,048-entry hot cache),
+    /// reject unknown keys, accept a late proof against a historical member after restart,
+    /// retire a published proof from the `fraud3/` outbox without losing the veto, preserve
+    /// permanent vote exclusions & retirement fences, and inject capacity-exhaustion and
+    /// disk-corruption faults (ADR 012 §§8.2, 14, P0-02, P0-11, Carbon P1-6).
+    /// Guarantees: All 2,049 targets remain excluded through cache eviction and restart, cold
+    /// proofs reload & verify from disk, unknown keys allocate zero slots, capacity exhaustion
+    /// trips `dirty_fence` until expanded, and truncated/corrupt veto journals fail closed.
+    #[test]
+    fn local_veto_store_2049_targets_cache_eviction_restart_historical_and_faults() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let dir = root.join("veto");
+        let b = binding();
+
+        // Use a dedicated batch of 2,049 targets (> HOT_PROOF_CACHE_CAP == 2,048).
+        let target_count = HOT_PROOF_CACHE_CAP + 1;
+        let mut store =
+            LocalVetoStore::open_or_init(&dir, b, VetoStoreMode::Init, DEFAULT_MAX_VETO_TARGETS)?;
+
+        // Historical voter admitted now; will be revoked by a late proof AFTER restart.
+        let hist_key = SecretKey::from_bytes(&[0xfe; 32]);
+        let hist_peer = *hist_key.public().as_bytes();
+        assert!(store.admit_member(hist_peer)?);
+
+        // Unknown key cannot allocate a permanent slot.
+        let unknown_key = SecretKey::from_bytes(&[0xfd; 32]);
+        let unknown_proof = make_proof_for_key(b, &unknown_key, 1)?;
+        assert!(store.record_proof(&unknown_proof, false).is_err());
+        assert_eq!(store.vetoed_count(), 0);
+
+        // Permanent vote exclusion and retirement fence stored alongside proof targets.
+        let vote_excl = [0xaa; 32];
+        let retired_peer = [0xbb; 32];
+        assert!(store.record_vote_exclusion(vote_excl)?);
+        assert!(store.record_retirement_fence(retired_peer)?);
+
+        // Insert 2,049 distinct admitted targets.
+        let mut first_target = [0u8; 32];
+        let mut first_proof_id = [0u8; 32];
+        let mut first_key_opt = None;
+        for i in 0..target_count {
+            let mut seed = [0u8; 32];
+            seed[0..4].copy_from_slice(&((i as u32) + 1).to_le_bytes());
+            let key = SecretKey::from_bytes(&seed);
+            let proof = make_proof_for_key(b, &key, 1)?;
+            let status = store.record_proof(&proof, true)?;
+            let VetoStatus::NewlyVetoed(v) = status else {
+                bail!("expected NewlyVetoed for target {i}");
+            };
+            if i == 0 {
+                first_target = v.target;
+                first_proof_id = v.proof_id;
+                first_key_opt = Some(key);
+            }
+        }
+        assert_eq!(store.vetoed_count(), target_count);
+        assert_eq!(store.hot_cache_len(), HOT_PROOF_CACHE_CAP);
+        // Target 0 was evicted from hot cache, yet stays permanently vetoed & cold-reloadable!
+        assert!(store.is_vetoed(&first_target));
+        assert!(store.is_vote_excluded(&first_target));
+        assert!(store.is_retired(&first_target));
+        let reloaded = store
+            .proof_for(&first_target)?
+            .expect("evicted target 0 proof must reload from disk");
+        assert_eq!(reloaded.proof_id(), first_proof_id);
+
+        // Second distinct valid proof for target 0 deduplicates without consuming another slot.
+        let alt_proof = make_proof_for_key(b, first_key_opt.as_ref().unwrap(), 99)?;
+        assert_ne!(alt_proof.proof_id(), first_proof_id);
+        let dup = store.record_proof(&alt_proof, true)?;
+        assert_eq!(
+            dup,
+            VetoStatus::AlreadyVetoed {
+                target: first_target,
+                existing_proof_id: first_proof_id
+            }
+        );
+        assert_eq!(store.vetoed_count(), target_count);
+
+        // Mark target 0 published in a verified signed checkpoint -> leaves outbox, KEEPS veto!
+        assert_eq!(store.pending_outbox().len(), target_count);
+        store.mark_checkpoint_published(first_target, alt_proof.proof_id(), 7)?;
+        assert_eq!(store.pending_outbox().len(), target_count - 1);
+        assert!(store.is_vetoed(&first_target));
+        drop(store);
+
+        // Reopen after restart: all 2,049 targets, outbox state, vote exclusions, retirement
+        // fences, and historical membership survive intact!
+        let mut reopened =
+            LocalVetoStore::open_or_init(&dir, b, VetoStoreMode::Open, DEFAULT_MAX_VETO_TARGETS)?;
+        assert_eq!(reopened.vetoed_count(), target_count);
+        assert_eq!(reopened.hot_cache_len(), HOT_PROOF_CACHE_CAP);
+        assert_eq!(reopened.pending_outbox().len(), target_count - 1);
+        assert!(reopened.is_vetoed(&first_target));
+        assert!(reopened.is_vote_excluded(&vote_excl));
+        assert!(reopened.is_retired(&retired_peer));
+        assert!(reopened.is_known_member(&hist_peer));
+        // Late proof against historical member succeeds even with `admitted_now = false`.
+        let late_proof = make_proof_for_key(b, &hist_key, 3)?;
+        assert!(matches!(
+            reopened.record_proof(&late_proof, false)?,
+            VetoStatus::NewlyVetoed(_)
+        ));
+        assert!(reopened.is_vetoed(&hist_peer));
+        drop(reopened);
+
+        // Capacity exhaustion trips dirty_fence until storage capacity is expanded on reopen.
+        let cap_dir = root.join("cap");
+        let mut capped = LocalVetoStore::open_or_init(&cap_dir, b, VetoStoreMode::Init, 1)?;
+        let k1 = SecretKey::from_bytes(&[0xa1; 32]);
+        let k2 = SecretKey::from_bytes(&[0xa2; 32]);
+        capped.record_proof(&make_proof_for_key(b, &k1, 1)?, true)?;
+        assert!(
+            capped
+                .record_proof(&make_proof_for_key(b, &k2, 1)?, true)
+                .is_err()
+        );
+        assert!(capped.is_dirty_fenced());
+        assert!(capped.admit_member([0xcc; 32]).is_err());
+        drop(capped);
+        let mut expanded = LocalVetoStore::open_or_init(&cap_dir, b, VetoStoreMode::Open, 2)?;
+        assert!(!expanded.is_dirty_fenced());
+        expanded.record_proof(&make_proof_for_key(b, &k2, 1)?, true)?;
+        assert_eq!(expanded.vetoed_count(), 2);
+        drop(expanded);
+
+        // Disk corruption, truncation to prior valid record, wrong binding, and bad perms fail closed.
+        for fault in 0..6 {
+            let fdir = root.join(format!("veto-fault-{fault}"));
+            let mut s = LocalVetoStore::open_or_init(&fdir, b, VetoStoreMode::Init, 4)?;
+            let prefix = fs::read(fdir.join("veto.journal"))?;
+            s.record_proof(&make_proof_for_key(b, &k1, 1)?, true)?;
+            drop(s);
+            let mut check_b = b;
+            match fault {
+                0 => fs::write(fdir.join("veto.journal"), prefix)?,
+                1 => fs::write(fdir.join("veto.journal"), [0xee; 40])?,
+                2 => fs::remove_file(fdir.join("veto.journal"))?,
+                3 => check_b.org[0] ^= 1,
+                4 => check_b.run_id[0] ^= 1,
+                _ => fs::set_permissions(&fdir, fs::Permissions::from_mode(0o755))?,
+            }
+            assert!(
+                LocalVetoStore::open_or_init(&fdir, check_b, VetoStoreMode::Open, 4).is_err(),
+                "veto fault {fault} must fail closed"
+            );
+        }
         Ok(())
     }
 }

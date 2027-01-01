@@ -43,4 +43,4 @@ pub(crate) use transport::{
 pub use transport::test_hooks;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use transport::org_store::unix_impl::signer_files;
+pub(crate) use transport::org_store::unix_impl::{signer_files, veto_files};

@@ -329,6 +329,113 @@ pub fn decode_into(frame: &[u8], n: usize, codec: WireCodec, dst: &mut Vec<f32>)
     }
     Ok(())
 }
+
+/// Validates that every scalar in `values` is already bitwise-canonical for
+/// `group_precision` (rejecting non-finite values, FP24 overflow, and any
+/// unquantized low bits BEFORE zero normalization) and writes the canonical
+/// 4-byte little-endian IEEE binary32 sequence (mapping both `+0.0` and `-0.0`
+/// to `00000000`) into `dst` (ADR 012 §8.1).
+pub fn canonical_scalar_bytes_into(
+    values: &[f32],
+    group_precision: WirePrecision,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        (1..=MAX_CHUNK_ELEMS).contains(&values.len()),
+        "invalid canonical scalar count"
+    );
+    dst.clear();
+    dst.reserve_exact(values.len() * 4);
+    for &x in values {
+        let q = group_precision.quantize_f32(x)?;
+        ensure!(
+            x.to_bits() == q.to_bits(),
+            "non-canonical scalar 0x{:08x} for group precision {:?}",
+            x.to_bits(),
+            group_precision
+        );
+        let bits = if q == 0.0 { 0u32 } else { q.to_bits() };
+        dst.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Returns the ADR 012 §8.1 canonical semantic scalar bytes for already-quantized
+/// scalars under `group_precision`.
+pub fn canonical_scalar_bytes(values: &[f32], group_precision: WirePrecision) -> Result<Vec<u8>> {
+    let mut dst = Vec::new();
+    canonical_scalar_bytes_into(values, group_precision, &mut dst)?;
+    Ok(dst)
+}
+
+/// Quantizes finite `f32` scalars to `group_precision` and encodes their ADR 012 §8.1
+/// canonical semantic bytes (4 little-endian IEEE binary32 bytes per scalar, with both
+/// `+0.0` and `-0.0` normalized to `00000000`).
+pub fn quantize_canonical_scalar_bytes(
+    values: &[f32],
+    group_precision: WirePrecision,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_CHUNK_ELEMS).contains(&values.len()),
+        "invalid canonical scalar count"
+    );
+    let mut dst = Vec::with_capacity(values.len() * 4);
+    for &x in values {
+        let q = group_precision.quantize_f32(x)?;
+        let bits = if q == 0.0 { 0u32 } else { q.to_bits() };
+        dst.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(dst)
+}
+
+/// Decodes a bounded wire frame under `wire_codec` and validates that every decoded
+/// scalar is bitwise-canonical under `group_precision` before zero normalization,
+/// writing decoded scalars to `values` and canonical semantic bytes to `canonical`
+/// (ADR 012 §8.1).
+///
+/// Permits an Observer or follower to carry an FP24 group frame inside `Raw(Fp32)`
+/// or `ExpSplitZstd(Fp32)`, while rejecting any low-8-bit noise or precision downgrade
+/// (`Fp24` wire carrying an `Fp32` group).
+pub fn decode_canonical_frame_into(
+    frame: &[u8],
+    n: usize,
+    wire_codec: WireCodec,
+    group_precision: WirePrecision,
+    values: &mut Vec<f32>,
+    canonical: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        wire_codec.precision() == group_precision
+            || (group_precision == WirePrecision::Fp24
+                && wire_codec.precision() == WirePrecision::Fp32),
+        "wire codec {:?} cannot carry group precision {:?}",
+        wire_codec,
+        group_precision
+    );
+    decode_into(frame, n, wire_codec, values)?;
+    canonical_scalar_bytes_into(values, group_precision, canonical)
+}
+
+/// Convenience wrapper around [`decode_canonical_frame_into`] returning `(values, canonical_bytes)`.
+pub fn decode_canonical_frame(
+    frame: &[u8],
+    n: usize,
+    wire_codec: WireCodec,
+    group_precision: WirePrecision,
+) -> Result<(Vec<f32>, Vec<u8>)> {
+    let mut values = Vec::new();
+    let mut canonical = Vec::new();
+    decode_canonical_frame_into(
+        frame,
+        n,
+        wire_codec,
+        group_precision,
+        &mut values,
+        &mut canonical,
+    )?;
+    Ok((values, canonical))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +603,89 @@ mod tests {
                 assert_eq!(pack_fp24_parts(round_f32_to_fp24_bits(v)?), (exp, m));
             }
         }
+        Ok(())
+    }
+
+    /// Scenario: Encode quantized FP24 and FP32 chunks across Raw, ExpSplitZstd, and
+    /// Observer `Raw(Fp32)`-carrying-FP24 paths with `+0.0`, `-0.0`, subnormals, and tail counts.
+    /// Guarantees: All valid encodings produce byte-identical canonical semantic bytes, both
+    /// zeros normalize to `00000000`, and non-canonical low bits (including subnormals that
+    /// would round to zero) or precision downgrades are rejected before zero normalization.
+    #[test]
+    fn canonical_scalar_encoding_parity_and_rejection() -> Result<()> {
+        let raw_fp24_vals = [1.0f32, -0.0f32, -2.0f32];
+        let expected_golden: &[u8] = &[
+            0x00, 0x00, 0x80, 0x3f, // 1.0
+            0x00, 0x00, 0x00, 0x00, // -0.0 -> 00000000
+            0x00, 0x00, 0x00, 0xc0, // -2.0
+        ];
+        assert_eq!(
+            canonical_scalar_bytes(&raw_fp24_vals, WirePrecision::Fp24)?,
+            expected_golden
+        );
+        // +0.0 and -0.0 produce identical semantic bytes.
+        assert_eq!(
+            canonical_scalar_bytes(&[1.0, 0.0, -2.0], WirePrecision::Fp24)?,
+            expected_golden
+        );
+
+        // Build a larger compressible FP24 vector to exercise zstd-compressed exponents too.
+        let mut big = Vec::with_capacity(512);
+        for i in 0..512 {
+            let v = match i % 5 {
+                0 => 1.0f32,
+                1 => -0.0f32,
+                2 => 0.0f32,
+                3 => -2.0f32,
+                _ => f32::from_bits(0x3e80_0200), // exact FP24
+            };
+            big.push(v);
+        }
+        let expected_big = canonical_scalar_bytes(&big, WirePrecision::Fp24)?;
+        for wire in [
+            WireCodec::Raw(WirePrecision::Fp24),
+            WireCodec::ExpSplitZstd(WirePrecision::Fp24),
+            WireCodec::Raw(WirePrecision::Fp32),
+            WireCodec::ExpSplitZstd(WirePrecision::Fp32),
+        ] {
+            let frame = encode(&big, wire)?;
+            let (_vals, canon) =
+                decode_canonical_frame(&frame, big.len(), wire, WirePrecision::Fp24)?;
+            assert_eq!(canon, expected_big, "wire={wire:?}");
+        }
+
+        // Observer Raw(Fp32) carrying non-canonical FP24 bits MUST be rejected BEFORE zero norm.
+        for bad in [
+            f32::from_bits(0x3f80_0001), // 1.0 + 1 ULP (low byte non-zero)
+            f32::from_bits(0x0000_0001), // +subnormal that rounds to +0.0
+            f32::from_bits(0x8000_0001), // -subnormal that rounds to -0.0
+            f32::from_bits(0x7f7f_ff80), // overflows FP24 to +Inf
+        ] {
+            let frame = encode(&[1.0, bad, -2.0], WireCodec::Raw(WirePrecision::Fp32))?;
+            assert!(
+                decode_canonical_frame(
+                    &frame,
+                    3,
+                    WireCodec::Raw(WirePrecision::Fp32),
+                    WirePrecision::Fp24
+                )
+                .is_err(),
+                "non-canonical FP24 value 0x{:08x} must fail",
+                bad.to_bits()
+            );
+        }
+
+        // FP24 wire cannot carry an FP32 group.
+        let fp24_frame = encode(&[1.0, -2.0], WireCodec::Raw(WirePrecision::Fp24))?;
+        assert!(
+            decode_canonical_frame(
+                &fp24_frame,
+                2,
+                WireCodec::Raw(WirePrecision::Fp24),
+                WirePrecision::Fp32
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

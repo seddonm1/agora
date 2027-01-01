@@ -16,10 +16,12 @@
 //! - [`pipeline_directory`]: Authenticated `pipeline/<peer>` directory CRDT and route ranking.
 //! - [`pipeline_sentinel`]: Pipeline SENTINEL activation/gradient anomaly gating.
 //! - [`peer_score`]: Pure Sans-I/O GossipSub v1.1 local peer scoring and BitTorrent choking (ADR 012).
+//! - [`commitment`]: Canonical Merkle snapshot roots, `ChunkCommitment v1`, transcripts, and `Proof3` equivocation verification (ADR 012).
 
 pub mod all_reduce;
 pub mod authority;
 pub mod boundary;
+pub mod commitment;
 pub mod ledger;
 pub mod matchmaking;
 pub mod observer;

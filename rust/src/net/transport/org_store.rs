@@ -1593,8 +1593,11 @@ pub(crate) mod unix_impl {
         Ok(())
     }
 
-    /// Reuse the observer path walk and lock checks for single-writer signing journals.
-    pub(crate) fn signer_files(dir: &Path, init: bool) -> Result<(File, File, File, File)> {
+    fn private_custody_files(
+        dir: &Path,
+        init: bool,
+        file_names: &[&str],
+    ) -> Result<(File, File, Vec<File>)> {
         validate_state_dir_path(dir, &[])?;
         let (fd, dev, _) = walk_verified_dir(dir, init)?;
         check_local_filesystem(&fd, dir)?;
@@ -1607,10 +1610,9 @@ pub(crate) mod unix_impl {
             if init {
                 entries.is_empty()
             } else {
-                entries.len() == 3
-                    && [LOCK_NAME, "key", "journal"]
-                        .iter()
-                        .all(|n| entries.iter().any(|s| s == n))
+                entries.len() == file_names.len() + 1
+                    && entries.iter().any(|s| s == LOCK_NAME)
+                    && file_names.iter().all(|n| entries.iter().any(|s| s == n))
             },
             "missing or ambiguous signing state"
         );
@@ -1646,9 +1648,26 @@ pub(crate) mod unix_impl {
             );
             Ok(file)
         };
-        let key = open("key")?;
-        let journal = open("journal")?;
-        Ok((fd.into(), lock, key, journal))
+        let mut files = Vec::with_capacity(file_names.len());
+        for &name in file_names {
+            files.push(open(name)?);
+        }
+        Ok((fd.into(), lock, files))
+    }
+
+    /// Reuse the observer path walk and lock checks for single-writer signing journals.
+    pub(crate) fn signer_files(dir: &Path, init: bool) -> Result<(File, File, File, File)> {
+        let (dir_file, lock, mut files) = private_custody_files(dir, init, &["key", "journal"])?;
+        let journal = files.pop().expect("journal file");
+        let key = files.pop().expect("key file");
+        Ok((dir_file, lock, key, journal))
+    }
+
+    /// Reuse the observer path walk and lock checks for single-writer durable local veto stores.
+    pub(crate) fn veto_files(dir: &Path, init: bool) -> Result<(File, File, File)> {
+        let (dir_file, lock, mut files) = private_custody_files(dir, init, &["veto.journal"])?;
+        let journal = files.pop().expect("veto.journal file");
+        Ok((dir_file, lock, journal))
     }
 
     pub(super) fn open_guarded(

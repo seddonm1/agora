@@ -4701,3 +4701,242 @@ mod wave0 {
         Ok(())
     }
 }
+
+mod wave2 {
+    use super::*;
+    use agora_server::{
+        core::{
+            RunMode, RunPolicy, StagePolicy,
+            server::custody::{
+                DEFAULT_MAX_VETO_TARGETS, LocalVetoStore, VetoStatus, VetoStoreMode,
+            },
+        },
+        net::protocol::{
+            AveragingMode,
+            authority::{
+                Admission, AuthoritySnapshot, AuthorityStore, AuthorityView, Binding, Member,
+                Privilege, Profile, StageReadiness, Tier,
+            },
+            commitment::{
+                ChunkCommitment, CommitmentKind, CommitmentPrecision, CommitmentRole,
+                DictionaryEntry, DictionaryPinCache, EquivocationDetector, Proof3,
+                SignedChunkCommitment, SignedSnapshotRoot, SnapshotMerkleTree, mean_hash,
+                payload_hash,
+            },
+            matchmaking::GlobalChunkIndex,
+        },
+        tch::{WirePrecision, codec::canonical_scalar_bytes},
+    };
+    use iroh::SecretKey;
+    use std::collections::BTreeSet;
+
+    /// Scenario: Run a full Wave 2 virtual-time authority + equivocation sequence where an
+    /// admitted reducer emits valid Primary/Audit and cross-agreement statements without
+    /// penalty, then emits a split Primary claim on the same obligation, triggering `Proof3`
+    /// verification, durable `LocalVetoStore` persistence, immediate `AuthorityStore` veto,
+    /// and restart survival (ADR 012 §§7–8, 14, P0-02, P0-11).
+    /// Guarantees: Role and agreement separation prevent false revocations, a real split claim
+    /// revokes immediately without invalidating previously sealed checkpoints, and the veto
+    /// survives restart and `sync_authority`.
+    #[test]
+    fn wave2_equivocation_proof_vetoes_authority_preserving_prior_decisions() -> Result<()> {
+        let op_key = SecretKey::from_bytes(&[0x77; 32]);
+        let op_pub = *op_key.public().as_bytes();
+        let mut keys = [
+            SecretKey::from_bytes(&[0x01; 32]),
+            SecretKey::from_bytes(&[0x02; 32]),
+            SecretKey::from_bytes(&[0x03; 32]),
+        ];
+        keys.sort_by_key(|k| *k.public().as_bytes());
+        let [k1, k2, k3] = keys;
+        let p1 = *k1.public().as_bytes();
+        let p2 = *k2.public().as_bytes();
+        let p3 = *k3.public().as_bytes();
+
+        let policy = RunPolicy::new(
+            RunMode::Production,
+            op_pub,
+            1_000_000,
+            vec![StagePolicy {
+                seed_keys: vec![p1, p2, p3],
+                small_pins: None,
+            }],
+            Duration::from_secs(60),
+        )?;
+        let binding = Binding {
+            org: [0x11; 32],
+            run_id: [0x22; 32],
+            policy_digest: policy.digest()?,
+        };
+        let mut view = AuthorityView::genesis(binding, &policy, [0x99; 32])?;
+        for (slot, key) in [(0u16, p1), (1, p2), (2, p3)] {
+            view.admissions.insert(
+                (0, key),
+                Admission {
+                    slot,
+                    retired: false,
+                },
+            );
+            view.stages[0].members.insert(
+                key,
+                Member {
+                    tier: Tier::Trusted,
+                    seed: true,
+                    ..Member::newcomer()
+                },
+            );
+        }
+        let genesis = AuthoritySnapshot::genesis(view, &policy, &op_key)?;
+        let sealed_genesis_digest = genesis.seal.checkpoint.digest();
+        let mut auth = AuthorityStore::new(binding, policy.clone(), genesis.clone(), 0)?;
+        auth.observe_time(Some(1_000_000 + 5_000), Duration::from_secs(5))?;
+        let live_pair = [p1, p3];
+        assert_eq!(
+            auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
+            StageReadiness::Ready
+        );
+        let roles_with_p3 = [(0, p1, Privilege::Reduce), (0, p3, Privilege::Reduce)];
+        let view_digest = genesis.seal.checkpoint.v_digest;
+        assert!(auth.seek(&[view_digest], &roles_with_p3).is_ok());
+
+        // Build sender Merkle snapshots + dictionary pin cache for a real agreement.
+        let agreement = [0x44; 32];
+        let mut roster = vec![
+            (p1, AveragingMode::Normal),
+            (p2, AveragingMode::Normal),
+            (p3, AveragingMode::Normal),
+        ];
+        roster.sort_by_key(|(id, _)| *id);
+        let mut cache = DictionaryPinCache::new(agreement, roster.clone(), 1000, 2)?;
+        for (idx, &(peer, _)) in roster.iter().enumerate() {
+            let sk = if peer == p1 {
+                &k1
+            } else if peer == p2 {
+                &k2
+            } else {
+                &k3
+            };
+            let tree = SnapshotMerkleTree::from_f32_chunks(
+                &[&[1.0f32, -0.0, -2.0], &[0.5f32, 0.25, -0.5]],
+                WirePrecision::Fp24,
+            )?;
+            let branch = tree.branch(GlobalChunkIndex(0))?;
+            let c0_bytes = canonical_scalar_bytes(&[1.0, -0.0, -2.0], WirePrecision::Fp24)?;
+            branch.verify(
+                GlobalChunkIndex(0),
+                3,
+                &payload_hash(&c0_bytes),
+                2,
+                &tree.root(),
+            )?;
+            let sr = SignedSnapshotRoot::sign(&agreement, sk, 10, 2, tree.root())?;
+            cache.pin_entry(DictionaryEntry::from_signed_root(idx as u8, &sr))?;
+        }
+        let baselines: BTreeSet<_> = [p1, p2, p3].into_iter().collect();
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0b0000_0111;
+        let tr =
+            cache.reconstruct_input_digest(GlobalChunkIndex(0), &bitmap, 30_720, &baselines)?;
+
+        // EquivocationDetector verifies role and agreement separation before catching split claim.
+        let mut detector = EquivocationDetector::new(binding.org, binding.run_id, 64)?;
+        let mean_a = canonical_scalar_bytes(&[1.0, -0.0, -2.0], WirePrecision::Fp24)?;
+        let mean_b = canonical_scalar_bytes(&[1.0, 0.5, -2.0], WirePrecision::Fp24)?;
+        let primary_a = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org: binding.org,
+            run_id: binding.run_id,
+            view_digest,
+            agreement_digest: agreement,
+            stage: 0,
+            round: 1,
+            group_id: [0x55; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer: p3,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 30_720,
+            input_digest: tr.input_digest,
+            mean_hash: mean_hash(&mean_a),
+        };
+        let s_primary_a = SignedChunkCommitment::sign(&primary_a, &k3)?;
+        assert!(detector.observe(s_primary_a)?.is_none());
+        // Different role (Audit) with different mean_hash is NOT equivocation.
+        let mut audit_b = primary_a;
+        audit_b.role = CommitmentRole::Audit;
+        audit_b.mean_hash = mean_hash(&mean_b);
+        assert!(
+            detector
+                .observe(SignedChunkCommitment::sign(&audit_b, &k3)?)?
+                .is_none()
+        );
+        // Different agreement with different mean_hash is NOT equivocation.
+        let mut other_agr = primary_a;
+        other_agr.agreement_digest = [0x45; 32];
+        other_agr.mean_hash = mean_hash(&mean_b);
+        assert!(
+            detector
+                .observe(SignedChunkCommitment::sign(&other_agr, &k3)?)?
+                .is_none()
+        );
+
+        // Real split Primary claim on the exact same obligation -> Proof3!
+        let mut primary_b = primary_a;
+        primary_b.mean_hash = mean_hash(&mean_b);
+        let s_primary_b = SignedChunkCommitment::sign(&primary_b, &k3)?;
+        let verified_proof = detector
+            .observe(s_primary_b)?
+            .expect("split Primary claim must yield verified Proof3");
+        assert_eq!(verified_proof.target, p3);
+        let wire = verified_proof.proof.to_bytes();
+        let parsed = Proof3::from_bytes(&wire)?;
+        assert_eq!(
+            parsed.verify(&binding.org, &binding.run_id)?.proof_id,
+            verified_proof.proof_id
+        );
+
+        // Persist durably and enforce immediately on AuthorityStore.
+        let temp = tempfile::tempdir()?;
+        let veto_dir = temp.path().canonicalize()?.join("veto");
+        let mut store = LocalVetoStore::open_or_init(
+            &veto_dir,
+            binding,
+            VetoStoreMode::Init,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        let status = store.record_proof_and_enforce(&parsed, true, Some(&mut auth), None)?;
+        assert!(matches!(status, VetoStatus::NewlyVetoed(_)));
+
+        // Old sealed checkpoint head remains intact while p3 is immediately disqualified!
+        assert_eq!(auth.head().seal.checkpoint.digest(), sealed_genesis_digest);
+        assert!(auth.seek(&[view_digest], &roles_with_p3).is_err());
+        assert_eq!(
+            auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
+            StageReadiness::DegradedSoloSkip
+        );
+        assert_eq!(
+            auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Standing),
+            StageReadiness::DegradedSoloSkip
+        );
+        drop(store);
+
+        // Simulate restart: fresh AuthorityStore + reopened LocalVetoStore restores permanent veto!
+        let mut restarted_auth = AuthorityStore::new(binding, policy, genesis, 0)?;
+        restarted_auth.observe_time(Some(1_000_000 + 6_000), Duration::from_secs(6))?;
+        let reopened_store = LocalVetoStore::open_or_init(
+            &veto_dir,
+            binding,
+            VetoStoreMode::Open,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        reopened_store.sync_authority(&mut restarted_auth);
+        assert!(restarted_auth.seek(&[view_digest], &roles_with_p3).is_err());
+        assert_eq!(
+            restarted_auth.evaluate_stage_readiness(0, &live_pair, None, Profile::Fresh),
+            StageReadiness::DegradedSoloSkip
+        );
+        Ok(())
+    }
+}

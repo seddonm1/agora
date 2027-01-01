@@ -1863,9 +1863,9 @@ review's numbering. The additional gates below use Carbon's numbering.
 | Wave | Deliverable | Exit gate | Status |
 |---:|---|---|---|
 | 1 | Pure local score, unified election, integer allocation, permutation, weighted admission and Partial routing | Different local scores cannot invalidate a structurally valid agreement. Coefficient and coordinate properties hold | **Done** (`6d38064`, `e2bbdba`) |
-| 0 | Threat model, operator and trainer custody, single canonical `RunPlan` + `RunDescriptor` (in-place upgrade), clocks, seals, modes and withdrawal; remove temporary legacy score toggle | Canonical framing golden matches, unknown plan fields and mismatched policies/ALPNs rejected before admission, fork and stale-writer fencing, explicit degraded behavior | Next |
-| 2 | Canonical contributions and results, signing journal, independent proof verifier and durable local veto | Golden signatures, encoding parity and role separation. No unsafe second signature | Pending |
-| 3 | Single-namespace 2-bank `iroh-docs` families, normalized ACI projection, pre-insert admission, signed snapshots and permanent vetoes | Live, restarted and late joiners install equivalent sealed state under reordered deliveries and crashes | Pending |
+| 0 | Threat model, operator and trainer custody, single canonical `RunPlan` + `RunDescriptor` (in-place upgrade), clocks, seals, modes and withdrawal; remove temporary legacy score toggle | Canonical framing golden matches, unknown plan fields and mismatched policies/ALPNs rejected before admission, fork and stale-writer fencing, explicit degraded behavior | **Done** (`8a0da9c`) |
+| 2 | Canonical contributions and results, signing journal, independent proof verifier and durable local veto | Golden signatures, encoding parity and role separation. No unsafe second signature | **Done** |
+| 3 | Single-namespace 2-bank `iroh-docs` families, normalized ACI projection, pre-insert admission, signed snapshots and permanent vetoes | Live, restarted and late joiners install equivalent sealed state under reordered deliveries and crashes | Next |
 | 4 | Witness selection, stage reputation, qualified voting and diagnostic trials | Honest promotion under §9 assumptions across all supported sizes. No irreversible audit verdict | Pending |
 | 5 | Standby routes, Endgame, selection, owner, Observer and recovery integration (replacing old matchmaking/collection/accumulator paths in place) | Deadline and budget safety, one terminal lease outcome, no stale publication and full recovery provenance | Pending |
 
