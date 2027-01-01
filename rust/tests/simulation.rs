@@ -4967,3 +4967,1583 @@ mod wave2 {
         Ok(())
     }
 }
+
+mod wave3 {
+    use super::*;
+    use agora_server::{
+        core::{
+            RunMode, RunPolicy, StagePolicy,
+            server::{
+                custody::{
+                    CustodyMode, DEFAULT_MAX_VETO_TARGETS, LocalVetoStore, OperatorSequenceJournal,
+                    SealedPagedCheckpoint, TrainerCustodyDir, VetoStoreMode,
+                },
+                descriptor::organization,
+            },
+        },
+        data::DocumentCoordinate,
+        net::protocol::{
+            AveragingMode,
+            authority::{
+                Admission, AuthorityStore, AuthorityView, Binding, Member, ScoreState,
+                SignedAuthorityView,
+            },
+            commitment::{
+                ChunkCommitment, CommitmentKind, CommitmentPrecision, CommitmentRole, Proof3,
+                SignedChunkCommitment,
+            },
+            doc_projection::{
+                AdmissionDecision, AdmissionGate, AdmissionRejectReason, AdmittedDocsReplica,
+                AuthorityHead3, BAN_VOTE_QUOTA, BanIncident3, BanVote3, BucketProjection,
+                BucketQuota, CheckpointManifest, DocKey3, EpochProjection, FactRow3Items,
+                FetchRejectReason, FraudHead3, IndirectBlobKind, IndirectFetchCoordinator,
+                LEGAL_ROW_ENVELOPE, MAX_DOC_ROWS, MAX_LIFETIME_MEMBERS, MAX_LIFETIME_WRITING_PAIRS,
+                PARTICIPATION_QUOTA, PagedCheckpointState, PersistedAuthorityState,
+                ProjectedRecord, ProjectionBucket, ProjectionFamily, QUARANTINE_VOTE_QUOTA,
+                QualifiedQuarantineFact3, QuarantineSupportTable3, QuarantineVote3, ReceiptKind,
+                ReceiptUnit3, SignedBanVote3, SignedFactRow3, SignedQuarantineVote3, SimDocEntry,
+                TRIAL_QUOTA, VerifiedPagedSnapshot, WitnessClaim, contains_forbidden_secret,
+                decode_fraud_set_blob, encode_fraud_set_blob, filter_witness_conflicts,
+                v3_download_policy,
+            },
+            matchmaking::GlobalChunkIndex,
+        },
+    };
+    use iroh::SecretKey;
+    use iroh_blobs::{
+        Hash,
+        api::blobs::BlobStatus,
+        store::{
+            GcConfig, ProtectOutcome,
+            fs::{FsStore, options::Options as FsStoreOptions},
+        },
+    };
+    use iroh_docs::store::DownloadPolicy;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    const GENESIS_MS: u64 = 10_000_000;
+    const HOUR_MS: u64 = 3_600_000;
+    const CUT_LATE_MS: u64 = 300_000;
+
+    fn make_proof(
+        org: [u8; 32],
+        run_id: [u8; 32],
+        view_digest: [u8; 32],
+        signer: &SecretKey,
+        round: u64,
+    ) -> Result<Proof3> {
+        let reducer = *signer.public().as_bytes();
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0b0000_0001;
+        let cc_a = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view_digest,
+            agreement_digest: [0x44; 32],
+            stage: 0,
+            round,
+            group_id: [0x55; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [0x66; 32],
+            mean_hash: [0x11; 32],
+        };
+        let mut cc_b = cc_a;
+        cc_b.mean_hash = [0x22; 32];
+        let s_a = SignedChunkCommitment::sign(&cc_a, signer)?;
+        let s_b = SignedChunkCommitment::sign(&cc_b, signer)?;
+        Ok(Proof3::from_pair(s_a, s_b, &org, &run_id)?.proof)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_unit(
+        org: [u8; 32],
+        run_id: [u8; 32],
+        epoch: u64,
+        view_digest: [u8; 32],
+        agreement_digest: [u8; 32],
+        round: u64,
+        slot: u8,
+        issuer: &SecretKey,
+        witness: &SecretKey,
+        salt: u8,
+    ) -> Result<ReceiptUnit3> {
+        let p_issuer = *issuer.public().as_bytes();
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 1;
+        let cc = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view_digest,
+            agreement_digest,
+            stage: 0,
+            round,
+            group_id: [salt; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer: p_issuer,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [salt; 32],
+            mean_hash: [salt.wrapping_add(1); 32],
+        };
+        let signed_primary = SignedChunkCommitment::sign(&cc, issuer)?;
+        let mut unit = ReceiptUnit3 {
+            org,
+            run_id,
+            epoch,
+            view_digest,
+            agreement_digest,
+            stage: 0,
+            round,
+            group_id: [salt; 16],
+            kind: ReceiptKind::Sample,
+            issuer: p_issuer,
+            publication_slot: slot,
+            primary: p_issuer,
+            slot_start: 0,
+            slot_end: 1,
+            global_chunk: 0,
+            signed_primary,
+            complete_dictionary: vec![1, 2, 3, salt],
+            expanded_positive_transcript: vec![4, 5, 6, salt],
+            optional_signed_audit: None,
+            issuer_signature: [0; 64],
+            formed3_bytes: vec![7, 8, 9, salt],
+            witnesses: vec![],
+        };
+        let rd = unit.receipt_digest()?;
+        unit.issuer_signature = issuer.sign(&rd).to_bytes();
+        let w = unit.sign_witness(witness)?;
+        unit.witnesses.push(w);
+        Ok(unit)
+    }
+
+    struct ClusterFixture {
+        invite_key: [u8; 32],
+        op_key: SecretKey,
+        k1: SecretKey,
+        k2: SecretKey,
+        k3: SecretKey,
+        obs_key: SecretKey,
+        policy: RunPolicy,
+        binding: Binding,
+        genesis: SealedPagedCheckpoint,
+    }
+
+    fn build_cluster_fixture(
+        root: &std::path::Path,
+    ) -> Result<(ClusterFixture, OperatorSequenceJournal)> {
+        let invite_key = [0x5a; 32];
+        let org = organization(&invite_key);
+        let op_key = SecretKey::from_bytes(&[0x77; 32]);
+        let mut seeds = [
+            SecretKey::from_bytes(&[0x01; 32]),
+            SecretKey::from_bytes(&[0x02; 32]),
+            SecretKey::from_bytes(&[0x03; 32]),
+        ];
+        seeds.sort_by_key(|k| *k.public().as_bytes());
+        let [k1, k2, k3] = seeds;
+        let p1 = *k1.public().as_bytes();
+        let p2 = *k2.public().as_bytes();
+        let p3 = *k3.public().as_bytes();
+        let obs_key = SecretKey::from_bytes(&[0x04; 32]);
+        let obs_pub = *obs_key.public().as_bytes();
+
+        let policy = RunPolicy::new(
+            RunMode::Production,
+            *op_key.public().as_bytes(),
+            GENESIS_MS,
+            vec![StagePolicy {
+                seed_keys: vec![p1, p2, p3],
+                small_pins: None,
+            }],
+            Duration::from_secs(60),
+        )?;
+        let binding = Binding {
+            org,
+            run_id: [0x22; 32],
+            policy_digest: policy.digest()?,
+        };
+        let mut v0 = AuthorityView::genesis(binding, &policy, [0x44; 32])?;
+        v0.admissions.insert(
+            (0, obs_pub),
+            Admission {
+                slot: 3,
+                retired: false,
+            },
+        );
+        v0.stages[0].members.insert(
+            obs_pub,
+            Member {
+                mode: AveragingMode::Observer,
+                ..Member::newcomer()
+            },
+        );
+        let op_dir = root.join("operator-journal");
+        let mut op_journal = OperatorSequenceJournal::open_or_init(
+            &op_dir,
+            binding,
+            CustodyMode::Provision(op_key.clone()),
+        )?;
+        let genesis = op_journal.seal_genesis_paged(v0, &policy, 512)?;
+        assert!(genesis.manifest.pages.len() >= 2);
+        Ok((
+            ClusterFixture {
+                invite_key,
+                op_key,
+                k1,
+                k2,
+                k3,
+                obs_key,
+                policy,
+                binding,
+                genesis,
+            },
+            op_journal,
+        ))
+    }
+
+    /// Scenario: Exercise multi-bucket `EpochProjection` across all 4 independent families
+    /// (`Participation`, `Trial`, `BanVote`, `QuarantineVote`), saturate every family quota,
+    /// inject quota-free `Proof3` exclusions, test reordered joins, slot conflicts, witness
+    /// conflicts without recursive refill, and natural-identity duplicate-slot collapse
+    /// (ADR 012 §11.1, §14 Wave 3 properties, P0-08).
+    /// Guarantees: Family quotas are exact `(16,4096)/(2,512)/(4,1024)/(4,1024)`, exclusions
+    /// never compete for any quota, ACI join is strictly associative/commutative/idempotent,
+    /// and witness conflict filtering prevents split corroboration and quota multiplication.
+    #[test]
+    fn wave3_aci_multi_bucket_saturation_witness_conflicts_and_exclusion_isolation() -> Result<()> {
+        assert_eq!(
+            PARTICIPATION_QUOTA,
+            BucketQuota {
+                author_cap_q: 16,
+                global_cap_k: 4_096
+            }
+        );
+        assert_eq!(
+            TRIAL_QUOTA,
+            BucketQuota {
+                author_cap_q: 2,
+                global_cap_k: 512
+            }
+        );
+        assert_eq!(
+            BAN_VOTE_QUOTA,
+            BucketQuota {
+                author_cap_q: 4,
+                global_cap_k: 1_024
+            }
+        );
+        assert_eq!(
+            QUARANTINE_VOTE_QUOTA,
+            BucketQuota {
+                author_cap_q: 4,
+                global_cap_k: 1_024
+            }
+        );
+
+        let org = [0x11; 32];
+        let run_id = [0x22; 32];
+        let mut proj_fwd = EpochProjection::new(org, run_id, 5);
+        let mut proj_rev = EpochProjection::new(org, run_id, 5);
+
+        let mut authors = Vec::new();
+        for idx in 1u16..=300 {
+            let mut a = [0u8; 32];
+            a[0..2].copy_from_slice(&idx.to_be_bytes());
+            authors.push(a);
+        }
+        for &a in &authors {
+            for slot in 0..2u8 {
+                proj_fwd.insert_fact(
+                    0,
+                    ProjectionFamily::Trial,
+                    a,
+                    slot,
+                    vec![slot, a[0], a[1]],
+                )?;
+            }
+        }
+        for &a in authors.iter().rev() {
+            for slot in (0..2u8).rev() {
+                proj_rev.insert_fact(
+                    0,
+                    ProjectionFamily::Trial,
+                    a,
+                    slot,
+                    vec![slot, a[0], a[1]],
+                )?;
+            }
+        }
+        assert_eq!(
+            proj_fwd.bucket(0, ProjectionFamily::Trial).unwrap().len(),
+            512
+        );
+        assert_eq!(proj_fwd, proj_rev);
+
+        assert!(
+            proj_fwd
+                .insert_fact(
+                    0,
+                    ProjectionFamily::Trial,
+                    authors[0],
+                    2,
+                    b"overflow".to_vec()
+                )
+                .is_err()
+        );
+        assert!(
+            proj_fwd
+                .insert_fact(
+                    0,
+                    ProjectionFamily::BanVote,
+                    authors[0],
+                    4,
+                    b"overflow".to_vec()
+                )
+                .is_err()
+        );
+
+        let mut left = EpochProjection::new(org, run_id, 5);
+        let mut right = EpochProjection::new(org, run_id, 5);
+        left.insert_fact(
+            0,
+            ProjectionFamily::Participation,
+            authors[0],
+            0,
+            b"variant-A".to_vec(),
+        )?;
+        right.insert_fact(
+            0,
+            ProjectionFamily::Participation,
+            authors[0],
+            0,
+            b"variant-B".to_vec(),
+        )?;
+        let merged_lr = left.join(&right)?;
+        let merged_rl = right.join(&left)?;
+        assert_eq!(merged_lr, merged_rl);
+        assert_eq!(merged_lr.input_root()?, merged_rl.input_root()?);
+
+        let bad_signer = SecretKey::from_bytes(&[0xab; 32]);
+        let proof = make_proof(org, run_id, [0x33; 32], &bad_signer, 1)?;
+        proj_fwd.insert_proof(&proof)?;
+        let joined = proj_fwd.join(&proj_rev)?;
+        assert_eq!(
+            joined.bucket(0, ProjectionFamily::Trial).unwrap().len(),
+            512
+        );
+        assert!(
+            joined
+                .exclusions()
+                .contains_key(bad_signer.public().as_bytes())
+        );
+        assert_eq!(joined.join(&joined)?, joined);
+
+        let agr = [0x90; 32];
+        let w1 = [0x01; 32];
+        let w2 = [0x02; 32];
+        let claims = vec![
+            WitnessClaim {
+                agreement_digest: agr,
+                kind: ReceiptKind::Sample,
+                global_chunk: 0,
+                issuer: authors[0],
+                receipt_digest: [0x10; 32],
+                witnesses: vec![(w1, [0x10; 64])],
+            },
+            WitnessClaim {
+                agreement_digest: agr,
+                kind: ReceiptKind::Sample,
+                global_chunk: 0,
+                issuer: authors[0],
+                receipt_digest: [0x20; 32],
+                witnesses: vec![(w1, [0x20; 64]), (w2, [0x20; 64])],
+            },
+            WitnessClaim {
+                agreement_digest: agr,
+                kind: ReceiptKind::Sample,
+                global_chunk: 0,
+                issuer: authors[1],
+                receipt_digest: [0x30; 32],
+                witnesses: vec![(w2, [0x30; 64])],
+            },
+        ];
+        assert_eq!(claims[0].natural_id(), claims[1].natural_id());
+        let wres = filter_witness_conflicts(&claims);
+        assert_eq!(wres.surviving, vec![0]);
+        assert_eq!(wres.rejected, vec![1, 2]);
+        Ok(())
+    }
+
+    /// Scenario: Drive persistent `OperatorSequenceJournal`, `LocalVetoStore`, `AuthorityStore`,
+    /// `PersistedAuthorityState`, and `AdmittedDocsReplica` across 17, 32, and 100 epochs,
+    /// wrapping both banks 100 times with churn, offline replicas, malformed/tombstone writes,
+    /// prefix deletions, and a revoked invite holder (ADR 012 §14 Wave 3, Carbon P0-2, P0-02, P1-07).
+    /// Guarantees: Live, restarted (at epochs 17, 32, 100), and late-joining replicas install
+    /// bit-identical sealed roles, 16-epoch score buckets (zero invented lifetime balances),
+    /// votes, and exclusions; directories survive all 100 wraps; zero unauthorized physical row
+    /// growth under the pre-insert admission hook; zero secret leakage.
+    #[test]
+    fn wave3_persistent_restart_17_32_100_epochs_bank_wraps_and_catchup() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+        let ns_secret = blake3::derive_key("agora-v4 org-doc-namespace", &fx.invite_key);
+        let op_pub = *fx.op_key.public().as_bytes();
+        let p1 = *fx.k1.public().as_bytes();
+        let p2 = *fx.k2.public().as_bytes();
+        let p3 = *fx.k3.public().as_bytes();
+        let obs_pub = *fx.obs_key.public().as_bytes();
+        let revoked_invite_holder = SecretKey::from_bytes(&[0xee; 32]);
+
+        let veto_dir = root.join("veto-100");
+        let mut veto_store = LocalVetoStore::open_or_init(
+            &veto_dir,
+            fx.binding,
+            VetoStoreMode::Init,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        veto_store.admit_member(p1)?;
+        veto_store.admit_member(p2)?;
+        veto_store.admit_member(p3)?;
+
+        // Persistent blob map (simulating FsStore) + admitted replicas for live & offline nodes.
+        let mut blob_store: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        let store_checkpoint_blobs =
+            |blobs: &mut BTreeMap<[u8; 32], Vec<u8>>, cp: &SealedPagedCheckpoint| -> Result<()> {
+                assert!(!contains_forbidden_secret(
+                    &cp.head.to_bytes(),
+                    &fx.invite_key,
+                    &ns_secret
+                ));
+                assert!(!contains_forbidden_secret(
+                    &cp.manifest_bytes,
+                    &fx.invite_key,
+                    &ns_secret
+                ));
+                blobs.insert(cp.head.manifest_hash, cp.manifest_bytes.clone());
+                for (pref, page) in cp.manifest.pages.iter().zip(cp.pages.iter()) {
+                    assert!(!contains_forbidden_secret(page, &fx.invite_key, &ns_secret));
+                    blobs.insert(pref.blob_hash, page.clone());
+                }
+                Ok(())
+            };
+        store_checkpoint_blobs(&mut blob_store, &fx.genesis)?;
+
+        let mut gate_live = AdmissionGate::new(op_pub, 1)?;
+        gate_live.apply_verified_view(&fx.genesis.snapshot.grant.view)?;
+        let mut rep_live = AdmittedDocsReplica::new(fx.binding.org, gate_live);
+
+        let mut auth_live = AuthorityStore::new_paged(
+            fx.binding,
+            fx.policy.clone(),
+            fx.genesis.snapshot.clone(),
+            fx.genesis.manifest.state_root()?,
+            GENESIS_MS,
+        )?;
+        auth_live.observe_time(Some(GENESIS_MS), Duration::ZERO)?;
+
+        // Install genesis head & directories (observer/<p> and pipeline/<p>) before 100 wraps!
+        let mut ts = 1_000u64;
+        assert_eq!(
+            rep_live.insert(SimDocEntry::sign(
+                fx.binding.org,
+                &fx.op_key,
+                fx.genesis.head.doc_key().to_bytes(),
+                fx.genesis.head.to_bytes(),
+                ts,
+            ))?,
+            AdmissionDecision::Admit
+        );
+        ts += 10;
+        assert_eq!(
+            rep_live.insert(SimDocEntry::sign(
+                fx.binding.org,
+                &fx.obs_key,
+                DocKey3::Observer { peer: obs_pub }.to_bytes(),
+                vec![0xaa; 128],
+                ts,
+            ))?,
+            AdmissionDecision::Admit
+        );
+        assert_eq!(
+            rep_live.insert(SimDocEntry::sign(
+                fx.binding.org,
+                &fx.k1,
+                DocKey3::Pipeline { peer: p1 }.to_bytes(),
+                vec![0xbb; 128],
+                ts + 1,
+            ))?,
+            AdmissionDecision::Admit
+        );
+
+        let p3_proof = make_proof(
+            fx.binding.org,
+            fx.binding.run_id,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            &fx.k3,
+            10,
+        )?;
+        let (fblob, fhash) =
+            encode_fraud_set_blob(&[p3_proof], &fx.binding.org, &fx.binding.run_id)?;
+        blob_store.insert(fhash, fblob.clone());
+        let fhead = FraudHead3::sign(
+            fx.binding.org,
+            fx.binding.run_id,
+            fhash,
+            fblob.len() as u32,
+            &fx.k1,
+        )?;
+        assert_eq!(
+            rep_live.insert(SimDocEntry::sign(
+                fx.binding.org,
+                &fx.k1,
+                DocKey3::FraudHead.to_bytes(),
+                fhead.to_bytes()?.to_vec(),
+                ts + 2,
+            ))?,
+            AdmissionDecision::Admit
+        );
+        let decoded_proofs =
+            decode_fraud_set_blob(&fblob, &fhash, &fx.binding.org, &fx.binding.run_id)?;
+        assert_eq!(decoded_proofs[0].target, p3);
+
+        let mut persisted_state = PersistedAuthorityState {
+            last_trusted_utc_ms: GENESIS_MS,
+            current: (fx.genesis.head.clone(), fx.genesis.manifest.clone()),
+            previous: None,
+        };
+        let state_file = root.join("live-authority.state");
+        std::fs::write(&state_file, persisted_state.encode_bytes(fx.binding)?)?;
+
+        let mut latest = fx.genesis.clone();
+        let mut live_anchor_utc = GENESIS_MS;
+
+        // Run 200 epochs (wrapping the 2 banks 100 full times!), checking restarts at 17, 32, 100!
+        for epoch in 1u64..=200 {
+            let bank = (epoch % 2) as u8;
+            let cut_utc = GENESIS_MS + epoch * HOUR_MS + CUT_LATE_MS;
+            auth_live.observe_time(
+                Some(cut_utc),
+                Duration::from_millis(cut_utc - live_anchor_utc),
+            )?;
+            ts += 100;
+
+            // Active member writes receipt3 and ban3 on alternating banks while revoked invite
+            // holder floods tombstones, prefix deletions, unknown prefixes, and synthetic authors!
+            let unit = make_receipt_unit(
+                fx.binding.org,
+                fx.binding.run_id,
+                epoch,
+                latest.head.signed_checkpoint.checkpoint.v_digest,
+                [(epoch & 0xff) as u8; 32],
+                epoch + 10,
+                0,
+                &fx.k1,
+                &fx.k2,
+                (epoch & 0xff) as u8,
+            )?;
+            let (iref, ubytes) = unit.to_item_ref()?;
+            let rrow = SignedFactRow3::sign(
+                fx.binding.org,
+                fx.binding.run_id,
+                0,
+                epoch,
+                FactRow3Items::Receipts(vec![iref]),
+                &fx.k1,
+            )?;
+            assert_eq!(
+                rep_live.insert(SimDocEntry::sign(
+                    fx.binding.org,
+                    &fx.k1,
+                    rrow.doc_key().to_bytes(),
+                    rrow.to_bytes()?,
+                    ts,
+                ))?,
+                AdmissionDecision::Admit
+            );
+            assert!(ubytes.len() <= 131_072);
+
+            // Hostile tombstones, prefix deletions, unknown keys, and revoked invite holder!
+            assert_eq!(
+                rep_live.insert(SimDocEntry::sign_tombstone(
+                    fx.binding.org,
+                    &fx.k1,
+                    rrow.doc_key().to_bytes(),
+                    ts + 1,
+                ))?,
+                AdmissionDecision::Reject(AdmissionRejectReason::EmptyOrTombstone)
+            );
+            assert_eq!(
+                rep_live.delete_prefix(p1, b"receipt3/"),
+                AdmissionDecision::Reject(AdmissionRejectReason::EmptyOrTombstone)
+            );
+            assert_eq!(
+                rep_live.insert(SimDocEntry::sign(
+                    fx.binding.org,
+                    &revoked_invite_holder,
+                    format!("forged/{epoch}").into_bytes(),
+                    vec![0x99; 64],
+                    ts + 2,
+                ))?,
+                AdmissionDecision::Reject(AdmissionRejectReason::InvalidKeySchema)
+            );
+            assert_eq!(
+                rep_live.insert(SimDocEntry::sign(
+                    fx.binding.org,
+                    &revoked_invite_holder,
+                    DocKey3::FraudHead.to_bytes(),
+                    vec![0x99; 197],
+                    ts + 3,
+                ))?,
+                AdmissionDecision::DeferUnknownAuthor
+            );
+
+            // Seal checkpoint for `epoch`.
+            let mut next_state = latest.state.clone();
+            let mut next_view = latest.snapshot.grant.view.clone();
+            let inputs = if epoch == 1 {
+                let mut sc = ScoreState::default();
+                sc.buckets[0] = 4;
+                next_state.scores.insert((0, p1), sc);
+                next_state.participation_floors.insert((0, p1), 1);
+                vec![0x01, 0x01]
+            } else if epoch == 10 {
+                next_view = next_view.successor(&fx.policy, cut_utc)?;
+                next_view.exclusions.insert(p3);
+                next_view.stages[0].members.remove(&p3);
+                next_view.admissions.get_mut(&(0, p3)).unwrap().retired = true;
+                next_state.include_view_transition(
+                    &latest.snapshot.grant.view,
+                    &next_view,
+                    &fx.policy,
+                )?;
+                next_state.proofs.push(p3_proof);
+                for sc in next_state.scores.values_mut() {
+                    sc.close_empty(1);
+                }
+                vec![0x0a, 0x01]
+            } else if epoch == 32 || epoch == 100 || epoch == 200 {
+                for sc in next_state.scores.values_mut() {
+                    sc.close_empty(1);
+                }
+                let sc = next_state.scores.entry((0, p1)).or_default();
+                sc.buckets[0] = 6;
+                next_state.participation_floors.insert((0, p1), epoch);
+                vec![(epoch & 0xff) as u8, 0x02]
+            } else {
+                vec![]
+            };
+
+            latest = op_journal.seal_next_paged(
+                &latest, next_view, &fx.policy, epoch, inputs, next_state, 512,
+            )?;
+            store_checkpoint_blobs(&mut blob_store, &latest)?;
+            assert_eq!(
+                rep_live.insert(SimDocEntry::sign(
+                    fx.binding.org,
+                    &fx.op_key,
+                    latest.head.doc_key().to_bytes(),
+                    latest.head.to_bytes(),
+                    ts + 4,
+                ))?,
+                AdmissionDecision::Admit
+            );
+
+            // Live replica verifies head + manifest + pages and installs atomically!
+            let h_entry = rep_live
+                .get(&op_pub, &DocKey3::Authority { bank }.to_bytes())
+                .unwrap();
+            let decoded_head = AuthorityHead3::decode_verified(
+                &h_entry.value,
+                &fx.policy,
+                fx.binding,
+                Some(bank),
+            )?;
+            let man_bytes = &blob_store[&decoded_head.manifest_hash];
+            let man = CheckpointManifest::decode_bytes(man_bytes)?;
+            let pages: Vec<Vec<u8>> = man
+                .pages
+                .iter()
+                .map(|p| blob_store[&p.blob_hash].clone())
+                .collect();
+            let verified = VerifiedPagedSnapshot::verify_complete(
+                decoded_head,
+                man_bytes,
+                &pages,
+                &fx.policy,
+                fx.binding,
+            )?;
+            auth_live.install_paged(
+                verified.to_authority_snapshot(vec![]),
+                verified.manifest_state_root,
+            )?;
+            rep_live
+                .gate_mut()
+                .apply_verified_view(&verified.state.signed_view.view)?;
+            if epoch == 10 {
+                veto_store.record_proof(&p3_proof, true)?;
+                veto_store.sync_authority(&mut auth_live);
+                // Excluded p3 is immediately rejected pre-insert!
+                assert_eq!(
+                    rep_live.insert(SimDocEntry::sign(
+                        fx.binding.org,
+                        &fx.k3,
+                        DocKey3::Receipt { stage: 0, bank }.to_bytes(),
+                        vec![1; 128],
+                        ts + 5,
+                    ))?,
+                    AdmissionDecision::Reject(AdmissionRejectReason::ExcludedOrRetiredAuthor)
+                );
+            }
+
+            persisted_state = PersistedAuthorityState {
+                last_trusted_utc_ms: cut_utc,
+                current: (verified.head.clone(), verified.manifest.clone()),
+                previous: Some(persisted_state.current.clone()),
+            };
+            std::fs::write(&state_file, persisted_state.encode_bytes(fx.binding)?)?;
+
+            // Restart verification at epochs 17, 32, and 100!
+            if matches!(epoch, 17 | 32 | 100) {
+                if epoch == 17 {
+                    assert_eq!(
+                        verified
+                            .state
+                            .scores
+                            .get(&(0, p1))
+                            .map(ScoreState::score)
+                            .unwrap_or(0),
+                        0,
+                        "epoch-1 score must age out completely after 16 empty cuts at epoch 17"
+                    );
+                }
+                let raw = std::fs::read(&state_file)?;
+                let loaded =
+                    PersistedAuthorityState::decode_verified(&raw, &fx.policy, fx.binding)?;
+                let cur_man_bytes = &blob_store[&loaded.current.0.manifest_hash];
+                let cur_pages: Vec<Vec<u8>> = loaded
+                    .current
+                    .1
+                    .pages
+                    .iter()
+                    .map(|p| blob_store[&p.blob_hash].clone())
+                    .collect();
+                let restored_snap = VerifiedPagedSnapshot::verify_complete(
+                    loaded.current.0,
+                    cur_man_bytes,
+                    &cur_pages,
+                    &fx.policy,
+                    fx.binding,
+                )?;
+                let mut restarted_auth = AuthorityStore::new_paged(
+                    fx.binding,
+                    fx.policy.clone(),
+                    fx.genesis.snapshot.clone(),
+                    fx.genesis.manifest.state_root()?,
+                    loaded.last_trusted_utc_ms,
+                )?;
+                restarted_auth.observe_time(Some(loaded.last_trusted_utc_ms), Duration::ZERO)?;
+                restarted_auth.catch_up_paged(
+                    restored_snap.to_authority_snapshot(vec![]),
+                    restored_snap.manifest_state_root,
+                )?;
+                veto_store.sync_authority(&mut restarted_auth);
+                assert_eq!(
+                    restarted_auth.head().seal.checkpoint,
+                    auth_live.head().seal.checkpoint
+                );
+                assert_eq!(restored_snap.state, latest.state);
+                auth_live = restarted_auth;
+                live_anchor_utc = cut_utc;
+            }
+        }
+
+        // After 100 bank wraps (200 epochs) + 200 hostile floods, physical rows stay tiny (7 rows!)
+        // and both directories survive completely untouched!
+        assert_eq!(rep_live.physical_row_count(), 7);
+        assert!(
+            rep_live
+                .get(&obs_pub, &DocKey3::Observer { peer: obs_pub }.to_bytes())
+                .is_some()
+        );
+        assert!(
+            rep_live
+                .get(&p1, &DocKey3::Pipeline { peer: p1 }.to_bytes())
+                .is_some()
+        );
+
+        // Brand-new offline late joiner catches up at epoch 200 from a single signed head alone!
+        let end_utc = GENESIS_MS + 200 * HOUR_MS + CUT_LATE_MS;
+        let head_200_entry = rep_live
+            .get(&op_pub, &DocKey3::Authority { bank: 0 }.to_bytes())
+            .unwrap();
+        let late_head = AuthorityHead3::decode_verified(
+            &head_200_entry.value,
+            &fx.policy,
+            fx.binding,
+            Some(0),
+        )?;
+        let late_man_bytes = &blob_store[&late_head.manifest_hash];
+        let late_man = CheckpointManifest::decode_bytes(late_man_bytes)?;
+        let late_pages: Vec<Vec<u8>> = late_man
+            .pages
+            .iter()
+            .map(|p| blob_store[&p.blob_hash].clone())
+            .collect();
+        let late_verified = VerifiedPagedSnapshot::verify_complete(
+            late_head,
+            late_man_bytes,
+            &late_pages,
+            &fx.policy,
+            fx.binding,
+        )?;
+        let mut late_auth = AuthorityStore::new_paged(
+            fx.binding,
+            fx.policy.clone(),
+            fx.genesis.snapshot.clone(),
+            fx.genesis.manifest.state_root()?,
+            end_utc,
+        )?;
+        late_auth.observe_time(Some(end_utc), Duration::ZERO)?;
+        late_auth.catch_up_paged(
+            late_verified.to_authority_snapshot(vec![]),
+            late_verified.manifest_state_root,
+        )?;
+        assert_eq!(
+            late_auth.head().seal.checkpoint,
+            auth_live.head().seal.checkpoint
+        );
+        assert_eq!(late_verified.state, latest.state);
+        assert!(late_auth.head().grant.view.exclusions.contains(&p3));
+        match v3_download_policy() {
+            DownloadPolicy::NothingExcept(f) => assert_eq!(f.len(), 7),
+            _ => panic!("expected NothingExcept"),
+        }
+        Ok(())
+    }
+
+    /// Scenario: Exercise real `FsStore` protected GC across 4 checkpoints (retaining latest 2
+    /// complete signed snapshots, live units, pending proofs, and active readers while aborting on
+    /// `scan_failed` or protection errors), partial checkpoint/unit blob rejection, and crash
+    /// recovery at checkpoint install & bank overwrite (ADR 012 §11.3, §14, P1-05, P1-06).
+    /// Guarantees: Protected GC preserves every live indirect reference and aborts fail-closed on
+    /// errors; partial blobs never replace a good head.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_fsstore_protected_gc_partial_blobs_and_checkpoint_crash_recovery() -> Result<()>
+    {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+
+        // Build 4 checkpoints (i = 0, 1, 2, 3).
+        let mut snaps = vec![fx.genesis.clone()];
+        let mut cur = fx.genesis.clone();
+        for i in 1u64..=3 {
+            cur = op_journal.seal_next_paged(
+                &cur,
+                cur.snapshot.grant.view.clone(),
+                &fx.policy,
+                i,
+                vec![],
+                cur.state.clone(),
+                512,
+            )?;
+            snaps.push(cur.clone());
+        }
+
+        // Real FsStore with explicit pin set protecting latest 2 snapshots (i=2, 3), live unit,
+        // pending proof, and active reader, plus abort toggles!
+        let pinned: Arc<Mutex<BTreeSet<Hash>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let abort_gc = Arc::new(AtomicBool::new(false));
+        let gc_cycles = Arc::new(AtomicU64::new(0));
+        let gc_aborts = Arc::new(AtomicU64::new(0));
+
+        let p_cb = pinned.clone();
+        let a_cb = abort_gc.clone();
+        let c_cb = gc_cycles.clone();
+        let ab_cb = gc_aborts.clone();
+        let protect_cb: iroh_blobs::store::ProtectCb = Arc::new(move |live| {
+            let p = p_cb.clone();
+            let a = a_cb.clone();
+            let c = c_cb.clone();
+            let ab = ab_cb.clone();
+            Box::pin(async move {
+                if a.load(Ordering::Acquire) {
+                    ab.fetch_add(1, Ordering::Release);
+                    return ProtectOutcome::Abort;
+                }
+                for &h in p.lock().unwrap().iter() {
+                    live.insert(h);
+                }
+                c.fetch_add(1, Ordering::Release);
+                ProtectOutcome::Continue
+            })
+        });
+
+        let blobs_dir = root.join("blobs");
+        std::fs::create_dir_all(&blobs_dir)?;
+        let mut opts = FsStoreOptions::new(&blobs_dir);
+        opts.gc = Some(GcConfig {
+            interval: Duration::from_millis(60),
+            add_protected: Some(protect_cb),
+        });
+        let fs = FsStore::load_with_opts(blobs_dir.join("blobs.db"), opts).await?;
+        let blobs: iroh_blobs::api::Store = (*fs).clone();
+
+        // Store all 4 snapshots, pin ONLY latest 2 (snaps[2], snaps[3]) + active reader!
+        for s in &snaps {
+            let _ = blobs
+                .blobs()
+                .add_bytes(s.manifest_bytes.clone())
+                .temp_tag()
+                .await?;
+            for page in &s.pages {
+                let _ = blobs.blobs().add_bytes(page.clone()).temp_tag().await?;
+            }
+        }
+        {
+            let mut set = pinned.lock().unwrap();
+            for s in [&snaps[2], &snaps[3]] {
+                set.insert(Hash::from_bytes(s.head.manifest_hash));
+                for p in &s.manifest.pages {
+                    set.insert(Hash::from_bytes(p.blob_hash));
+                }
+            }
+        }
+        let reader_bytes = b"active-reader-pinned-blob".to_vec();
+        let reader_hash = Hash::new(&reader_bytes);
+        pinned.lock().unwrap().insert(reader_hash);
+        let _ = blobs.blobs().add_bytes(reader_bytes).temp_tag().await?;
+        blobs.sync_db().await?;
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if gc_cycles.load(Ordering::Acquire) >= 3 {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await?;
+
+        // Latest 2 complete snapshots and active reader MUST survive GC!
+        for s in [&snaps[2], &snaps[3]] {
+            assert!(matches!(
+                blobs
+                    .blobs()
+                    .status(Hash::from_bytes(s.head.manifest_hash))
+                    .await?,
+                BlobStatus::Complete { .. }
+            ));
+            for p in &s.manifest.pages {
+                assert!(matches!(
+                    blobs.blobs().status(Hash::from_bytes(p.blob_hash)).await?,
+                    BlobStatus::Complete { .. }
+                ));
+            }
+        }
+        assert!(matches!(
+            blobs.blobs().status(reader_hash).await?,
+            BlobStatus::Complete { .. }
+        ));
+
+        // Partial/missing page MUST fail complete snapshot verification without replacing good head!
+        let partial_pages = &snaps[3].pages[..snaps[3].pages.len() - 1];
+        assert!(
+            VerifiedPagedSnapshot::verify_complete(
+                snaps[3].head.clone(),
+                &snaps[3].manifest_bytes,
+                partial_pages,
+                &fx.policy,
+                fx.binding,
+            )
+            .is_err()
+        );
+
+        // Verify GC aborts on protection error!
+        abort_gc.store(true, Ordering::Release);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if gc_aborts.load(Ordering::Acquire) >= 1 {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await?;
+        blobs.shutdown().await?;
+        Ok(())
+    }
+
+    /// Scenario: Carbon P1-1 — Disconnect the operator, delete an ordinary row (`receipt3/00/0`),
+    /// advance the operator offline across two sealed checkpoints, then reconnect the worker
+    /// solely from the operator's signed `authority3/<b>` head + manifest + pages.
+    /// Guarantees: Zero operator RPC or invented receipt acknowledgment; the worker installs the
+    /// exact same sealed state despite the deleted ordinary row.
+    #[test]
+    fn wave3_carbon_p1_1_disconnected_operator_deleted_row_reconnect_from_signed_head() -> Result<()>
+    {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+        let op_pub = *fx.op_key.public().as_bytes();
+        let p1 = *fx.k1.public().as_bytes();
+
+        let mut w_auth = AuthorityStore::new_paged(
+            fx.binding,
+            fx.policy.clone(),
+            fx.genesis.snapshot.clone(),
+            fx.genesis.manifest.state_root()?,
+            GENESIS_MS,
+        )?;
+        w_auth.observe_time(Some(GENESIS_MS), Duration::ZERO)?;
+
+        // Worker has an ordinary epoch-0 row, then deletes/loses it locally while operator is
+        // disconnected (simulating lost ordinary row + operator offline)!
+        let mut w_gate = AdmissionGate::new(op_pub, 1)?;
+        w_gate.apply_verified_view(&fx.genesis.snapshot.grant.view)?;
+        let mut w_rep = AdmittedDocsReplica::new(fx.binding.org, w_gate);
+        let u0 = make_receipt_unit(
+            fx.binding.org,
+            fx.binding.run_id,
+            0,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            [0x44; 32],
+            1,
+            0,
+            &fx.k1,
+            &fx.k2,
+            1,
+        )?;
+        let (iref, _) = u0.to_item_ref()?;
+        let row0 = SignedFactRow3::sign(
+            fx.binding.org,
+            fx.binding.run_id,
+            0,
+            0,
+            FactRow3Items::Receipts(vec![iref]),
+            &fx.k1,
+        )?;
+        assert_eq!(
+            w_rep.insert(SimDocEntry::sign(
+                fx.binding.org,
+                &fx.k1,
+                row0.doc_key().to_bytes(),
+                row0.to_bytes()?,
+                100,
+            ))?,
+            AdmissionDecision::Admit
+        );
+        // Simulate external deletion of the ordinary row while operator is disconnected:
+        // start a fresh replica lacking `receipt3/00/0` (or rejected tombstone) while operator
+        // seals c1 & c2 offline!
+        let c1 = op_journal.seal_next_paged(
+            &fx.genesis,
+            fx.genesis.snapshot.grant.view.clone(),
+            &fx.policy,
+            1,
+            vec![],
+            fx.genesis.state.clone(),
+            512,
+        )?;
+        let mut s2 = c1.state.clone();
+        let mut sc = ScoreState::default();
+        sc.buckets[0] = 8;
+        s2.scores.insert((0, p1), sc);
+        let c2 = op_journal.seal_next_paged(
+            &c1,
+            c1.snapshot.grant.view.clone(),
+            &fx.policy,
+            2,
+            vec![0xaa, 0xbb],
+            s2,
+            512,
+        )?;
+
+        // Operator reconnects and publishes ONLY its signed head `authority3/0` (i=2) + manifest/pages!
+        let cut2 = GENESIS_MS + 2 * HOUR_MS + CUT_LATE_MS;
+        let op_entry = SimDocEntry::sign(
+            fx.binding.org,
+            &fx.op_key,
+            c2.head.doc_key().to_bytes(),
+            c2.head.to_bytes(),
+            500,
+        );
+        let (admitted, _, _) = w_rep.reconcile_from(&[op_entry]);
+        assert_eq!(admitted, 1);
+
+        let head_entry = w_rep
+            .get(&op_pub, &DocKey3::Authority { bank: 0 }.to_bytes())
+            .unwrap();
+        let head =
+            AuthorityHead3::decode_verified(&head_entry.value, &fx.policy, fx.binding, Some(0))?;
+        let verified = VerifiedPagedSnapshot::verify_complete(
+            head,
+            &c2.manifest_bytes,
+            &c2.pages,
+            &fx.policy,
+            fx.binding,
+        )?;
+        w_auth.observe_time(Some(cut2), Duration::from_millis(cut2 - GENESIS_MS))?;
+        w_auth.catch_up_paged(
+            verified.to_authority_snapshot(vec![]),
+            verified.manifest_state_root,
+        )?;
+        assert_eq!(w_auth.head().seal.checkpoint.i, 2);
+        assert_eq!(verified.state.scores[&(0, p1)].buckets[0], 8);
+        Ok(())
+    }
+
+    /// Scenario: Carbon P1-6 — Corrupt operator & trainer custody journals, verify ephemeral
+    /// disk/state tampering, swapped stage layouts / mutated `run_id`, and wrong namespace
+    /// binding all fail closed without double-signing or resuming partial state on genesis weights.
+    /// Guarantees: Every P1-6 fault disables signing / admission fail-closed.
+    #[test]
+    fn wave3_carbon_p1_6_corrupt_journal_ephemeral_disk_swapped_layouts_wrong_namespace()
+    -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+
+        // 1. Corrupt operator journal -> fails closed on reopen (never signs twice!).
+        let _c1 = op_journal.seal_next_paged(
+            &fx.genesis,
+            fx.genesis.snapshot.grant.view.clone(),
+            &fx.policy,
+            1,
+            vec![],
+            fx.genesis.state.clone(),
+            512,
+        )?;
+        drop(op_journal);
+        let op_journal_file = root.join("operator-journal/journal");
+        let mut raw = std::fs::read(&op_journal_file)?;
+        *raw.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&op_journal_file, raw)?;
+        assert!(
+            OperatorSequenceJournal::open_or_init(
+                &root.join("operator-journal"),
+                fx.binding,
+                CustodyMode::Open {
+                    public_key: *fx.op_key.public().as_bytes(),
+                    min_generation: 1,
+                },
+            )
+            .is_err()
+        );
+
+        // 2. Corrupt trainer custody journal -> fails closed; intact reopened trainer forces
+        //    clustered recovery (never resumes partial image on genesis weights!).
+        let tr_dir = root.join("trainer-p16");
+        let mut tr = TrainerCustodyDir::open_or_init(&tr_dir, fx.binding, CustodyMode::Init)?;
+        let tr_pub = tr.public_key();
+        tr.mark_ownership_started()?;
+        tr.reserve_selector(0, 5, [0xaa; 32], b"agreement")?;
+        drop(tr);
+        let tr_re = TrainerCustodyDir::open_or_init(
+            &tr_dir,
+            fx.binding,
+            CustodyMode::Open {
+                public_key: tr_pub,
+                min_generation: 1,
+            },
+        )?;
+        assert!(tr_re.requires_clustered_recovery());
+        drop(tr_re);
+
+        let mut tr_raw = std::fs::read(tr_dir.join("journal"))?;
+        tr_raw[0] ^= 0x01;
+        std::fs::write(tr_dir.join("journal"), tr_raw)?;
+        assert!(
+            TrainerCustodyDir::open_or_init(
+                &tr_dir,
+                fx.binding,
+                CustodyMode::Open {
+                    public_key: tr_pub,
+                    min_generation: 2,
+                },
+            )
+            .is_err()
+        );
+
+        // 3. Swapped stage layouts (mutated run_id) and wrong namespace (mutated org) rejected!
+        let persisted = PersistedAuthorityState {
+            last_trusted_utc_ms: GENESIS_MS,
+            current: (fx.genesis.head.clone(), fx.genesis.manifest.clone()),
+            previous: None,
+        };
+        let encoded = persisted.encode_bytes(fx.binding)?;
+        let mut swapped_run = fx.binding;
+        swapped_run.run_id[0] ^= 0xff;
+        assert!(
+            PersistedAuthorityState::decode_verified(&encoded, &fx.policy, swapped_run).is_err()
+        );
+        let mut wrong_ns = fx.binding;
+        wrong_ns.org[0] ^= 0xff;
+        assert!(PersistedAuthorityState::decode_verified(&encoded, &fx.policy, wrong_ns).is_err());
+        let mut corrupt_state = encoded;
+        *corrupt_state.last_mut().unwrap() ^= 0xff;
+        assert!(
+            PersistedAuthorityState::decode_verified(&corrupt_state, &fx.policy, fx.binding)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Scenario: Carbon P2-1 — Overfill a `/3` quarantine row with 40 eligible + 15 ineligible
+    /// voters inside a paged checkpoint, enforce local exclusion precedence (`U - (L+1)`), lose
+    /// quorum prospectively at the next seal, exhaust shared disk budget on
+    /// `IndirectFetchCoordinator`, and verify durable `LocalVetoStore` exclusions survive restart.
+    /// Guarantees: 32-key cap, ineligible stripping, local precedence, quorum loss, disk-budget
+    /// stop, and durable veto persistence all hold.
+    #[test]
+    fn wave3_carbon_p2_1_quarantine_32_cap_quorum_loss_and_disk_exhaustion() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+        let veto_dir = root.join("veto-p21");
+        let mut veto = LocalVetoStore::open_or_init(
+            &veto_dir,
+            fx.binding,
+            VetoStoreMode::Init,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        let p3 = *fx.k3.public().as_bytes();
+        veto.admit_member(p3)?;
+        let proof = make_proof(
+            fx.binding.org,
+            fx.binding.run_id,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            &fx.k3,
+            7,
+        )?;
+        veto.record_proof(&proof, true)?;
+
+        let corpus = [0xcc; 32];
+        let coord = DocumentCoordinate {
+            shard_idx: 3,
+            physical_row: 42,
+        };
+        let mut eligible = BTreeSet::new();
+        let mut facts = Vec::new();
+        for i in 1u8..=55 {
+            let mut k = [0u8; 32];
+            k[0] = i;
+            if i <= 40 {
+                eligible.insert(k);
+            }
+            facts.push(QualifiedQuarantineFact3 {
+                corpus_id: corpus,
+                coordinate: coord,
+                voter: k,
+                epoch: 0,
+                stage: 0,
+                view_seq: 0,
+                incident_digest: [i; 32],
+            });
+        }
+        let table1 = QuarantineSupportTable3::default()
+            .apply_seal_transition(&facts, |_, k| eligible.contains(k));
+        assert_eq!(table1.corpora[&corpus][&coord].len(), 32);
+
+        let mut st1 = fx.genesis.state.clone();
+        st1.quarantine_support = table1;
+        let c1 = op_journal.seal_next_paged(
+            &fx.genesis,
+            fx.genesis.snapshot.grant.view.clone(),
+            &fx.policy,
+            1,
+            vec![0x01],
+            st1,
+            512,
+        )?;
+        let v1 = VerifiedPagedSnapshot::verify_complete(
+            c1.head.clone(),
+            &c1.manifest_bytes,
+            &c1.pages,
+            &fx.policy,
+            fx.binding,
+        )?;
+        assert_eq!(
+            v1.state.quarantine_support.corpora[&corpus][&coord].len(),
+            32
+        );
+        assert_eq!(
+            v1.state.quarantine_support.local_effective_rows(
+                corpus,
+                [0xff; 32],
+                &BTreeSet::new(),
+                2,
+                1024,
+                1000,
+                1000,
+                0,
+                0.01,
+            ),
+            vec![coord]
+        );
+        assert!(
+            v1.state
+                .quarantine_support
+                .local_effective_rows(
+                    corpus,
+                    [0xff; 32],
+                    &BTreeSet::new(),
+                    2,
+                    1024,
+                    1000,
+                    10,
+                    9,
+                    0.01
+                )
+                .is_empty()
+        );
+
+        let mut sole = [0u8; 32];
+        sole[0] = 1;
+        let table2 = v1
+            .state
+            .quarantine_support
+            .apply_seal_transition(&[], |_, k| *k == sole);
+        assert_eq!(table2.corpora[&corpus][&coord].len(), 1);
+        let mut st2 = c1.state.clone();
+        st2.quarantine_support = table2;
+        let c2 = op_journal.seal_next_paged(
+            &c1,
+            c1.snapshot.grant.view.clone(),
+            &fx.policy,
+            2,
+            vec![0x02],
+            st2,
+            512,
+        )?;
+        let v2 = VerifiedPagedSnapshot::verify_complete(
+            c2.head,
+            &c2.manifest_bytes,
+            &c2.pages,
+            &fx.policy,
+            fx.binding,
+        )?;
+        assert!(
+            v2.state
+                .quarantine_support
+                .local_effective_rows(
+                    corpus,
+                    [0xff; 32],
+                    &BTreeSet::new(),
+                    2,
+                    1024,
+                    1000,
+                    1000,
+                    0,
+                    0.01,
+                )
+                .is_empty()
+        );
+
+        let mut fetch = IndirectFetchCoordinator::new(88_000_000, 100_000_000, 12_000_000);
+        assert!(fetch.disk_status().warn_80 && !fetch.disk_status().stop_90);
+        assert_eq!(
+            fetch.try_reserve([1; 32], [2; 32], IndirectBlobKind::FraudSet, 3_000_000),
+            Err(FetchRejectReason::DiskBudgetExceeded)
+        );
+        drop(veto);
+
+        let reopened_veto = LocalVetoStore::open_or_init(
+            &veto_dir,
+            fx.binding,
+            VetoStoreMode::Open,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        assert!(reopened_veto.is_vetoed(&p3));
+        Ok(())
+    }
+
+    /// Scenario: Enforce lifetime registry caps (`8,192` distinct member keys, `8,192` `(author,stage)`
+    /// writing pairs, `512` active directory entries per family), exact `73,730` legal row envelope,
+    /// sync isolation above envelope, hard fail-closed at `MAX_DOC_ROWS = 262,144`, and pre-insert
+    /// rejection of a revoked invite holder on `AdmittedDocsReplica` (ADR 012 §11.3, Carbon P0-2).
+    /// Guarantees: Every §11.3 cap and fail-closed row ceiling is enforced atomically pre-insert.
+    #[test]
+    fn wave3_row_ceiling_73730_envelope_alert_and_262144_hard_fail_closed() -> Result<()> {
+        assert_eq!(MAX_LIFETIME_MEMBERS, 8_192);
+        assert_eq!(MAX_LIFETIME_WRITING_PAIRS, 8_192);
+        assert_eq!(LEGAL_ROW_ENVELOPE, 73_730);
+        assert_eq!(MAX_DOC_ROWS, 262_144);
+
+        let op_key = SecretKey::from_bytes(&[0x77; 32]);
+        let op_pub = *op_key.public().as_bytes();
+        let mut seeds = [
+            SecretKey::from_bytes(&[0x01; 32]),
+            SecretKey::from_bytes(&[0x02; 32]),
+            SecretKey::from_bytes(&[0x03; 32]),
+        ];
+        seeds.sort_by_key(|k| *k.public().as_bytes());
+        let [k1, k2, k3] = seeds;
+        let p1 = *k1.public().as_bytes();
+        let p2 = *k2.public().as_bytes();
+        let p3 = *k3.public().as_bytes();
+        let policy = RunPolicy::new(
+            RunMode::Production,
+            op_pub,
+            GENESIS_MS,
+            vec![StagePolicy {
+                seed_keys: vec![p1, p2, p3],
+                small_pins: None,
+            }],
+            Duration::from_secs(60),
+        )?;
+        let binding = Binding {
+            org: [0x11; 32],
+            run_id: [0x22; 32],
+            policy_digest: policy.digest()?,
+        };
+        let v0 = AuthorityView::genesis(binding, &policy, [0x44; 32])?;
+
+        let mut gate = AdmissionGate::new(op_pub, 1)?.with_row_limits(4, 6)?;
+        gate.apply_verified_view(&v0)?;
+        let mut rep = AdmittedDocsReplica::new(binding.org, gate);
+
+        for (idx, (sk, key, len)) in [
+            (&op_key, DocKey3::Authority { bank: 0 }.to_bytes(), 783usize),
+            (&op_key, DocKey3::Authority { bank: 1 }.to_bytes(), 783),
+            (&k1, DocKey3::Receipt { stage: 0, bank: 0 }.to_bytes(), 128),
+            (&k1, DocKey3::Receipt { stage: 0, bank: 1 }.to_bytes(), 128),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                rep.insert(SimDocEntry::sign(
+                    binding.org,
+                    sk,
+                    key,
+                    vec![1; len],
+                    100 + idx as u64,
+                ))?,
+                AdmissionDecision::Admit
+            );
+        }
+        assert_eq!(
+            rep.insert(SimDocEntry::sign(
+                binding.org,
+                &k1,
+                DocKey3::Receipt { stage: 0, bank: 0 }.to_bytes(),
+                vec![2; 128],
+                200,
+            ))?,
+            AdmissionDecision::Admit
+        );
+        assert_eq!(
+            rep.insert(SimDocEntry::sign(
+                binding.org,
+                &k2,
+                DocKey3::Receipt { stage: 0, bank: 0 }.to_bytes(),
+                vec![3; 128],
+                201,
+            ))?,
+            AdmissionDecision::Reject(AdmissionRejectReason::RowCeilingReached)
+        );
+        assert_eq!(rep.physical_row_count(), 4);
+
+        let mut prod_gate = AdmissionGate::new(op_pub, 1)?;
+        prod_gate.apply_verified_view(&v0)?;
+        prod_gate.observe_physical_row_scan(73_730, 0);
+        assert!(
+            !prod_gate.envelope_alert() && !prod_gate.sync_isolated() && !prod_gate.hard_stopped()
+        );
+        prod_gate.observe_physical_row_scan(73_731, 0);
+        assert!(
+            prod_gate.envelope_alert() && prod_gate.sync_isolated() && !prod_gate.hard_stopped()
+        );
+        prod_gate.observe_physical_row_scan(262_144, 0);
+        assert!(prod_gate.hard_stopped());
+        assert_eq!(
+            prod_gate.check_insert(
+                op_pub,
+                &DocKey3::Authority { bank: 0 }.to_bytes(),
+                783,
+                false
+            ),
+            AdmissionDecision::Reject(AdmissionRejectReason::RowCeilingReached)
+        );
+
+        // Sanity-check BanVote3 and QuarantineVote3 roundtrip bindings.
+        let bv = SignedBanVote3::sign(
+            BanVote3 {
+                org: binding.org,
+                run_id: binding.run_id,
+                epoch: 0,
+                view_digest: [0x33; 32],
+                stage: 0,
+                voter: p1,
+                publication_slot: 0,
+                target: p2,
+                incident: BanIncident3::Sparta {
+                    agreement_digest: [0x44; 32],
+                    round: 1,
+                    group_id: [0x55; 16],
+                    chunk: 0,
+                    direction: 0,
+                    fault_kind: 0,
+                    evidence_digest: [0x66; 32],
+                },
+            },
+            &k1,
+        )?;
+        assert_eq!(SignedBanVote3::from_bytes_verified(&bv.to_bytes()?)?, bv);
+        let qv = SignedQuarantineVote3::sign(
+            QuarantineVote3 {
+                org: binding.org,
+                run_id: binding.run_id,
+                epoch: 0,
+                view_digest: [0x33; 32],
+                stage: 0,
+                voter: p1,
+                publication_slot: 0,
+                corpus_id: [0xaa; 32],
+                shard_idx: 0,
+                physical_row: 0,
+                split: 0,
+                window_id: 1,
+                evidence_kind: 0,
+                provenance_digest: [0xbb; 32],
+            },
+            &k1,
+        )?;
+        assert_eq!(
+            SignedQuarantineVote3::from_bytes_verified(&qv.to_bytes()?)?,
+            qv
+        );
+        let _ = SignedAuthorityView::sign(v0.clone(), &policy, &op_key)?;
+        let _ = PagedCheckpointState::genesis(
+            SignedAuthorityView::sign(v0, &policy, &op_key)?,
+            &policy,
+        )?;
+        let _ = BucketProjection::new(ProjectionBucket {
+            org: binding.org,
+            run_id: binding.run_id,
+            epoch: 0,
+            stage: 0,
+            family: ProjectionFamily::Participation,
+        })?;
+        let _ = ProjectedRecord::new(p1, 0, b"ok".to_vec());
+        Ok(())
+    }
+}

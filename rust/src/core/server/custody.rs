@@ -10,11 +10,15 @@ use crate::{
     models::spec::Digest,
     net::protocol::{
         PeerId,
-        authority::{AuthoritySnapshot, AuthorityStore, AuthorityView, Binding, SealedState},
+        authority::{
+            AuthoritySnapshot, AuthorityStore, AuthorityView, Binding, SealedState,
+            SignedAuthorityView,
+        },
         commitment::{
             ChunkCommitment, CommitmentRole, PROOF3_LEN, Proof3, SignedChunkCommitment,
             SignedSnapshotRoot, VerifiedProof3,
         },
+        doc_projection::{AuthorityHead3, CheckpointManifest, PagedCheckpointState},
         matchmaking::GlobalChunkIndex,
     },
 };
@@ -1328,6 +1332,23 @@ impl LocalVetoStore {
     }
 }
 
+/// Output of sealing a §11.3 paged checkpoint under [`OperatorSequenceJournal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedPagedCheckpoint {
+    /// Operator-signed [`AuthoritySnapshot`] whose `state_root == H("state3", manifest_bytes)`.
+    pub snapshot: AuthoritySnapshot,
+    /// Signed `authority3/<b>` head (`head3` + `checkpoint3` + `view3`).
+    pub head: AuthorityHead3,
+    /// Canonical page manifest referencing `pages`.
+    pub manifest: CheckpointManifest,
+    /// Exact serialized manifest bytes (`<= 1,156` B).
+    pub manifest_bytes: Vec<u8>,
+    /// Ordered checkpoint pages (`1..=32`, each `<= 1 MiB`).
+    pub pages: Vec<Vec<u8>>,
+    /// Complete recovered [`PagedCheckpointState`].
+    pub state: PagedCheckpointState,
+}
+
 /// Independent exclusive monotonic sequence reservation for the pinned operator.
 pub struct OperatorSequenceJournal(Journal);
 impl OperatorSequenceJournal {
@@ -1377,6 +1398,43 @@ impl OperatorSequenceJournal {
         self.publish(snapshot)
     }
 
+    /// Signs the genesis §11.3 paged checkpoint (`authority3/0`, manifest, and pages) and
+    /// durably syncs `(v=0, i=0, C_0)` in the operator journal BEFORE returning.
+    pub fn seal_genesis_paged(
+        &mut self,
+        view: AuthorityView,
+        policy: &RunPolicy,
+        page_size: usize,
+    ) -> Result<SealedPagedCheckpoint> {
+        ensure!(
+            !self.0.failed && self.sequence().is_none() && view.binding == self.0.binding,
+            "operator disabled, already started or wrong run"
+        );
+        let signed_view = SignedAuthorityView::sign(view.clone(), policy, &self.0.key)?;
+        let paged_state = PagedCheckpointState::genesis(signed_view.clone(), policy)?;
+        let (manifest, pages) = paged_state.split_into_pages(policy, page_size)?;
+        let manifest_bytes = manifest.canonical_bytes()?;
+        let state_root = manifest.state_root()?;
+        let snapshot =
+            AuthoritySnapshot::genesis_with_state_root(view, policy, &self.0.key, state_root)?;
+        let head = AuthorityHead3::sign(
+            snapshot.seal.clone(),
+            &signed_view,
+            &manifest,
+            policy,
+            &self.0.key,
+        )?;
+        let snapshot = self.publish(snapshot)?;
+        Ok(SealedPagedCheckpoint {
+            snapshot,
+            head,
+            manifest,
+            manifest_bytes,
+            pages,
+            state: paged_state,
+        })
+    }
+
     /// Extends exactly the last synced certificate. An interrupted publication cannot
     /// be replaced by another child of the same parent, even after process loss.
     pub fn seal_next(
@@ -1411,6 +1469,107 @@ impl OperatorSequenceJournal {
         );
         let snapshot = parent.successor(view, policy, &self.0.key, closed_hours, inputs, state)?;
         self.publish(snapshot)
+    }
+
+    /// Extends the exact last synced paged certificate, signing `view3`, `checkpoint3`,
+    /// paged manifest (`state3`), and `head3`, and durably syncing `(v, i, C_i)` BEFORE release.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_next_paged(
+        &mut self,
+        parent: &SealedPagedCheckpoint,
+        view: AuthorityView,
+        policy: &RunPolicy,
+        closed_hours: u64,
+        inputs: Vec<u8>,
+        mut next_state: PagedCheckpointState,
+        page_size: usize,
+    ) -> Result<SealedPagedCheckpoint> {
+        let parent_snap = &parent.snapshot;
+        let c = &parent_snap.seal.checkpoint;
+        let parent_state_root = parent.manifest.state_root()?;
+        ensure!(
+            !self.0.failed
+                && view.binding == self.0.binding
+                && self.0.state.checkpoint
+                    == Some(parent_snap.verify_with_state_root(
+                        policy,
+                        self.0.binding,
+                        Some(parent_state_root),
+                        false,
+                    )?),
+            "wrong operator paged head or disabled signer"
+        );
+        let next =
+            c.i.checked_add(1)
+                .context("checkpoint sequence exhausted")?;
+        self.0
+            .state
+            .check(&Record::Operator(view.v, next, None), true)?;
+        ensure!(
+            if view.v == parent_snap.grant.view.v {
+                view == parent_snap.grant.view
+            } else {
+                view.parent_v == c.v_digest
+            },
+            "conflicting grant"
+        );
+
+        let delta = closed_hours
+            .checked_sub(c.closed_hours)
+            .context("closed_hours regressed")?;
+        if !inputs.is_empty() {
+            ensure!(delta <= 1, "non-empty cut cannot skip multiple hours");
+        }
+        // Compute exact post-aging and mid-hour view-transition state purely without signing
+        // any throwaway checkpoint under the operator key.
+        let raw_sealed = next_state.to_sealed_state();
+        let (projected_sealed, empty_cuts) = parent_snap.project_successor_state(
+            &view,
+            policy,
+            closed_hours,
+            &inputs,
+            raw_sealed.clone(),
+        )?;
+        let signed_view = SignedAuthorityView::sign(view.clone(), policy, &self.0.key)?;
+        next_state.signed_view = signed_view;
+        next_state.scores = projected_sealed.scores;
+        next_state.writers = projected_sealed.writers;
+        next_state.writer_epoch = projected_sealed.writer_epoch;
+        next_state.genesis_v = projected_sealed.genesis_v;
+        next_state.empty_cuts = empty_cuts;
+
+        let (manifest, pages) = next_state.split_into_pages(policy, page_size)?;
+        let manifest_bytes = manifest.canonical_bytes()?;
+        let state_root = manifest.state_root()?;
+        let snapshot = parent_snap.successor_with_state_root(
+            view,
+            policy,
+            &self.0.key,
+            closed_hours,
+            inputs,
+            raw_sealed,
+            state_root,
+        )?;
+        ensure!(
+            snapshot.state == next_state.to_sealed_state(),
+            "sealed paged checkpoint state diverged from AuthoritySnapshot"
+        );
+        let head = AuthorityHead3::sign(
+            snapshot.seal.clone(),
+            &snapshot.grant,
+            &manifest,
+            policy,
+            &self.0.key,
+        )?;
+        let snapshot = self.publish(snapshot)?;
+        Ok(SealedPagedCheckpoint {
+            snapshot,
+            head,
+            manifest,
+            manifest_bytes,
+            pages,
+            state: next_state,
+        })
     }
 }
 

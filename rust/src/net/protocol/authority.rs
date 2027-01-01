@@ -662,9 +662,9 @@ impl SealedState {
             score.close_empty(n)
         }
     }
-    // A view can span many hours. A replacement midway through a new hour must count
-    // its predecessor's eligible writers in that hour too, including those just retired.
-    fn include_transition(
+    /// Updates the cumulative hourly writer set across a view transition, preserving eligible
+    /// writers from `prior` whenever `view` activates midway through a new score hour.
+    pub fn include_transition(
         &mut self,
         prior: &AuthorityView,
         view: &AuthorityView,
@@ -742,15 +742,38 @@ impl AuthoritySnapshot {
         Ok(domain_hash("inputs3", &b))
     }
     pub(crate) fn verify(&self, p: &RunPolicy, b: Binding) -> Result<Digest> {
+        self.verify_with_state_root(p, b, None, true)
+    }
+
+    /// Verifies the snapshot using either the inline Wave 0 `SealedState::root` (`None`) or an
+    /// independently verified Wave 3 paged manifest root `H("state3", manifest_bytes)` (`Some`).
+    ///
+    /// When `require_inputs_match` is `false` (self-contained compacted paged snapshot handoff),
+    /// `input_root` is still strictly verified whenever `empty_cuts > 0` or `!self.inputs.is_empty()`.
+    pub(crate) fn verify_with_state_root(
+        &self,
+        p: &RunPolicy,
+        b: Binding,
+        manifest_state_root: Option<Digest>,
+        require_inputs_match: bool,
+    ) -> Result<Digest> {
         let c = &self.seal.checkpoint;
         let v = &self.grant.view;
         if c.binding != b || v.binding != b || c.v_digest != self.grant.verify(p)? {
             return Err(Invalid);
         }
         let digest = self.seal.verify(p)?;
-        if c.input_root != Self::input_root(self.empty_cuts, &self.inputs)?
-            || self.empty_cuts > c.closed_hours
-            || c.state_root != self.state.root(c.v_digest)?
+        let expected_state_root = match manifest_state_root {
+            Some(root) => root,
+            None => self.state.root(c.v_digest)?,
+        };
+        if (require_inputs_match || self.empty_cuts > 0 || !self.inputs.is_empty())
+            && c.input_root != Self::input_root(self.empty_cuts, &self.inputs)?
+        {
+            return Err(Invalid);
+        }
+        if self.empty_cuts > c.closed_hours
+            || c.state_root != expected_state_root
             || (c.i == 0) != (c.parent_c == ZERO)
             || self
                 .state
@@ -866,7 +889,35 @@ impl AuthorityStore {
         genesis: AuthoritySnapshot,
         utc_floor: u64,
     ) -> Result<Self> {
-        genesis.verify(&policy, binding)?;
+        Self::new_internal(binding, policy, genesis, None, utc_floor)
+    }
+
+    /// Installs an independently verified genesis whose `state_root` commits to a verified
+    /// §11.3 paged checkpoint manifest (`H("state3", manifest_bytes)`).
+    pub fn new_paged(
+        binding: Binding,
+        policy: RunPolicy,
+        genesis: AuthoritySnapshot,
+        manifest_state_root: Digest,
+        utc_floor: u64,
+    ) -> Result<Self> {
+        Self::new_internal(
+            binding,
+            policy,
+            genesis,
+            Some(manifest_state_root),
+            utc_floor,
+        )
+    }
+
+    fn new_internal(
+        binding: Binding,
+        policy: RunPolicy,
+        genesis: AuthoritySnapshot,
+        manifest_state_root: Option<Digest>,
+        utc_floor: u64,
+    ) -> Result<Self> {
+        genesis.verify_with_state_root(&policy, binding, manifest_state_root, true)?;
         let c = &genesis.seal.checkpoint;
         if c.i != 0
             || c.closed_hours != 0
@@ -898,6 +949,18 @@ impl AuthorityStore {
     /// Read the current score clock and its persistence floor.
     pub fn clock(&self) -> &ScoreClock {
         &self.clock
+    }
+    /// Immutable run policy bound to this store.
+    pub fn policy(&self) -> &RunPolicy {
+        &self.policy
+    }
+    /// Returns `true` if a certified fork permanently halted service.
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+    /// Permanently installed local vetoes.
+    pub fn vetoes(&self) -> &BTreeSet<PeerId> {
+        &self.vetoes
     }
     /// A verified genesis establishes every configured stage permanently.
     pub fn established(&self, stage: u16) -> bool {
@@ -936,20 +999,47 @@ impl AuthorityStore {
     }
     /// Installs a successive sealed event or a counted empty transition.
     pub fn install(&mut self, next: AuthoritySnapshot) -> Result<()> {
-        self.advance(next, false)
+        self.advance_internal(next, false, None, true)
     }
     /// Installs a complete signed snapshot across a gap, trusting the pinned signer for skipped parents.
     pub fn catch_up(&mut self, next: AuthoritySnapshot) -> Result<()> {
-        self.advance(next, true)
+        self.advance_internal(next, true, None, true)
+    }
+    /// Installs a successive verified §11.3 paged checkpoint snapshot.
+    pub fn install_paged(
+        &mut self,
+        next: AuthoritySnapshot,
+        manifest_state_root: Digest,
+    ) -> Result<()> {
+        self.advance_internal(next, false, Some(manifest_state_root), false)
+    }
+    /// Installs a self-contained verified §11.3 paged checkpoint snapshot across a gap.
+    pub fn catch_up_paged(
+        &mut self,
+        next: AuthoritySnapshot,
+        manifest_state_root: Digest,
+    ) -> Result<()> {
+        self.advance_internal(next, true, Some(manifest_state_root), false)
     }
 
-    fn advance(&mut self, next: AuthoritySnapshot, gap: bool) -> Result<()> {
+    fn advance_internal(
+        &mut self,
+        next: AuthoritySnapshot,
+        gap: bool,
+        manifest_state_root: Option<Digest>,
+        require_inputs_match: bool,
+    ) -> Result<()> {
         let now = self.live()?;
         let old = &self.head.seal.checkpoint;
         let prior = &self.head.grant.view;
         let c = &next.seal.checkpoint;
         let v = &next.grant.view;
-        let d = next.verify(&self.policy, old.binding)?;
+        let d = next.verify_with_state_root(
+            &self.policy,
+            old.binding,
+            manifest_state_root,
+            require_inputs_match,
+        )?;
         let parent = old.digest();
         if parent == d {
             return Ok(());
@@ -979,11 +1069,14 @@ impl AuthorityStore {
             self.halted = true;
             return Err(ForkDetected);
         }
+        let empty_zero_input_root = AuthoritySnapshot::input_root(0, &[])?;
+        let has_empty_inputs = next.inputs.is_empty()
+            && (require_inputs_match || c.input_root == empty_zero_input_root);
         if (!gap && di != 1)
             || dv > di
             || v.valid_from_ms < prior.valid_from_ms
             || (di == 1 && dh == 0 && next.state.scores != self.head.state.scores)
-            || (di == 1 && dh > 0 && next.inputs.is_empty() && next.empty_cuts != dh)
+            || (di == 1 && dh > 0 && has_empty_inputs && next.empty_cuts != dh)
             || (di == 1 && dh > 1 && next.empty_cuts != dh)
             || (di == 1 && next.empty_cuts != 0 && next.empty_cuts != dh)
         {
@@ -1273,6 +1366,26 @@ impl AuthorityStore {
 impl AuthoritySnapshot {
     /// Constructs the initial complete zero-hour checkpoint.
     pub fn genesis(view: AuthorityView, p: &RunPolicy, key: &SecretKey) -> Result<Self> {
+        Self::genesis_internal(view, p, key, None)
+    }
+
+    /// Constructs the initial complete zero-hour checkpoint committing to a §11.3 paged
+    /// manifest `state_root = H("state3", manifest_bytes)`.
+    pub fn genesis_with_state_root(
+        view: AuthorityView,
+        p: &RunPolicy,
+        key: &SecretKey,
+        manifest_state_root: Digest,
+    ) -> Result<Self> {
+        Self::genesis_internal(view, p, key, Some(manifest_state_root))
+    }
+
+    fn genesis_internal(
+        view: AuthorityView,
+        p: &RunPolicy,
+        key: &SecretKey,
+        manifest_state_root: Option<Digest>,
+    ) -> Result<Self> {
         if view.v != 0 {
             return Err(Sequence);
         }
@@ -1282,7 +1395,7 @@ impl AuthoritySnapshot {
             writers: BTreeSet::new(),
             writer_epoch: 0,
         };
-        Self::certify(None, view, p, key, state, 0, vec![])
+        Self::certify_internal(None, view, p, key, state, 0, vec![], manifest_state_root)
     }
 
     /// Seals an event, one ordinary cut, or a counted run of missed cuts. Pass an empty
@@ -1294,7 +1407,73 @@ impl AuthoritySnapshot {
         key: &SecretKey,
         closed_hours: u64,
         inputs: Vec<u8>,
+        state: SealedState,
+    ) -> Result<Self> {
+        self.successor_internal(view, p, key, closed_hours, inputs, state, None)
+    }
+
+    /// Seals a successor transition whose `state_root` commits to a §11.3 paged checkpoint
+    /// manifest (`H("state3", manifest_bytes)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn successor_with_state_root(
+        &self,
+        view: AuthorityView,
+        p: &RunPolicy,
+        key: &SecretKey,
+        closed_hours: u64,
+        inputs: Vec<u8>,
+        state: SealedState,
+        manifest_state_root: Digest,
+    ) -> Result<Self> {
+        self.successor_internal(
+            view,
+            p,
+            key,
+            closed_hours,
+            inputs,
+            state,
+            Some(manifest_state_root),
+        )
+    }
+
+    /// Computes the exact post-aging, post-transition `(SealedState, empty_cuts)` for a
+    /// successor without signing any throwaway checkpoint with the operator key.
+    pub fn project_successor_state(
+        &self,
+        view: &AuthorityView,
+        p: &RunPolicy,
+        closed_hours: u64,
+        inputs: &[u8],
         mut state: SealedState,
+    ) -> Result<(SealedState, u64)> {
+        p.validate().map_err(|_| Invalid)?;
+        let delta = closed_hours
+            .checked_sub(self.seal.checkpoint.closed_hours)
+            .ok_or(Sequence)?;
+        let empty_cuts = if inputs.is_empty() {
+            state.close_empty(delta);
+            delta
+        } else {
+            if delta > 1 {
+                return Err(Sequence);
+            }
+            0
+        };
+        state.include_transition(&self.grant.view, view, p)?;
+        let _ = view.digest(p)?;
+        Ok((state, empty_cuts))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn successor_internal(
+        &self,
+        view: AuthorityView,
+        p: &RunPolicy,
+        key: &SecretKey,
+        closed_hours: u64,
+        inputs: Vec<u8>,
+        mut state: SealedState,
+        manifest_state_root: Option<Digest>,
     ) -> Result<Self> {
         let delta = closed_hours
             .checked_sub(self.seal.checkpoint.closed_hours)
@@ -1304,10 +1483,20 @@ impl AuthoritySnapshot {
         } else if delta > 1 {
             return Err(Sequence);
         }
-        Self::certify(Some(self), view, p, key, state, closed_hours, inputs)
+        Self::certify_internal(
+            Some(self),
+            view,
+            p,
+            key,
+            state,
+            closed_hours,
+            inputs,
+            manifest_state_root,
+        )
     }
 
-    fn certify(
+    #[allow(clippy::too_many_arguments)]
+    fn certify_internal(
         parent: Option<&Self>,
         view: AuthorityView,
         p: &RunPolicy,
@@ -1315,6 +1504,7 @@ impl AuthoritySnapshot {
         mut state: SealedState,
         closed_hours: u64,
         inputs: Vec<u8>,
+        manifest_state_root: Option<Digest>,
     ) -> Result<Self> {
         if key.public().as_bytes() != &p.operator_key {
             return Err(Invalid);
@@ -1341,6 +1531,10 @@ impl AuthoritySnapshot {
             state.include_view(&view, p)?;
         }
         let v_digest = view.digest(p)?;
+        let state_root = match manifest_state_root {
+            Some(root) => root,
+            None => state.root(v_digest)?,
+        };
         let checkpoint = Checkpoint {
             binding: view.binding,
             i,
@@ -1348,7 +1542,7 @@ impl AuthoritySnapshot {
             v_digest,
             closed_hours,
             input_root: Self::input_root(empty_cuts, &inputs)?,
-            state_root: state.root(v_digest)?,
+            state_root,
         };
         Ok(Self {
             grant: SignedAuthorityView::sign(view, p, key)?,

@@ -47,7 +47,9 @@ use tokio::{
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use super::org_store::{MAX_DOC_ROWS, OfflineDocRow, OfflineDocStream, OrgStateGuard};
+use super::org_store::{
+    LEGAL_ROW_ENVELOPE, MAX_DOC_ROWS, OfflineDocRow, OfflineDocStream, OrgStateGuard,
+};
 use crate::{
     data::{CorpusId, DocumentCoordinate},
     net::protocol::{
@@ -878,6 +880,137 @@ pub(super) struct PriorLocalService {
     pub(super) pipeline: Option<(DocOrder, PipelineRecordV1)>,
 }
 
+/// Explicit indirect blob pin registry wired into the single `FsStore` GC protection
+/// callback alongside `iroh-docs`'s `ProtectCallbackHandler` (ADR 012 §11.3).
+///
+/// Explicitly pins:
+/// - Latest **2** complete signed checkpoint snapshots (manifest + all pages),
+/// - Any in-flight staged checkpoint snapshot being verified/installed,
+/// - Published `ReceiptUnit3` indirect blobs tagged by epoch until covered & compacted,
+/// - Pending `fraud3` proof-set blobs until covered by a verified signed checkpoint,
+/// - Ref-counted active reader pins held via RAII [`BlobPinGuard`].
+#[derive(Default)]
+pub(crate) struct ProtectedBlobPins {
+    inner: std::sync::Mutex<ProtectedBlobPinState>,
+}
+
+#[derive(Default)]
+struct ProtectedBlobPinState {
+    snapshots: [Option<Vec<Hash>>; 2],
+    staged_snapshot: Option<Vec<Hash>>,
+    published_units: HashMap<Hash, u64>,
+    pending_proofs: std::collections::BTreeSet<Hash>,
+    active_readers: HashMap<Hash, usize>,
+}
+
+/// RAII active-reader pin releasing its blob hash reference automatically on drop.
+pub struct BlobPinGuard {
+    pins: Arc<ProtectedBlobPins>,
+    hash: Hash,
+}
+
+impl Drop for BlobPinGuard {
+    fn drop(&mut self) {
+        let mut st = self.pins.inner.lock().unwrap();
+        if let Some(count) = st.active_readers.get_mut(&self.hash) {
+            if *count <= 1 {
+                st.active_readers.remove(&self.hash);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl ProtectedBlobPins {
+    /// Installs the hashes for the latest two complete signed snapshots (current and optional
+    /// previous), clearing any staged snapshot pins atomically.
+    pub(crate) fn install_snapshots(&self, current: Vec<Hash>, previous: Option<Vec<Hash>>) {
+        let mut st = self.inner.lock().unwrap();
+        st.snapshots = [Some(current), previous];
+        st.staged_snapshot = None;
+    }
+
+    /// Pins an in-flight staged snapshot (manifest + pages) while downloading/verifying.
+    pub(crate) fn set_staged_snapshot(&self, hashes: Vec<Hash>) {
+        self.inner.lock().unwrap().staged_snapshot = Some(hashes);
+    }
+
+    /// Clears the in-flight staged snapshot pins (e.g., on abort or after install).
+    pub(crate) fn clear_staged_snapshot(&self) {
+        self.inner.lock().unwrap().staged_snapshot = None;
+    }
+
+    /// Pins one published `ReceiptUnit3` blob hash for `epoch` until covered by a signed seal.
+    pub(crate) fn pin_published_unit(&self, hash: Hash, epoch: u64) {
+        let mut st = self.inner.lock().unwrap();
+        st.published_units
+            .entry(hash)
+            .and_modify(|e| *e = (*e).max(epoch))
+            .or_insert(epoch);
+    }
+
+    /// Releases ONLY published unit pins strictly covered by `closed_hours` (`epoch < closed_hours`).
+    pub(crate) fn compact_covered_units(&self, closed_hours: u64) -> usize {
+        let mut st = self.inner.lock().unwrap();
+        let before = st.published_units.len();
+        st.published_units.retain(|_, epoch| *epoch >= closed_hours);
+        before.saturating_sub(st.published_units.len())
+    }
+
+    /// Pins a pending `fraud3` proof-set blob hash.
+    pub(crate) fn pin_pending_proof(&self, hash: Hash) {
+        self.inner.lock().unwrap().pending_proofs.insert(hash);
+    }
+
+    /// Replaces the set of active pending `fraud3` proof-set blob hashes.
+    pub(crate) fn replace_pending_proofs(&self, hashes: std::collections::BTreeSet<Hash>) {
+        self.inner.lock().unwrap().pending_proofs = hashes;
+    }
+
+    /// Acquires a ref-counted active-reader pin for `hash` released automatically on drop.
+    pub(crate) fn pin_active_reader(self: &Arc<Self>, hash: Hash) -> BlobPinGuard {
+        let mut st = self.inner.lock().unwrap();
+        *st.active_readers.entry(hash).or_insert(0) += 1;
+        drop(st);
+        BlobPinGuard {
+            pins: self.clone(),
+            hash,
+        }
+    }
+
+    /// Inserts all explicitly tagged indirect hashes into `live` during a GC protection pass.
+    pub(crate) fn insert_all_into(&self, live: &mut HashSet<Hash>) {
+        let st = self.inner.lock().unwrap();
+        for slot in st.snapshots.iter().flatten() {
+            for &h in slot {
+                live.insert(h);
+            }
+        }
+        if let Some(ref staged) = st.staged_snapshot {
+            for &h in staged {
+                live.insert(h);
+            }
+        }
+        for &h in st.published_units.keys() {
+            live.insert(h);
+        }
+        for &h in &st.pending_proofs {
+            live.insert(h);
+        }
+        for &h in st.active_readers.keys() {
+            live.insert(h);
+        }
+    }
+
+    /// Returns total distinct pinned indirect blob hashes currently protected.
+    pub(crate) fn distinct_pinned_count(&self) -> usize {
+        let mut set = HashSet::new();
+        self.insert_all_into(&mut set);
+        set.len()
+    }
+}
+
 /// Consolidated production health snapshot for a persistent org-doc replica (ADR 010, P1-11).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PersistentOrgHealth {
@@ -905,6 +1038,12 @@ pub struct PersistentOrgHealth {
     pub last_scan_unix_ms: u64,
     /// True when endpoint and relay admission are currently open.
     pub admitting: bool,
+    /// True when physical rows exceeded the §11.3 legal envelope (`73,730`).
+    pub envelope_alert: bool,
+    /// True when remote Docs sync is isolated due to unexplained row growth.
+    pub sync_isolated: bool,
+    /// True if the last repair scan failed (causing GC to abort fail-closed).
+    pub scan_failed: bool,
 }
 
 /// Observable operational telemetry for a persistent org-doc replica (ADR 010 §Disk budget).
@@ -921,6 +1060,9 @@ pub(super) struct PersistentOrgMetrics {
     pub(super) protect_failures: AtomicU64,
     pub(super) gc_cycles: AtomicU64,
     pub(super) last_scan_unix_ms: AtomicU64,
+    pub(super) envelope_alert: AtomicBool,
+    pub(super) sync_isolated: Arc<AtomicBool>,
+    pub(super) scan_failed: AtomicBool,
 }
 
 impl PersistentOrgMetrics {
@@ -930,6 +1072,14 @@ impl PersistentOrgMetrics {
             .store(usage.budget_bytes, Ordering::Relaxed);
         self.warn_80.store(usage.warn_80, Ordering::Relaxed);
         self.stop_90.store(usage.stop_90, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_row_count(&self, rows: usize) {
+        self.row_count.store(rows, Ordering::Relaxed);
+        if rows > LEGAL_ROW_ENVELOPE {
+            self.envelope_alert.store(true, Ordering::Release);
+            self.sync_isolated.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn snapshot(&self, admitting: bool) -> PersistentOrgHealth {
@@ -946,6 +1096,9 @@ impl PersistentOrgMetrics {
             gc_cycles: self.gc_cycles.load(Ordering::Acquire),
             last_scan_unix_ms: self.last_scan_unix_ms.load(Ordering::Relaxed),
             admitting,
+            envelope_alert: self.envelope_alert.load(Ordering::Acquire),
+            sync_isolated: self.sync_isolated.load(Ordering::Acquire),
+            scan_failed: self.scan_failed.load(Ordering::Acquire),
         }
     }
 }
@@ -2505,7 +2658,8 @@ where
                         break;
                     }
                     None => {
-                        metrics.row_count.store(scan.rows, Ordering::Relaxed);
+                        metrics.record_row_count(scan.rows);
+                        metrics.scan_failed.store(false, Ordering::Release);
                         metrics
                             .last_scan_unix_ms
                             .store(unix_now_ms(), Ordering::Relaxed);
@@ -2515,6 +2669,7 @@ where
                 }
             }
             if let Some(err) = scan_failed {
+                metrics.scan_failed.store(true, Ordering::Release);
                 fail_driver!(err);
             }
             if finished {
@@ -2557,7 +2712,9 @@ where
             }
             Ok(()) = sync_wake_rx.changed() => {
                 sync_wake_rx.borrow_and_update();
-                if !admitting.load(Ordering::Acquire) {
+                if !admitting.load(Ordering::Acquire)
+                    || metrics.sync_isolated.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 let Some(inner) = weak.upgrade() else { break; };
@@ -2612,7 +2769,9 @@ where
             _ = time::sleep_until(next_sync) => {
                 next_sync = Instant::now() + Duration::from_secs(1);
                 let Some(inner) = weak.upgrade() else { break; };
-                if admitting.load(Ordering::Acquire) {
+                if admitting.load(Ordering::Acquire)
+                    && !metrics.sync_isolated.load(Ordering::Acquire)
+                {
                     let candidates = inner.org_candidate_addrs();
                     known_peers.retain(|id| candidates.iter().any(|a| a.id == *id));
                     let mut to_sync: Vec<_> = candidates

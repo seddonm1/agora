@@ -44,11 +44,17 @@ use crate::{
     net::protocol::PeerId,
 };
 
+/// Legal physical document row envelope for `/3` runs (ADR 012 §11.3):
+/// `3*2*8192 + 2*8192 + 8192 + 2 = 73,730`.
+pub(crate) const LEGAL_ROW_ENVELOPE: usize =
+    crate::net::protocol::doc_projection::LEGAL_ROW_ENVELOPE;
 /// Maximum document rows (including deletion markers) permitted; reaching this count stops
-/// admission, sync, and GC (ADR 010).
+/// admission, sync, and GC (ADR 010 / ADR 012 §11.3).
 pub(crate) const MAX_DOC_ROWS: usize = 262_144;
 /// Maximum serialized byte length of `DIR/manifest.json`.
 pub(crate) const MAX_MANIFEST_BYTES: usize = 4 * 1024;
+/// Maximum serialized byte length of `DIR/authority.state` (latest 2 signed heads & manifests).
+pub(crate) const MAX_AUTHORITY_STATE_BYTES: usize = 16 * 1024;
 /// Maximum byte length of `docs/default-author`.
 const MAX_DEFAULT_AUTHOR_BYTES: usize = 256;
 /// Minimum free filesystem headroom required on a real volume before triggering 90% stop.
@@ -56,6 +62,8 @@ const MIN_FREE_HEADROOM_BYTES: u64 = 1024 * 1024;
 const MANIFEST_VERSION: u8 = 1;
 const LOCK_NAME: &str = "LOCK";
 const MANIFEST_NAME: &str = "manifest.json";
+const AUTHORITY_STATE_NAME: &str = "authority.state";
+const AUTHORITY_STATE_TMP_PREFIX: &str = ".tmp.authority.state.";
 const ENDPOINT_KEY_NAME: &str = "endpoint.key";
 const SEED_KEY_NAME: &str = "seed.key";
 const DOCS_SUBDIR: &str = "docs";
@@ -67,7 +75,7 @@ const BLOBS_SUBDIR: &str = "blobs";
 /// externally tagged object forms such as `{"create": null}` are rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum StateOrigin {
+pub enum StateOrigin {
     /// Observer created a new seed group (`Create(1)`) and persists `seed.key`.
     Create,
     /// Observer joined an operator-supplied invite (`Join(invite)`), never storing `seed.key`.
@@ -396,15 +404,48 @@ impl OrgStateGuard {
         join_invite_key: Option<[u8; 32]>,
         budget_override: Option<u64>,
     ) -> Result<Self> {
+        Self::open_with_endpoint_secret(
+            dir,
+            forbidden,
+            origin,
+            join_invite_key,
+            None,
+            budget_override,
+        )
+    }
+
+    /// Opens or initializes a persistent `/3` state directory bound to an explicit stable
+    /// endpoint/author secret key (e.g., from `TrainerCustodyDir` or `OperatorSequenceJournal`).
+    ///
+    /// On reopen, requires `endpoint.key` to match `explicit_endpoint_secret` byte-for-byte.
+    pub(crate) fn open_with_endpoint_secret(
+        dir: &Path,
+        forbidden: &[&Path],
+        origin: StateOrigin,
+        join_invite_key: Option<[u8; 32]>,
+        explicit_endpoint_secret: Option<[u8; 32]>,
+        budget_override: Option<u64>,
+    ) -> Result<Self> {
         validate_state_dir_path(dir, forbidden)?;
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (origin, join_invite_key, budget_override);
+            let _ = (
+                origin,
+                join_invite_key,
+                explicit_endpoint_secret,
+                budget_override,
+            );
             bail!("persistent org_state_dir is only supported on macOS and Linux");
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            unix_impl::open_guarded(dir, origin, join_invite_key, budget_override)
+            unix_impl::open_guarded(
+                dir,
+                origin,
+                join_invite_key,
+                explicit_endpoint_secret,
+                budget_override,
+            )
         }
     }
 
@@ -519,6 +560,12 @@ impl OrgStateGuard {
     /// owner, nlink, root inode, same device, no symlinks/special files) and computes current
     /// allocated/logical disk usage against the configured quota or live available volume budget.
     pub(crate) fn check_disk_usage(&self) -> Result<DiskUsage> {
+        Ok(self.check_disk_usage_with_free()?.0)
+    }
+
+    /// Validates the directory tree and returns `(DiskUsage, free_headroom_bytes)` for
+    /// preflight indirect-fetch reservations (ADR 012 §11.3).
+    pub(crate) fn check_disk_usage_with_free(&self) -> Result<(DiskUsage, u64)> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let dir_fd = unix_impl::open_existing_verified_dir_path(
@@ -532,12 +579,81 @@ impl OrgStateGuard {
                 self.root_dev,
                 self.root_ino,
             )?;
-            unix_impl::compute_live_disk_usage(
+            unix_impl::compute_live_disk_usage_with_free(
                 &dir_fd,
                 &self.root,
                 used_bytes,
                 self.budget_override,
             )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            bail!("persistent org_state_dir is only supported on macOS and Linux");
+        }
+    }
+
+    /// Atomically installs the signed checkpoint snapshot state file (`DIR/authority.state`):
+    /// writes a private `0600` temporary file, calls `flush` + `sync_all`, performs atomic
+    /// `renameat`, calls parent directory `fsync`, and rereads to verify exact byte equality
+    /// before returning (ADR 012 §11.3).
+    pub(crate) fn install_authority_state(&self, data: &[u8]) -> Result<()> {
+        ensure!(
+            !data.is_empty() && data.len() <= MAX_AUTHORITY_STATE_BYTES,
+            "authority.state length {} out of bounds 1..={MAX_AUTHORITY_STATE_BYTES}",
+            data.len()
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let dir_fd = unix_impl::open_existing_verified_dir_path(
+                &self.root,
+                self.root_dev,
+                self.root_ino,
+            )?;
+            unix_impl::write_file_atomic_replace(&dir_fd, &self.root, AUTHORITY_STATE_NAME, data)?;
+            let readback = unix_impl::read_regular_file_at(
+                &dir_fd,
+                AUTHORITY_STATE_NAME,
+                MAX_AUTHORITY_STATE_BYTES + 1,
+                self.root_dev,
+            )?;
+            ensure!(
+                readback.as_slice() == data,
+                "reopened authority.state failed readback self-verification"
+            );
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            bail!("persistent org_state_dir is only supported on macOS and Linux");
+        }
+    }
+
+    /// Loads `DIR/authority.state` if present (strictly verifying `0600` mode, owner, `nlink==1`,
+    /// same device, no symlinks) and removes any stale `.tmp.authority.state.*` staging files
+    /// left behind by a prior crash before `renameat`, without touching any store or veto files.
+    pub(crate) fn load_authority_state(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let dir_fd = unix_impl::open_existing_verified_dir_path(
+                &self.root,
+                self.root_dev,
+                self.root_ino,
+            )?;
+            let data = unix_impl::read_optional_regular_file_at(
+                &dir_fd,
+                AUTHORITY_STATE_NAME,
+                MAX_AUTHORITY_STATE_BYTES + 1,
+                self.root_dev,
+            )?;
+            if let Some(ref b) = data {
+                ensure!(
+                    !b.is_empty() && b.len() <= MAX_AUTHORITY_STATE_BYTES,
+                    "persisted authority.state length {} out of bounds",
+                    b.len()
+                );
+            }
+            unix_impl::cleanup_stale_authority_temps(&dir_fd, &self.root)?;
+            Ok(data)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -1278,6 +1394,137 @@ pub(crate) mod unix_impl {
         Ok(buf)
     }
 
+    pub(super) fn read_optional_regular_file_at(
+        dir_fd: &OwnedFd,
+        name: &str,
+        max_bytes: usize,
+        expected_dev: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let c_name = CString::new(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(anyhow::Error::from(err).context(format!("opening state file '{name}'")));
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let st = fstat_fd(file.as_raw_fd())?;
+        check_private_file_stat(&st, Path::new(name), expected_dev)?;
+        let mut buf = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(max_bytes as u64)
+            .read_to_end(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    /// Removes orphaned `.tmp.authority.state.*` staging files left by a crash prior to
+    /// `renameat`, syncing the parent directory if any stale staging file was removed.
+    pub(super) fn cleanup_stale_authority_temps(dir_fd: &OwnedFd, dir_path: &Path) -> Result<()> {
+        let names = list_top_level_names(dir_fd)?;
+        let mut cleaned = false;
+        for name in names {
+            if name.starts_with(AUTHORITY_STATE_TMP_PREFIX) {
+                let c_name = CString::new(name.as_str())?;
+                let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+                if rc == 0 {
+                    cleaned = true;
+                }
+            }
+        }
+        if cleaned {
+            sync_fd(dir_fd, dir_path)?;
+        }
+        Ok(())
+    }
+
+    /// Stages a private `0600` temporary file inside `dir_fd`, writes `data`, flushes,
+    /// `sync_all`, atomically replaces `target_name` via `renameat`, syncs `dir_fd`, and
+    /// verifies final inode, single link count, and private mode (ADR 012 §11.3).
+    pub(super) fn write_file_atomic_replace(
+        dir_fd: &OwnedFd,
+        dir_path: &Path,
+        target_name: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let rand_suffix = format_hex_digest(&SecretKey::generate().to_bytes())[..16].to_string();
+        let tmp_name = format!(".tmp.{target_name}.{rand_suffix}");
+        let c_tmp = CString::new(tmp_name.as_str())?;
+        let c_target = CString::new(target_name)?;
+
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(anyhow::Error::from(std::io::Error::last_os_error())
+                .context(format!("creating staging temp for '{target_name}'")));
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let staged_ino = match (|| -> Result<u64> {
+            let st = fstat_fd(file.as_raw_fd())?;
+            ensure!(
+                (st.st_mode & 0o077) == 0,
+                "staged file '{target_name}' has overly permissive mode {:o}",
+                st.st_mode & 0o7777
+            );
+            file.write_all(data)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(st.st_ino as u64)
+        })() {
+            Ok(ino) => ino,
+            Err(e) => {
+                drop(file);
+                unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                return Err(e);
+            }
+        };
+        drop(file);
+
+        let rename_rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir_fd.as_raw_fd(),
+                c_target.as_ptr(),
+            )
+        };
+        if rename_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
+            return Err(anyhow::Error::from(err).context(format!(
+                "atomically replacing '{target_name}' in '{}'",
+                dir_path.display()
+            )));
+        }
+        sync_fd(dir_fd, dir_path)?;
+
+        let final_st = fstatat_nofollow(dir_fd.as_raw_fd(), &c_target)
+            .with_context(|| format!("verifying atomically installed '{target_name}'"))?;
+        ensure!(
+            final_st.st_ino as u64 == staged_ino
+                && final_st.st_nlink == 1
+                && (final_st.st_mode & 0o077) == 0,
+            "installed '{target_name}' failed post-install verification (ino={}, nlink={}, mode={:o})",
+            final_st.st_ino,
+            final_st.st_nlink,
+            final_st.st_mode & 0o7777
+        );
+        Ok(())
+    }
+
     /// Stages a private `0600` temporary file inside `dir_fd`, writes `data`, flushes,
     /// `sync_all`, installs via `linkat` (no-clobber!), checks `unlinkat`, syncs `dir_fd`,
     /// and verifies final inode/link-count/mode.
@@ -1500,9 +1747,20 @@ pub(crate) mod unix_impl {
         used_bytes: u64,
         budget_override: Option<u64>,
     ) -> Result<DiskUsage> {
+        Ok(compute_live_disk_usage_with_free(dir_fd, dir_path, used_bytes, budget_override)?.0)
+    }
+
+    /// Same as [`compute_live_disk_usage`], additionally returning remaining free headroom bytes.
+    pub(super) fn compute_live_disk_usage_with_free(
+        dir_fd: &OwnedFd,
+        dir_path: &Path,
+        used_bytes: u64,
+        budget_override: Option<u64>,
+    ) -> Result<(DiskUsage, u64)> {
         if let Some(budget) = budget_override {
             ensure!(budget > 0, "disk quota budget must be positive");
-            return Ok(compute_disk_usage(used_bytes, budget, false));
+            let free = budget.saturating_sub(used_bytes);
+            return Ok((compute_disk_usage(used_bytes, budget, false), free));
         }
         let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstatvfs(dir_fd.as_raw_fd(), &mut vfs) };
@@ -1534,10 +1792,9 @@ pub(crate) mod unix_impl {
         // `used + avail` (never exceeding `total`), plus an explicit minimum free headroom floor.
         let effective_budget = used_bytes.saturating_add(avail).min(total).max(1);
         let low_headroom = avail < MIN_FREE_HEADROOM_BYTES;
-        Ok(compute_disk_usage(
-            used_bytes,
-            effective_budget,
-            low_headroom,
+        Ok((
+            compute_disk_usage(used_bytes, effective_budget, low_headroom),
+            avail,
         ))
     }
 
@@ -1728,6 +1985,7 @@ pub(crate) mod unix_impl {
         dir: &Path,
         origin: StateOrigin,
         join_invite_key: Option<[u8; 32]>,
+        explicit_endpoint_secret: Option<[u8; 32]>,
         budget_override: Option<u64>,
     ) -> Result<OrgStateGuard> {
         let (dir_fd, root_dev, root_ino) = walk_verified_dir(dir, true)?;
@@ -1744,7 +2002,8 @@ pub(crate) mod unix_impl {
 
         if is_new {
             warn_if_creation_mask_broad(&dir_fd, dir);
-            let ep_secret = SecretKey::generate().to_bytes();
+            let ep_secret =
+                explicit_endpoint_secret.unwrap_or_else(|| SecretKey::generate().to_bytes());
             let peer_id = *SecretKey::from_bytes(&ep_secret).public().as_bytes();
             let invite_key = match origin {
                 StateOrigin::Create => join_invite_key.unwrap_or_else(|| Invite::create().key),
@@ -1840,6 +2099,12 @@ pub(crate) mod unix_impl {
                 ep_raw.len()
             );
             let endpoint_secret: [u8; 32] = ep_raw.try_into().unwrap();
+            if let Some(expected_ep) = explicit_endpoint_secret {
+                ensure!(
+                    endpoint_secret == expected_ep,
+                    "persisted endpoint.key disagrees with custody signer key"
+                );
+            }
             let peer_id = *SecretKey::from_bytes(&endpoint_secret).public().as_bytes();
             let manifest_peer = parse_hex_digest(&manifest.peer_id)?;
             ensure!(

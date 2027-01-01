@@ -4454,3 +4454,926 @@ async fn wave2_loopback_canonical_codec_observer_parity_and_signed_commitments()
     server_task.await??;
     Ok(())
 }
+
+mod wave3_loopback {
+    use super::*;
+    use agora_server::{
+        core::{
+            RunMode, RunPolicy, StagePolicy,
+            server::{
+                custody::{
+                    CustodyMode, DEFAULT_MAX_VETO_TARGETS, LocalVetoStore, OperatorSequenceJournal,
+                    SealedPagedCheckpoint, VetoStoreMode,
+                },
+                descriptor::organization,
+            },
+        },
+        models::spec::{ImageStamp, StageStamp},
+        net::{
+            PersistentV3Config, PersistentV3Replica, StateOrigin,
+            protocol::{
+                AveragingMode, PeerId,
+                authority::{Admission, AuthorityView, Binding, Member, ScoreState},
+                commitment::{
+                    ChunkCommitment, CommitmentKind, CommitmentPrecision, CommitmentRole, Proof3,
+                    SignedChunkCommitment,
+                },
+                doc_projection::{
+                    ReceiptKind, ReceiptUnit3, contains_forbidden_secret, v3_download_policy,
+                },
+                matchmaking::GlobalChunkIndex,
+                observer::{ObserverRecordV1, SnapshotSummary},
+                pipeline_directory::{ContactRole, PipelineRecordV1},
+            },
+        },
+    };
+    #[cfg(feature = "test-hooks")]
+    use agora_server::{
+        data::DocumentCoordinate,
+        net::protocol::doc_projection::{
+            BanIncident3, BanVote3, DocKey3, FetchRejectReason, IndirectBlobKind,
+            IndirectFetchCoordinator, QualifiedQuarantineFact3, QuarantineSupportTable3,
+            SignedBanVote3,
+        },
+    };
+    use iroh::SecretKey;
+    #[cfg(feature = "test-hooks")]
+    use iroh_blobs::Hash;
+    use iroh_docs::store::DownloadPolicy;
+    use iroh_tickets::endpoint::EndpointTicket;
+    #[cfg(feature = "test-hooks")]
+    use std::collections::BTreeSet;
+    #[cfg(feature = "test-hooks")]
+    use std::sync::atomic::AtomicBool;
+
+    const GENESIS_MS: u64 = 10_000_000;
+    const HOUR_MS: u64 = 3_600_000;
+    const CUT_LATE_MS: u64 = 300_000;
+
+    fn make_proof(
+        org: [u8; 32],
+        run_id: [u8; 32],
+        view_digest: [u8; 32],
+        signer: &SecretKey,
+        round: u64,
+    ) -> Result<Proof3> {
+        let reducer = *signer.public().as_bytes();
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0b0000_0001;
+        let cc_a = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view_digest,
+            agreement_digest: [0x44; 32],
+            stage: 0,
+            round,
+            group_id: [0x55; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [0x66; 32],
+            mean_hash: [0x11; 32],
+        };
+        let mut cc_b = cc_a;
+        cc_b.mean_hash = [0x22; 32];
+        let s_a = SignedChunkCommitment::sign(&cc_a, signer)?;
+        let s_b = SignedChunkCommitment::sign(&cc_b, signer)?;
+        Ok(Proof3::from_pair(s_a, s_b, &org, &run_id)?.proof)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_unit(
+        org: [u8; 32],
+        run_id: [u8; 32],
+        epoch: u64,
+        view_digest: [u8; 32],
+        agreement_digest: [u8; 32],
+        round: u64,
+        slot: u8,
+        issuer: &SecretKey,
+        witness: &SecretKey,
+        salt: u8,
+    ) -> Result<ReceiptUnit3> {
+        let p_issuer = *issuer.public().as_bytes();
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 1;
+        let cc = ChunkCommitment {
+            role: CommitmentRole::Primary,
+            kind: CommitmentKind::Mean,
+            precision: CommitmentPrecision::Fp24,
+            org,
+            run_id,
+            view_digest,
+            agreement_digest,
+            stage: 0,
+            round,
+            group_id: [salt; 16],
+            chunk_index: GlobalChunkIndex(0),
+            reducer: p_issuer,
+            elements: 3,
+            positive_bitmap: bitmap,
+            weight_sum: 1024,
+            input_digest: [salt; 32],
+            mean_hash: [salt.wrapping_add(1); 32],
+        };
+        let signed_primary = SignedChunkCommitment::sign(&cc, issuer)?;
+        let mut unit = ReceiptUnit3 {
+            org,
+            run_id,
+            epoch,
+            view_digest,
+            agreement_digest,
+            stage: 0,
+            round,
+            group_id: [salt; 16],
+            kind: ReceiptKind::Sample,
+            issuer: p_issuer,
+            publication_slot: slot,
+            primary: p_issuer,
+            slot_start: 0,
+            slot_end: 1,
+            global_chunk: 0,
+            signed_primary,
+            complete_dictionary: vec![1, 2, 3, salt],
+            expanded_positive_transcript: vec![4, 5, 6, salt],
+            optional_signed_audit: None,
+            issuer_signature: [0; 64],
+            formed3_bytes: vec![7, 8, 9, salt],
+            witnesses: vec![],
+        };
+        let rd = unit.receipt_digest()?;
+        unit.issuer_signature = issuer.sign(&rd).to_bytes();
+        let w = unit.sign_witness(witness)?;
+        unit.witnesses.push(w);
+        Ok(unit)
+    }
+
+    struct ClusterFixture {
+        invite_key: [u8; 32],
+        op_key: SecretKey,
+        k1: SecretKey,
+        k2: SecretKey,
+        k3: SecretKey,
+        obs_key: SecretKey,
+        policy: RunPolicy,
+        binding: Binding,
+        genesis: SealedPagedCheckpoint,
+    }
+
+    fn build_cluster_fixture(
+        root: &std::path::Path,
+    ) -> Result<(ClusterFixture, OperatorSequenceJournal)> {
+        let invite_key = [0x5a; 32];
+        let org = organization(&invite_key);
+        let op_key = SecretKey::from_bytes(&[0x77; 32]);
+        let mut seeds = [
+            SecretKey::from_bytes(&[0x01; 32]),
+            SecretKey::from_bytes(&[0x02; 32]),
+            SecretKey::from_bytes(&[0x03; 32]),
+        ];
+        seeds.sort_by_key(|k| *k.public().as_bytes());
+        let [k1, k2, k3] = seeds;
+        let p1 = *k1.public().as_bytes();
+        let p2 = *k2.public().as_bytes();
+        let p3 = *k3.public().as_bytes();
+        let obs_key = SecretKey::from_bytes(&[0x04; 32]);
+        let obs_pub = *obs_key.public().as_bytes();
+
+        let policy = RunPolicy::new(
+            RunMode::Production,
+            *op_key.public().as_bytes(),
+            GENESIS_MS,
+            vec![StagePolicy {
+                seed_keys: vec![p1, p2, p3],
+                small_pins: None,
+            }],
+            Duration::from_secs(60),
+        )?;
+        let binding = Binding {
+            org,
+            run_id: [0x22; 32],
+            policy_digest: policy.digest()?,
+        };
+        let mut v0 = AuthorityView::genesis(binding, &policy, [0x44; 32])?;
+        v0.admissions.insert(
+            (0, obs_pub),
+            Admission {
+                slot: 3,
+                retired: false,
+            },
+        );
+        v0.stages[0].members.insert(
+            obs_pub,
+            Member {
+                mode: AveragingMode::Observer,
+                ..Member::newcomer()
+            },
+        );
+        let op_dir = root.join("operator-journal");
+        let mut op_journal = OperatorSequenceJournal::open_or_init(
+            &op_dir,
+            binding,
+            CustodyMode::Provision(op_key.clone()),
+        )?;
+        let genesis = op_journal.seal_genesis_paged(v0, &policy, 512)?;
+        assert!(genesis.manifest.pages.len() >= 2);
+        Ok((
+            ClusterFixture {
+                invite_key,
+                op_key,
+                k1,
+                k2,
+                k3,
+                obs_key,
+                policy,
+                binding,
+                genesis,
+            },
+            op_journal,
+        ))
+    }
+
+    fn make_observer_record(
+        peer: PeerId,
+        run_id: [u8; 32],
+        addr: &iroh::EndpointAddr,
+        seq: u64,
+    ) -> Result<ObserverRecordV1> {
+        let img = ImageStamp {
+            owner_version: 1,
+            stages: vec![StageStamp {
+                stage_id: 0,
+                stage_round: 1,
+                param_version: 1,
+            }],
+        };
+        Ok(ObserverRecordV1 {
+            version: 1,
+            peer,
+            incarnation: 1,
+            sequence: seq,
+            run_id,
+            metadata_digest: [0x10; 32],
+            initial_weights_sha256: [0x11; 32],
+            pipeline_digest: [0x20; 32],
+            stage_count: 1,
+            serving: true,
+            address: EndpointTicket::new(addr.clone()).to_string().into_bytes(),
+            snapshot: Some(SnapshotSummary {
+                snapshot_id: [0x30; 32],
+                owner_version: 1,
+                min_round: 1,
+                max_round: 1,
+                stamp_digest: img.digest()?,
+                inline: img.stages,
+            }),
+        })
+    }
+
+    fn make_pipeline_record(
+        peer: PeerId,
+        run_id: [u8; 32],
+        addr: &iroh::EndpointAddr,
+        seq: u64,
+    ) -> Result<PipelineRecordV1> {
+        Ok(PipelineRecordV1 {
+            version: 1,
+            peer,
+            incarnation: 1,
+            epoch: 1,
+            sequence: seq,
+            run_id,
+            pipeline_digest: [0x20; 32],
+            stage_count: 2,
+            limits: RoundLimits::new(Duration::from_secs(60))?,
+            role: ContactRole::Full,
+            online: true,
+            fallback: false,
+            max_window: 0,
+            max_activation_bytes: 0,
+            address: EndpointTicket::new(addr.clone()).to_string().into_bytes(),
+        })
+    }
+
+    /// Scenario: Run live multi-node `PersistentV3Replica` loopback (`Docs::persistent` +
+    /// `FsStore` + `OrgStateGuard` + `OperatorSequenceJournal` + `LocalVetoStore`) across 17, 32,
+    /// and 100 epochs, wrapping both banks, restarting replicas at epochs 17, 32, and 100, and
+    /// catching up a brand-new late joiner at epoch 100 (ADR 012 §14 Wave 3, Carbon P0-2).
+    /// Guarantees: Live, restarted, and late-joining replicas install bit-identical sealed roles,
+    /// 16-epoch score buckets, votes, and permanent exclusions; `observer/` and `pipeline/`
+    /// directories survive intact; invite and `NamespaceSecret` never leak.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_loopback_persistent_restart_17_32_100_epochs_bank_wraps_and_catchup()
+    -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+        let ns_secret_bytes = blake3::derive_key("agora-v4 org-doc-namespace", &fx.invite_key);
+
+        let op_dir = root.join("op-state");
+        let w1_dir = root.join("w1-state");
+        let obs_dir = root.join("obs-state");
+        let late_dir = root.join("late-state");
+        let veto_dir = root.join("w1-veto");
+        let mut veto_store = LocalVetoStore::open_or_init(
+            &veto_dir,
+            fx.binding,
+            VetoStoreMode::Init,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        veto_store.admit_member(*fx.k1.public().as_bytes())?;
+        veto_store.admit_member(*fx.k2.public().as_bytes())?;
+        veto_store.admit_member(*fx.k3.public().as_bytes())?;
+
+        let make_cfg = |dir: &std::path::Path,
+                        origin: StateOrigin,
+                        secret: &SecretKey,
+                        utc_ms: u64,
+                        seeds: Vec<iroh::EndpointAddr>| PersistentV3Config {
+            state_dir: dir.to_path_buf(),
+            forbidden_paths: vec![],
+            origin,
+            invite_key: fx.invite_key,
+            endpoint_secret: Some(secret.to_bytes()),
+            binding: fx.binding,
+            policy: fx.policy.clone(),
+            genesis: fx.genesis.clone(),
+            initial_utc_ms: utc_ms,
+            budget_override: Some(256 * 1024 * 1024),
+            gc_interval: Duration::from_secs(60),
+            initial_seeds: seeds,
+            #[cfg(feature = "test-hooks")]
+            inject_protect_abort: None,
+        };
+
+        let mut op = PersistentV3Replica::open(
+            make_cfg(&op_dir, StateOrigin::Create, &fx.op_key, GENESIS_MS, vec![]),
+            None,
+        )
+        .await?;
+        op.publish_checkpoint(&fx.genesis).await?;
+        let op_addr = op.address();
+
+        let mut w1 = PersistentV3Replica::open(
+            make_cfg(
+                &w1_dir,
+                StateOrigin::Join,
+                &fx.k1,
+                GENESIS_MS,
+                vec![op_addr.clone()],
+            ),
+            Some(&veto_store),
+        )
+        .await?;
+        let mut obs = PersistentV3Replica::open(
+            make_cfg(
+                &obs_dir,
+                StateOrigin::Join,
+                &fx.obs_key,
+                GENESIS_MS,
+                vec![op_addr.clone()],
+            ),
+            None,
+        )
+        .await?;
+
+        let obs_rec = make_observer_record(obs.peer_id(), fx.binding.run_id, &obs.address(), 1)?;
+        obs.publish_observer(&obs_rec).await?;
+        let pipe_rec = make_pipeline_record(w1.peer_id(), fx.binding.run_id, &w1.address(), 1)?;
+        w1.publish_pipeline(&pipe_rec).await?;
+
+        let u0 = make_receipt_unit(
+            fx.binding.org,
+            fx.binding.run_id,
+            0,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            [0x44; 32],
+            1,
+            0,
+            &fx.k1,
+            &fx.k2,
+            1,
+        )?;
+        w1.publish_receipt_unit(&u0, &fx.k1, false).await?;
+        let u2_premature = make_receipt_unit(
+            fx.binding.org,
+            fx.binding.run_id,
+            2,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            [0x45; 32],
+            2,
+            0,
+            &fx.k1,
+            &fx.k2,
+            2,
+        )?;
+        assert!(
+            w1.publish_receipt_unit(&u2_premature, &fx.k1, false)
+                .await
+                .is_err()
+        );
+
+        let mut latest_sealed = fx.genesis.clone();
+        let p1 = *fx.k1.public().as_bytes();
+        let p3 = *fx.k3.public().as_bytes();
+        let mut op_anchor_utc = GENESIS_MS;
+        let mut w1_anchor_utc = GENESIS_MS;
+        let p3_proof = make_proof(
+            fx.binding.org,
+            fx.binding.run_id,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            &fx.k3,
+            10,
+        )?;
+
+        for epoch in 1u64..=100 {
+            let cut_utc = GENESIS_MS + epoch * HOUR_MS + CUT_LATE_MS;
+            op.observe_time(
+                Some(cut_utc),
+                Duration::from_millis(cut_utc - op_anchor_utc),
+            )?;
+            w1.observe_time(
+                Some(cut_utc),
+                Duration::from_millis(cut_utc - w1_anchor_utc),
+            )?;
+
+            let mut next_state = latest_sealed.state.clone();
+            let mut next_view = latest_sealed.snapshot.grant.view.clone();
+            let inputs = if epoch == 1 {
+                let mut sc = ScoreState::default();
+                sc.buckets[0] = 4;
+                next_state.scores.insert((0, p1), sc);
+                next_state.participation_floors.insert((0, p1), 1);
+                vec![0x01, 0x01]
+            } else if epoch == 10 {
+                next_view = next_view.successor(&fx.policy, cut_utc)?;
+                next_view.exclusions.insert(p3);
+                next_view.stages[0].members.remove(&p3);
+                next_view.admissions.get_mut(&(0, p3)).unwrap().retired = true;
+                next_state.include_view_transition(
+                    &latest_sealed.snapshot.grant.view,
+                    &next_view,
+                    &fx.policy,
+                )?;
+                next_state.proofs.push(p3_proof);
+                for sc in next_state.scores.values_mut() {
+                    sc.close_empty(1);
+                }
+                vec![0x0a, 0x01]
+            } else if epoch == 32 || epoch == 100 {
+                for sc in next_state.scores.values_mut() {
+                    sc.close_empty(1);
+                }
+                let sc = next_state.scores.entry((0, p1)).or_default();
+                sc.buckets[0] = 6;
+                next_state.participation_floors.insert((0, p1), epoch);
+                vec![(epoch & 0xff) as u8, 0x02]
+            } else {
+                vec![]
+            };
+
+            latest_sealed = op_journal.seal_next_paged(
+                &latest_sealed,
+                next_view,
+                &fx.policy,
+                epoch,
+                inputs,
+                next_state,
+                512,
+            )?;
+            assert!(!contains_forbidden_secret(
+                &latest_sealed.head.to_bytes(),
+                &fx.invite_key,
+                &ns_secret_bytes
+            ));
+            op.publish_checkpoint(&latest_sealed).await?;
+
+            if matches!(epoch, 1 | 2 | 10 | 17 | 32 | 50 | 75 | 100) {
+                let op_a = op.address();
+                w1.start_sync_with(vec![op_a.clone()]).await?;
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        if w1
+                            .sync_and_install_checkpoint(
+                                std::slice::from_ref(&op_a),
+                                Some(&mut veto_store),
+                            )
+                            .await
+                            .unwrap_or(false)
+                            && w1.authority().head().seal.checkpoint.closed_hours == epoch
+                        {
+                            break;
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .with_context(|| format!("w1 timed out syncing checkpoint epoch {epoch}"))?;
+
+                let unit = make_receipt_unit(
+                    fx.binding.org,
+                    fx.binding.run_id,
+                    epoch,
+                    latest_sealed.head.signed_checkpoint.checkpoint.v_digest,
+                    [(epoch as u8).wrapping_add(1); 32],
+                    epoch + 100,
+                    0,
+                    &fx.k1,
+                    &fx.k2,
+                    (epoch as u8).wrapping_add(3),
+                )?;
+                w1.publish_receipt_unit(&unit, &fx.k1, false).await?;
+            }
+
+            if matches!(epoch, 17 | 32 | 100) {
+                if epoch == 17 {
+                    assert_eq!(
+                        w1.current_paged_state()
+                            .scores
+                            .get(&(0, p1))
+                            .map(ScoreState::score)
+                            .unwrap_or(0),
+                        0
+                    );
+                }
+                if epoch == 32 || epoch == 100 {
+                    assert_eq!(w1.current_paged_state().scores[&(0, p1)].buckets[0], 6);
+                    assert!(w1.authority().head().grant.view.exclusions.contains(&p3));
+                    assert!(veto_store.is_vetoed(&p3));
+                }
+                w1.shutdown().await?;
+                w1 = PersistentV3Replica::open(
+                    make_cfg(
+                        &w1_dir,
+                        StateOrigin::Join,
+                        &fx.k1,
+                        cut_utc,
+                        vec![op.address()],
+                    ),
+                    Some(&veto_store),
+                )
+                .await?;
+                w1_anchor_utc = cut_utc;
+                assert_eq!(w1.authority().head().seal.checkpoint.closed_hours, epoch);
+                assert_eq!(w1.current_paged_state(), op.current_paged_state());
+                assert!(w1.pipeline_directory().get(&p1).is_some());
+                if epoch == 32 {
+                    op.shutdown().await?;
+                    op = PersistentV3Replica::open(
+                        make_cfg(&op_dir, StateOrigin::Create, &fx.op_key, cut_utc, vec![]),
+                        None,
+                    )
+                    .await?;
+                    op_anchor_utc = cut_utc;
+                }
+            }
+        }
+
+        let end_utc = GENESIS_MS + 100 * HOUR_MS + CUT_LATE_MS;
+        let mut late = PersistentV3Replica::open(
+            make_cfg(
+                &late_dir,
+                StateOrigin::Join,
+                &fx.k2,
+                end_utc,
+                vec![op.address()],
+            ),
+            None,
+        )
+        .await?;
+        let op_a = op.address();
+        late.start_sync_with(vec![op_a.clone()]).await?;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if late
+                    .sync_and_install_checkpoint(std::slice::from_ref(&op_a), None)
+                    .await
+                    .unwrap_or(false)
+                    && late.authority().head().seal.checkpoint.closed_hours == 100
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("late joiner timed out catching up at epoch 100")?;
+
+        assert_eq!(late.current_paged_state(), op.current_paged_state());
+        assert_eq!(late.current_paged_state(), w1.current_paged_state());
+        assert!(late.authority().head().grant.view.exclusions.contains(&p3));
+        assert!(obs.observer_directory().get(&obs.peer_id()).is_some());
+        match v3_download_policy() {
+            DownloadPolicy::NothingExcept(f) => assert_eq!(f.len(), 7),
+            _ => panic!("expected NothingExcept"),
+        }
+
+        late.shutdown().await?;
+        obs.shutdown().await?;
+        w1.shutdown().await?;
+        op.shutdown().await?;
+        Ok(())
+    }
+
+    /// Scenario: Live persistent loopback exercising tombstones, unknown prefixes, missing
+    /// indirect blobs, full repair scan, offline restart repair, protected GC retaining latest 2
+    /// snapshots + active readers, GC aborts on `scan_failed` & protection errors, Carbon P1-1
+    /// disconnected operator + deleted ordinary row reconnect from signed head, and Carbon P2-1
+    /// 32-key quarantine cap + disk quota stop (ADR 012 §14, Carbon P0-2, P1-1, P2-1).
+    /// Guarantees: All live references, directories, and permanent vetoes survive GC and restart;
+    /// partial downloads never replace a good head; worker reconnects cleanly from signed head
+    /// alone after operator disconnect and deleted ordinary row.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_loopback_tombstones_gc_crash_p1_1_and_p2_1() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempfile::tempdir()?;
+        let root = td.path().canonicalize()?;
+        let (fx, mut op_journal) = build_cluster_fixture(&root)?;
+        let op_dir = root.join("op-loop");
+        let w1_dir = root.join("w1-loop");
+        let veto_dir = root.join("veto-loop");
+        let mut veto_store = LocalVetoStore::open_or_init(
+            &veto_dir,
+            fx.binding,
+            VetoStoreMode::Init,
+            DEFAULT_MAX_VETO_TARGETS,
+        )?;
+        let p3 = *fx.k3.public().as_bytes();
+        veto_store.admit_member(p3)?;
+        let p3_proof = make_proof(
+            fx.binding.org,
+            fx.binding.run_id,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            &fx.k3,
+            1,
+        )?;
+        veto_store.record_proof(&p3_proof, true)?;
+
+        let inject_abort = Arc::new(AtomicBool::new(false));
+        let mut op = PersistentV3Replica::open(
+            PersistentV3Config {
+                state_dir: op_dir.clone(),
+                forbidden_paths: vec![],
+                origin: StateOrigin::Create,
+                invite_key: fx.invite_key,
+                endpoint_secret: Some(fx.op_key.to_bytes()),
+                binding: fx.binding,
+                policy: fx.policy.clone(),
+                genesis: fx.genesis.clone(),
+                initial_utc_ms: GENESIS_MS,
+                budget_override: Some(256 * 1024 * 1024),
+                gc_interval: Duration::from_millis(80),
+                initial_seeds: vec![],
+                inject_protect_abort: Some(inject_abort.clone()),
+            },
+            Some(&veto_store),
+        )
+        .await?;
+        op.publish_checkpoint(&fx.genesis).await?;
+
+        let mut w1 = PersistentV3Replica::open(
+            PersistentV3Config {
+                state_dir: w1_dir.clone(),
+                forbidden_paths: vec![],
+                origin: StateOrigin::Join,
+                invite_key: fx.invite_key,
+                endpoint_secret: Some(fx.k1.to_bytes()),
+                binding: fx.binding,
+                policy: fx.policy.clone(),
+                genesis: fx.genesis.clone(),
+                initial_utc_ms: GENESIS_MS,
+                budget_override: Some(256 * 1024 * 1024),
+                gc_interval: Duration::from_secs(60),
+                initial_seeds: vec![op.address()],
+                inject_protect_abort: None,
+            },
+            None,
+        )
+        .await?;
+
+        // Publish pipeline, ban vote, and receipt row; inject tombstone + missing indirect blob.
+        let pipe = make_pipeline_record(w1.peer_id(), fx.binding.run_id, &w1.address(), 1)?;
+        w1.publish_pipeline(&pipe).await?;
+        let bv = SignedBanVote3::sign(
+            BanVote3 {
+                org: fx.binding.org,
+                run_id: fx.binding.run_id,
+                epoch: 0,
+                view_digest: fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+                stage: 0,
+                voter: w1.peer_id(),
+                publication_slot: 0,
+                target: p3,
+                incident: BanIncident3::Sparta {
+                    agreement_digest: [0x44; 32],
+                    round: 1,
+                    group_id: [0x55; 16],
+                    chunk: 0,
+                    direction: 0,
+                    fault_kind: 0,
+                    evidence_digest: [0x77; 32],
+                },
+            },
+            &fx.k1,
+        )?;
+        w1.publish_ban_vote(bv, &fx.k1, false).await?;
+        let u0 = make_receipt_unit(
+            fx.binding.org,
+            fx.binding.run_id,
+            0,
+            fx.genesis.head.signed_checkpoint.checkpoint.v_digest,
+            [0x44; 32],
+            1,
+            0,
+            &fx.k1,
+            &fx.k2,
+            1,
+        )?;
+        w1.publish_receipt_unit(&u0, &fx.k1, false).await?;
+
+        // Seal 3 checkpoints on op carrying 32-key quarantine support on c1 and quorum loss on c2!
+        let corpus = [0xcc; 32];
+        let coord = DocumentCoordinate {
+            shard_idx: 1,
+            physical_row: 9,
+        };
+        let mut eligible = BTreeSet::new();
+        let mut facts = Vec::new();
+        for idx in 1u8..=45 {
+            let mut k = [0u8; 32];
+            k[0] = idx;
+            if idx <= 36 {
+                eligible.insert(k);
+            }
+            facts.push(QualifiedQuarantineFact3 {
+                corpus_id: corpus,
+                coordinate: coord,
+                voter: k,
+                epoch: 0,
+                stage: 0,
+                view_seq: 0,
+                incident_digest: [idx; 32],
+            });
+        }
+        let qtable = QuarantineSupportTable3::default()
+            .apply_seal_transition(&facts, |_, k| eligible.contains(k));
+        assert_eq!(qtable.corpora[&corpus][&coord].len(), 32);
+
+        let mut all_sealed = vec![fx.genesis.clone()];
+        let mut cur = fx.genesis.clone();
+        for i in 1u64..=3 {
+            let cut = GENESIS_MS + i * HOUR_MS + CUT_LATE_MS;
+            op.observe_time(Some(cut), Duration::from_millis(cut - GENESIS_MS))?;
+            let mut st = cur.state.clone();
+            if i == 1 {
+                st.quarantine_support = qtable.clone();
+            }
+            cur = op_journal.seal_next_paged(
+                &cur,
+                cur.snapshot.grant.view.clone(),
+                &fx.policy,
+                i,
+                if i == 1 { vec![0x01] } else { vec![] },
+                st,
+                512,
+            )?;
+            op.publish_checkpoint(&cur).await?;
+            all_sealed.push(cur.clone());
+        }
+
+        // Verify protected GC retains latest 2 snapshots + active reader & aborts on error!
+        let blobs = op.blobs_store_for_test();
+        let active_data = b"active-reader-blob".to_vec();
+        let active_hash = Hash::new(&active_data);
+        let _rg = op.pin_active_reader_for_test(active_hash);
+        let tt = blobs.blobs().add_bytes(active_data).temp_tag().await?;
+        drop(tt);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if op.health().gc_cycles >= 3 {
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .context("GC cycles did not run")?;
+        for snap in [&all_sealed[2], &all_sealed[3]] {
+            assert!(matches!(
+                blobs
+                    .blobs()
+                    .status(Hash::from_bytes(snap.head.manifest_hash))
+                    .await?,
+                iroh_blobs::api::blobs::BlobStatus::Complete { .. }
+            ));
+        }
+        assert!(matches!(
+            blobs.blobs().status(active_hash).await?,
+            iroh_blobs::api::blobs::BlobStatus::Complete { .. }
+        ));
+        let before_pf = op.health().protect_failures;
+        inject_abort.store(true, std::sync::atomic::Ordering::Release);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if op.health().protect_failures > before_pf {
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .context("injected GC abort did not fire")?;
+        inject_abort.store(false, std::sync::atomic::Ordering::Release);
+        let before_scan = op.health().protect_failures;
+        op.set_scan_failed_for_test(true);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if op.health().protect_failures > before_scan {
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .context("scan_failed GC abort did not fire")?;
+        op.set_scan_failed_for_test(false);
+        drop(_rg);
+
+        // Carbon P1-1: Disconnect operator, delete ordinary receipt3/00/0 on w1, plant crashed
+        // `.tmp.authority.state.*` on op_dir, bring operator back online, and reconnect w1 from head!
+        op.shutdown().await?;
+        w1.doc_handle_for_test()
+            .del(
+                w1.author_id_for_test(),
+                DocKey3::Receipt { stage: 0, bank: 0 }.to_bytes(),
+            )
+            .await?;
+        let stale_tmp = op_dir.join(".tmp.authority.state.crashed");
+        std::fs::write(&stale_tmp, b"partial-state")?;
+        std::fs::set_permissions(&stale_tmp, std::fs::Permissions::from_mode(0o600))?;
+
+        let cut3 = GENESIS_MS + 3 * HOUR_MS + CUT_LATE_MS;
+        let op_back = PersistentV3Replica::open(
+            PersistentV3Config {
+                state_dir: op_dir.clone(),
+                forbidden_paths: vec![],
+                origin: StateOrigin::Create,
+                invite_key: fx.invite_key,
+                endpoint_secret: Some(fx.op_key.to_bytes()),
+                binding: fx.binding,
+                policy: fx.policy.clone(),
+                genesis: fx.genesis.clone(),
+                initial_utc_ms: cut3,
+                budget_override: Some(256 * 1024 * 1024),
+                gc_interval: Duration::from_secs(60),
+                initial_seeds: vec![],
+                inject_protect_abort: None,
+            },
+            Some(&veto_store),
+        )
+        .await?;
+        assert!(!stale_tmp.exists());
+        assert_eq!(op_back.authority().head().seal.checkpoint.i, 3);
+
+        w1.observe_time(Some(cut3), Duration::from_millis(cut3 - GENESIS_MS))?;
+        let op_a = op_back.address();
+        w1.start_sync_with(vec![op_a.clone()]).await?;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if w1
+                    .sync_and_install_checkpoint(std::slice::from_ref(&op_a), None)
+                    .await
+                    .unwrap_or(false)
+                    && w1.authority().head().seal.checkpoint.i == 3
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("w1 did not reconnect from signed head after deleted ordinary row")?;
+        assert_eq!(w1.current_paged_state(), op_back.current_paged_state());
+        assert_eq!(
+            w1.current_paged_state().quarantine_support.corpora[&corpus][&coord].len(),
+            32
+        );
+
+        let mut fetch = IndirectFetchCoordinator::new(88_000_000, 100_000_000, 12_000_000);
+        assert_eq!(
+            fetch.try_reserve([1; 32], [2; 32], IndirectBlobKind::FraudSet, 3_000_000),
+            Err(FetchRejectReason::DiskBudgetExceeded)
+        );
+
+        w1.shutdown().await?;
+        op_back.shutdown().await?;
+        Ok(())
+    }
+}

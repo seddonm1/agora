@@ -17,11 +17,13 @@
 //! - [`pipeline_sentinel`]: Pipeline SENTINEL activation/gradient anomaly gating.
 //! - [`peer_score`]: Pure Sans-I/O GossipSub v1.1 local peer scoring and BitTorrent choking (ADR 012).
 //! - [`commitment`]: Canonical Merkle snapshot roots, `ChunkCommitment v1`, transcripts, and `Proof3` equivocation verification (ADR 012).
+//! - [`doc_projection`]: ACI document projection, 7-prefix `/3` schema codecs, paged checkpoint handoff, pre-insert admission gate, and bounded indirect fetch coordinator (ADR 012).
 
 pub mod all_reduce;
 pub mod authority;
 pub mod boundary;
 pub mod commitment;
+pub mod doc_projection;
 pub mod ledger;
 pub mod matchmaking;
 pub mod observer;

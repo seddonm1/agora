@@ -7,6 +7,7 @@ mod gossip;
 pub mod io;
 mod org_doc;
 pub(crate) mod org_store;
+mod org_v3;
 pub(crate) mod pipeline;
 pub(crate) mod streams;
 #[cfg(feature = "test-hooks")]
@@ -46,7 +47,9 @@ pub use boundary::{
     shared_catalog,
 };
 pub(crate) use boundary::{VerifiedDownloadRich, VerifiedStageInstall};
-pub use org_doc::PersistentOrgHealth;
+pub use org_doc::{BlobPinGuard, PersistentOrgHealth};
+pub use org_store::StateOrigin;
+pub use org_v3::{PersistentV3Config, PersistentV3Replica, RepairProjectionReport};
 
 pub(crate) fn transport_boundary_build(
     expected: &ExpectedBoundary,
@@ -155,11 +158,37 @@ pub(super) fn advance_gc_state(atom: &AtomicU8, target: u8) {
 /// `Docs` and closes connections FIRST before our shutdown task runs `blobs.sync_db()` and ONE
 /// explicit `blobs.shutdown()` (ADR 010 §Shutdown step 4).
 #[derive(Clone, Debug)]
-struct AcceptOnlyBlobsProtocol(BlobsProtocol);
+pub(super) struct AcceptOnlyBlobsProtocol(pub(super) BlobsProtocol);
 
 impl ProtocolHandler for AcceptOnlyBlobsProtocol {
     async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
         self.0.accept(conn).await
+    }
+}
+
+/// Sync-isolation wrapper around `Docs` rejecting inbound `iroh-docs` sync connections when
+/// admission is closed or unexplained row growth isolated remote sync (ADR 012 §11.3).
+#[derive(Clone, Debug)]
+pub(super) struct SyncGatedDocsProtocol {
+    pub(super) docs: Docs,
+    pub(super) admitting: Arc<AtomicBool>,
+    pub(super) sync_isolated: Arc<AtomicBool>,
+}
+
+impl ProtocolHandler for SyncGatedDocsProtocol {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        if !self.admitting.load(Ordering::Acquire) || self.sync_isolated.load(Ordering::Acquire) {
+            conn.close(ERR_NOT_ADMITTING, b"sync-isolated");
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "sync-isolated",
+            )));
+        }
+        self.docs.accept(conn).await
+    }
+
+    async fn shutdown(&self) {
+        self.docs.shutdown().await
     }
 }
 
@@ -168,9 +197,9 @@ impl ProtocolHandler for AcceptOnlyBlobsProtocol {
 /// Filters remembered `iroh-docs` sync peers and inbound/outbound QUIC connections before
 /// readiness and whenever a peer is banned, without holding any strong `Endpoint` reference.
 #[derive(Clone, Debug)]
-struct AdmissionEndpointHooks {
-    admitting: Arc<AtomicBool>,
-    bans: watch::Receiver<BTreeSet<PeerId>>,
+pub(super) struct AdmissionEndpointHooks {
+    pub(super) admitting: Arc<AtomicBool>,
+    pub(super) bans: watch::Receiver<BTreeSet<PeerId>>,
 }
 
 impl EndpointHooks for AdmissionEndpointHooks {
@@ -1754,14 +1783,20 @@ impl Transport {
                                     .fetch_add(1, Ordering::Relaxed);
                                 return ProtectOutcome::Abort;
                             }
-                            if rows >= org_store::MAX_DOC_ROWS {
+                            if rows >= org_store::MAX_DOC_ROWS
+                                || metrics_inner.scan_failed.load(Ordering::Acquire)
+                            {
+                                metrics_inner
+                                    .protect_failures
+                                    .fetch_add(1, Ordering::Relaxed);
                                 return ProtectOutcome::Abort;
                             }
                             let out = inner_cb(live).await;
-                            // Recheck GC state AND live hash count AFTER awaiting inner callback (P0-15)!
+                            // Recheck GC state, scan health, AND live hash count AFTER awaiting inner callback (P0-15)!
                             let st_after = gc_state_inner.load(Ordering::Acquire);
                             if st_after == GC_SHUTTING_DOWN
                                 || st_after == GC_GATED
+                                || metrics_inner.scan_failed.load(Ordering::Acquire)
                                 || metrics_inner.row_count.load(Ordering::Relaxed)
                                     >= org_store::MAX_DOC_ROWS
                                 || live.len() >= org_store::MAX_DOC_ROWS
@@ -1969,7 +2004,14 @@ impl Transport {
                     AcceptOnlyBlobsProtocol(BlobsProtocol::new(&blobs_store, None)),
                 )
                 .accept(iroh_gossip::ALPN, gossip.clone())
-                .accept(iroh_docs::ALPN, docs.clone())
+                .accept(
+                    iroh_docs::ALPN,
+                    SyncGatedDocsProtocol {
+                        docs: docs.clone(),
+                        admitting: admitting.clone(),
+                        sync_isolated: metrics.sync_isolated.clone(),
+                    },
+                )
                 .accept(
                     SPARTA_ALPN,
                     SpartaProtocol {

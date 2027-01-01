@@ -23,18 +23,16 @@ pub use relay::RelayServer;
 pub use transport::io;
 #[doc(inline)]
 pub use transport::{
-    AcceptedRound, AllReduceOutput, ArtifactPermit, BoundaryCatalog, BoundaryLimits,
+    AcceptedRound, AllReduceOutput, ArtifactPermit, BlobPinGuard, BoundaryCatalog, BoundaryLimits,
     BoundaryService, ExpectedBoundary, FrozenArtifact, GroupOffer, Invite, OfferStaleError,
-    PersistentOrgHealth, PublishFenceToken, PublishFencedError, SPARTA_ALPN, SelectedSnapshot,
-    SharedCatalog, StageBlob, StageHealth, StageSession, TransferStats, Transport,
-    TransportOptions, VerifiedDownload, VerifiedFull, shared_catalog,
+    PersistentOrgHealth, PersistentV3Config, PersistentV3Replica, PublishFenceToken,
+    PublishFencedError, RepairProjectionReport, SPARTA_ALPN, SelectedSnapshot, SharedCatalog,
+    StageBlob, StageHealth, StageSession, StateOrigin, TransferStats, Transport, TransportOptions,
+    VerifiedDownload, VerifiedFull, shared_catalog,
 };
 pub(crate) use transport::{
     FetchRetryKind, VerifiedDownloadRich, VerifiedStageInstall,
-    org_store::{
-        StateOrigin, derive_namespace_secret,
-        validate_state_dir_path as transport_validate_state_dir,
-    },
+    org_store::{derive_namespace_secret, validate_state_dir_path as transport_validate_state_dir},
     pipeline as transport_pipeline, transport_backoff_sleep, transport_boundary_build,
     transport_fetch_error_kind,
 };
